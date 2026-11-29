@@ -22,6 +22,11 @@ that protects nothing. Certificates are valid for 100 years.
 | `keystore.jks` | JKS | store `store-secret`, key `key-secret` | Private key `client`, chain client + CA |
 | `keystore.p12` | PKCS#12 (keytool: PBES2/AES-256, HmacSHA256) | store `store-secret` | Private key `client`, chain client + CA |
 | `keystore-legacy.p12` | PKCS#12 (OpenSSL `-legacy`: 3DES key, RC2-40 certificates, SHA-1 MAC) | store `store-secret` | Private key `client`, chain client + CA |
+| `keystore-unicode.jks` | JKS | store `pässwört-秘密`, key `kéy-🔑` | Private key `unicode`, self-signed `CN=Ferrika Unicode Test` |
+| `keystore-unicode.p12` | PKCS#12 (OpenSSL 3: PBES2/AES-256) | store `pässwört-秘密` | Private key `unicode` (`CN=cycle-client`) |
+| `keystore-unicode-legacy.p12` | PKCS#12 (OpenSSL `-legacy`) | store `pässwört-秘密` | Private key `unicode` (`CN=cycle-client`) |
+| `keystore-cycle.p12` | PKCS#12 (OpenSSL 3) | store `cycle-secret` | Private key `client` (`CN=cycle-client`) and CAs `Cycle A` and `Cycle B` that issue each other |
 
 The tests compare what the stores yield with `ca.pem`, `client.pem` and
-`client-key.pem`, so regenerate all files together.
+`client-key.pem`, so regenerate all files together. The non-ASCII and cycle stores
+have their own keys and are only checked for what they hold.

@@ -54,8 +54,10 @@ jiff = "1"
 ring = "0.17"
 # Java keystores in cluster profiles: PKCS#12 stores (JKS is read by
 # ferrika-core itself) and certificate details for `profile show`. The AMQP
-# client (lapin) already depends on both.
-p12-keystore = "0.2"
+# client (lapin) already depends on x509-parser and on p12-keystore 0.2;
+# 0.3.2 and later bound the iteration counts a file can ask for and 0.4 stops
+# at cyclic certificate chains, which made 0.2 loop forever.
+p12-keystore = "0.4.1"
 x509-parser = "0.18"
 
 # Error handling

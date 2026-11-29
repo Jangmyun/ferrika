@@ -135,8 +135,7 @@ impl JavaStore {
         password: Option<&str>,
         key_password: Option<&str>,
     ) -> KafkaResult<Self> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| KafkaError::config(format!("Cannot read keystore '{path}': {e}")))?;
+        let bytes = read_limited(path, MAX_STORE_SIZE)?;
         Self::parse(&bytes, password, key_password)
             .map_err(|e| KafkaError::config(format!("Keystore '{path}': {}", error_text(&e))))
     }
@@ -189,6 +188,30 @@ impl JavaStore {
             .map(|c| describe(&c.alias, false, &c.der, 1));
         keys.chain(trusted).collect()
     }
+}
+
+/// The largest store file read. Java's own `cacerts` with every public CA
+/// is about 200 KB; the limit keeps a wrong path (a device such as
+/// `/dev/zero`, a large unrelated file) from filling the memory.
+const MAX_STORE_SIZE: u64 = 16 * 1024 * 1024;
+
+/// Reads the file at `path`, refusing one larger than `limit` bytes.
+fn read_limited(path: &str, limit: u64) -> KafkaResult<Vec<u8>> {
+    use std::io::Read;
+    let cannot =
+        |e: std::io::Error| KafkaError::config(format!("Cannot read keystore '{path}': {e}"));
+    let file = std::fs::File::open(path).map_err(cannot)?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
+    if bytes.len() as u64 > limit {
+        return Err(KafkaError::config(format!(
+            "Keystore '{path}' is larger than {} MiB; not a key or trust store",
+            limit / (1024 * 1024)
+        )));
+    }
+    Ok(bytes)
 }
 
 /// The message of a config error without the variant's prefix.
@@ -245,8 +268,15 @@ fn detect(bytes: &[u8]) -> KafkaResult<StoreFormat> {
 }
 
 fn parse_pkcs12(bytes: &[u8], password: Option<&str>) -> KafkaResult<JavaStore> {
-    use p12_keystore::{KeyStore, KeyStoreEntry};
-    let store = KeyStore::from_pkcs12(bytes, password.unwrap_or_default()).map_err(|e| {
+    use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
+    // Strict: keys without their certificate and certificates that are
+    // neither in a key's chain nor marked trusted are left out, as Java does.
+    let store = KeyStore::from_pkcs12(
+        bytes,
+        password.unwrap_or_default(),
+        Pkcs12ImportPolicy::Strict,
+    )
+    .map_err(|e| {
         KafkaError::config(format!(
             "cannot open the PKCS#12 store (wrong password or damaged file): {e}"
         ))
@@ -261,8 +291,8 @@ fn parse_pkcs12(bytes: &[u8], password: Option<&str>) -> KafkaResult<JavaStore> 
             }),
             KeyStoreEntry::PrivateKeyChain(chain) => keys.push(KeyEntry {
                 alias: alias.clone(),
-                chain: chain.chain().iter().map(|c| c.as_der().to_vec()).collect(),
-                key: chain.key().to_vec(),
+                chain: chain.certs().iter().map(|c| c.as_der().to_vec()).collect(),
+                key: chain.key().as_der().to_vec(),
             }),
             // Secret (symmetric) keys play no part in TLS.
             KeyStoreEntry::Secret(_) => {}
@@ -501,6 +531,16 @@ mod tests {
     const KEY_JKS: &[u8] = include_bytes!("../../testdata/keystores/keystore.jks");
     const KEY_P12: &[u8] = include_bytes!("../../testdata/keystores/keystore.p12");
     const KEY_LEGACY_P12: &[u8] = include_bytes!("../../testdata/keystores/keystore-legacy.p12");
+    const KEY_CYCLE_P12: &[u8] = include_bytes!("../../testdata/keystores/keystore-cycle.p12");
+    const UNICODE_JKS: &[u8] = include_bytes!("../../testdata/keystores/keystore-unicode.jks");
+    const UNICODE_P12: &[u8] = include_bytes!("../../testdata/keystores/keystore-unicode.p12");
+    const UNICODE_LEGACY_P12: &[u8] =
+        include_bytes!("../../testdata/keystores/keystore-unicode-legacy.p12");
+    /// Store password of the `*-unicode.*` fixtures (Latin-1 and CJK).
+    const UNICODE_STORE_PW: &str = "pässwört-秘密";
+    /// Key password of `keystore-unicode.jks`, with a character outside the
+    /// BMP (two UTF-16 units in Java's `char[]`).
+    const UNICODE_KEY_PW: &str = "kéy-🔑";
     const CA_PEM: &str = include_str!("../../testdata/keystores/ca.pem");
     const CLIENT_PEM: &str = include_str!("../../testdata/keystores/client.pem");
     const CLIENT_KEY_PEM: &str = include_str!("../../testdata/keystores/client-key.pem");
@@ -650,6 +690,299 @@ mod tests {
             err.contains("2 private keys") && err.contains("other"),
             "{err}"
         );
+    }
+
+    /// Every fixture with the passwords that open it.
+    fn fixtures() -> Vec<(&'static [u8], Option<&'static str>, Option<&'static str>)> {
+        vec![
+            (TRUST_JKS, Some("trust-secret"), None),
+            (TRUST_P12, Some("trust-secret"), None),
+            (KEY_JKS, Some("store-secret"), Some("key-secret")),
+            (KEY_P12, Some("store-secret"), None),
+            (KEY_LEGACY_P12, Some("store-secret"), None),
+            (KEY_CYCLE_P12, Some("cycle-secret"), None),
+            (UNICODE_JKS, Some(UNICODE_STORE_PW), Some(UNICODE_KEY_PW)),
+            (UNICODE_P12, Some(UNICODE_STORE_PW), None),
+            (UNICODE_LEGACY_P12, Some(UNICODE_STORE_PW), None),
+        ]
+    }
+
+    /// Runs `f` on another thread and fails the test when it takes longer
+    /// than `secs`, so a parser that loops reports instead of hanging.
+    fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("the store parser did not finish in time")
+    }
+
+    /// xorshift64*: reproducible pseudo-random bytes without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    #[test]
+    fn every_fixture_opens_with_its_passwords() {
+        for (i, (bytes, password, key_password)) in fixtures().into_iter().enumerate() {
+            let store = JavaStore::parse(bytes, password, key_password)
+                .unwrap_or_else(|e| panic!("fixture {i}: {e}"));
+            assert!(!store.entries().is_empty(), "fixture {i}");
+        }
+    }
+
+    #[test]
+    fn truncated_stores_are_refused_without_panicking() {
+        for (bytes, password, key_password) in fixtures() {
+            for len in 0..bytes.len() {
+                let cut = &bytes[..len];
+                // Without a password a JKS store is read unchecked, so its
+                // contents get parsed as far as they go.
+                for password in [password, None] {
+                    assert!(
+                        JavaStore::parse(cut, password, key_password).is_err(),
+                        "a store cut to {len} of {} bytes was accepted",
+                        bytes.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_jks_stores_never_panic() {
+        // Unchecked (no store password), every byte of the JKS fixtures
+        // replaced in turn: lengths, counts, tags and the encrypted keys.
+        for (bytes, _, key_password) in fixtures() {
+            if detect(bytes).ok() != Some(StoreFormat::Jks) {
+                continue;
+            }
+            for pos in 4..bytes.len() {
+                for value in [0x00, 0x01, 0x7f, 0x80, 0xff, bytes[pos] ^ 0x01] {
+                    let mut damaged = bytes.to_vec();
+                    damaged[pos] = value;
+                    let _ = JavaStore::parse(&damaged, None, key_password.or(Some("x")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_pkcs12_stores_never_panic() {
+        // Each PKCS#12 parse runs the MAC's key derivation, so a sample of
+        // positions per fixture rather than every byte.
+        let mut rng = Rng(0x5eed_f00d_cafe_beef);
+        for (bytes, password, _) in fixtures() {
+            if detect(bytes).ok() != Some(StoreFormat::Pkcs12) {
+                continue;
+            }
+            for _ in 0..48 {
+                let mut damaged = bytes.to_vec();
+                let pos = rng.below(damaged.len());
+                damaged[pos] = rng.next() as u8;
+                let _ = JavaStore::parse(&damaged, password, None);
+            }
+        }
+    }
+
+    #[test]
+    fn random_bytes_never_panic() {
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        for round in 0..3000u32 {
+            let len = rng.below(600);
+            let mut bytes = rng.bytes(len);
+            // Steer most inputs past the format check: JKS magic and a
+            // valid version, or a DER SEQUENCE.
+            match round % 3 {
+                0 if len >= 8 => {
+                    bytes[..4].copy_from_slice(&JKS_MAGIC);
+                    bytes[4..8].copy_from_slice(&(1 + round % 2).to_be_bytes());
+                }
+                1 if len >= 1 => bytes[0] = 0x30,
+                _ => {}
+            }
+            let _ = JavaStore::parse(&bytes, None, Some("pw"));
+            let _ = JavaStore::parse(&bytes, Some("pw"), None);
+        }
+    }
+
+    /// The header of a JKS version 2 store with `count` entries.
+    fn jks_header(count: u32) -> Vec<u8> {
+        let mut out = JKS_MAGIC.to_vec();
+        out.extend(2u32.to_be_bytes());
+        out.extend(count.to_be_bytes());
+        out
+    }
+
+    /// An entry's tag, alias "a" and timestamp.
+    fn jks_entry_start(out: &mut Vec<u8>, tag: u32) {
+        out.extend(tag.to_be_bytes());
+        out.extend([0, 1, b'a']);
+        out.extend([0; 8]);
+    }
+
+    #[test]
+    fn huge_jks_counts_and_lengths_fail_fast() {
+        // An entry count of 2^32 - 1 with no entries behind it.
+        let mut many = jks_header(u32::MAX);
+        many.extend([0; 3]);
+        // A key block, then a certificate, each claiming 2^31 bytes or more.
+        let mut key_block = jks_header(1);
+        jks_entry_start(&mut key_block, 1);
+        key_block.extend(0x8000_0000u32.to_be_bytes());
+        key_block.extend([0; 20]);
+        let mut cert = jks_header(1);
+        jks_entry_start(&mut cert, 2);
+        cert.extend([0, 5]);
+        cert.extend(b"X.509");
+        cert.extend(u32::MAX.to_be_bytes());
+        cert.extend([0; 20]);
+        // A key entry whose chain claims 2^32 - 1 certificates.
+        let mut chain = jks_header(1);
+        jks_entry_start(&mut chain, 1);
+        chain.extend(2u32.to_be_bytes());
+        chain.extend([0x30, 0x00]);
+        chain.extend(u32::MAX.to_be_bytes());
+        chain.extend([0, 5]);
+        chain.extend(b"X.509");
+        chain.extend(1u32.to_be_bytes());
+        chain.extend([0x30]);
+        // A long alias that runs past the end.
+        let mut alias = jks_header(1);
+        alias.extend(2u32.to_be_bytes());
+        alias.extend([0xff, 0xff]);
+        alias.extend([b'a'; 30]);
+        for bytes in [many, key_block, cert, chain, alias] {
+            let err = within(10, move || {
+                JavaStore::parse(&bytes, None, Some("pw"))
+                    .map(|_| ())
+                    .unwrap_err()
+            });
+            assert!(err.to_string().contains("truncated"), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_ascii_passwords_match_java() {
+        // keytool (Java 21) wrote the JKS store: the integrity hash and the
+        // key protector take the password as UTF-16BE `char`s. OpenSSL 3
+        // wrote the PKCS#12 stores (PBES2 with the password as UTF-8, the
+        // MAC and the legacy ciphers with it as a BMPString).
+        let jks =
+            JavaStore::parse(UNICODE_JKS, Some(UNICODE_STORE_PW), Some(UNICODE_KEY_PW)).unwrap();
+        let key = jks.single_key().unwrap();
+        assert_eq!(key.alias, "unicode");
+        assert_eq!(jks.entries()[0].subject, "CN=Ferrika Unicode Test");
+        for p12 in [UNICODE_P12, UNICODE_LEGACY_P12] {
+            let store = JavaStore::parse(p12, Some(UNICODE_STORE_PW), None).unwrap();
+            assert_eq!(store.single_key().unwrap().alias, "unicode");
+        }
+        // The same passwords encoded another way do not open them.
+        for wrong in [
+            "p?ssw?rt-??",
+            "p\u{c3}\u{a4}ssw\u{c3}\u{b6}rt-秘密",
+            "pässwört-",
+        ] {
+            for bytes in [UNICODE_JKS, UNICODE_P12, UNICODE_LEGACY_P12] {
+                let err = JavaStore::parse(bytes, Some(wrong), Some(UNICODE_KEY_PW))
+                    .unwrap_err()
+                    .to_string();
+                assert!(!err.contains(wrong), "{err}");
+            }
+        }
+        let err = JavaStore::parse(UNICODE_JKS, Some(UNICODE_STORE_PW), Some("kéy-?"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("wrong key password"), "{err}");
+    }
+
+    #[test]
+    fn cyclic_pkcs12_chains_end() {
+        // The CA certificates in this store issue each other (A by B, B by
+        // A). p12-keystore before 0.4 followed that cycle forever.
+        let store = within(30, || {
+            JavaStore::parse(KEY_CYCLE_P12, Some("cycle-secret"), None)
+        })
+        .unwrap();
+        let entries = store.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].subject, "CN=cycle-client");
+        assert_eq!(entries[0].chain_length, 3);
+    }
+
+    /// `p12` (ending in a two-byte MAC iteration count) with the MAC asking
+    /// for `iterations` instead.
+    fn with_mac_iterations(p12: &[u8], iterations: u32) -> Vec<u8> {
+        let n = p12.len();
+        assert_eq!(&p12[..2], &[0x30, 0x82]);
+        assert_eq!(&p12[n - 4..n - 2], &[0x02, 0x02]);
+        // MacData ::= SEQUENCE { DigestInfo, salt, iterations }, the last
+        // element, with a short length.
+        let mac = (4..n - 2)
+            .find(|&p| p12[p] == 0x30 && usize::from(p12[p + 1]) + p + 2 == n && p12[p + 2] == 0x30)
+            .unwrap();
+        let mut out = p12[..n - 4].to_vec();
+        out.extend([0x02, 0x04]);
+        out.extend(iterations.to_be_bytes());
+        out[mac + 1] += 2;
+        let outer = u16::from_be_bytes([out[2], out[3]]) + 2;
+        out[2..4].copy_from_slice(&outer.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn huge_pkcs12_iteration_counts_are_refused_before_hashing() {
+        for (bytes, password) in [
+            (KEY_P12, "store-secret"),
+            (TRUST_P12, "trust-secret"),
+            (KEY_LEGACY_P12, "store-secret"),
+        ] {
+            // The rebuilt file parses; the changed count changes the MAC,
+            // so it is refused as damaged.
+            let normal = with_mac_iterations(bytes, 2048);
+            let err = JavaStore::parse(&normal, Some(password), None).unwrap_err();
+            assert!(err.to_string().contains("damaged file"), "{err}");
+            // 2^31 - 1 rounds would take hours; it is refused at once.
+            let huge = with_mac_iterations(bytes, i32::MAX as u32);
+            let err = within(10, move || {
+                JavaStore::parse(&huge, Some(password), None)
+                    .map(|_| ())
+                    .unwrap_err()
+            });
+            assert!(err.to_string().contains("damaged file"), "{err}");
+        }
+    }
+
+    #[test]
+    fn oversized_files_are_not_read_whole() {
+        let dir = std::env::temp_dir().join(format!("ferrika-keystore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.jks");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let path = path.display().to_string();
+        let err = read_limited(&path, 1024).unwrap_err().to_string();
+        assert!(
+            err.contains("larger than") && err.contains("big.jks"),
+            "{err}"
+        );
+        assert_eq!(read_limited(&path, 4096).unwrap().len(), 4096);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
