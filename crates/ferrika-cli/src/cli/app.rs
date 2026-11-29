@@ -1316,6 +1316,7 @@ mod tests {
         "schema diff-schema",
         "schema fields",
         "schema get",
+        "schema infer",
         "schema list",
         "schema register",
         "schema subject",

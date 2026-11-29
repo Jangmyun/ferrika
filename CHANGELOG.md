@@ -9,6 +9,40 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Schema inference for topics without a schema
+
+Command line:
+
+- `ferrika schema infer TOPIC` samples a topic's JSON records (`-n 500`
+  newest by default, `--from-beginning`, `--from-timestamp TIME`,
+  `-p PARTITION`, `--key` for the keys) and writes a JSON Schema (draft
+  2020-12), Avro or Protobuf (proto3) schema (`--format`), to stdout or
+  `-o FILE`. Nullable unions, `required` from `--required-ratio` (default
+  1.0), integer vs number, conservative string formats (date-time, date,
+  uuid, email, uri), merged array items, maps for objects keyed by data,
+  `--enums` (opt-in), `--logical-types` (Avro timestamp-millis and uuid,
+  Protobuf Timestamp), `--no-additional-properties`, `--namespace`,
+  `--name`. Output is sorted and deterministic. A report on stderr (or in
+  `-f json`) lists sample counts, field presence, conflicting types
+  (written as unions; `--fail-on-conflict` fails) and notes.
+- The command is an export (`schema infer`) for the export gate; under
+  enforced PII masking `--enums` is refused. `--register SUBJECT` checks
+  compatibility when the subject exists, asks unless `--yes`, and registers
+  through the `schema register` path (write gate, audit, history);
+  `--dry-run` only checks.
+
+Library:
+
+- `ferrika-core`: `codec::schema_infer` (`Sampler`, `InferFormat`,
+  `InferOptions`, `Inferred`, `InferReport`).
+- `ferrika-ops`: `schema_infer::sample_topic` and its plan and fold helpers.
+
+MCP:
+
+- New read tool `infer_schema` (a record tool: hidden and refused under
+  `export: forbidden`, audited under `export: audited`; `enums` refused under
+  enforced masking).
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:

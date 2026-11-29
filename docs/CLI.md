@@ -251,7 +251,11 @@ findings, with the command for each fix), `list_brokers`, `list_topics`,
 filter; `topic` with `key` for the key subject, or `subject`, and `version`
 for an older one; needs the profile's registry URL and reads no records, so
 it is offered under `export: forbidden` too),
-`peek_messages` and `transform_preview`. None of them changes the cluster.
+`peek_messages`, `transform_preview` and `infer_schema` (a JSON Schema, Avro
+or Protobuf schema inferred from a sample of a topic's JSON records, as
+`ferrika schema infer` writes it, with its report; it registers nothing,
+passes the export gate like `peek_messages` and refuses `enums` while the
+policy enforces masking). None of them changes the cluster.
 `peek_messages` reads without a consumer group and masks emails, card
 numbers and tokens unless `mask_pii` is false. A broken `profiles.json` or
 an unknown `-p` profile stops the server at start instead of falling back to
@@ -1070,6 +1074,79 @@ ferrika schema diff-schema ./schemas/order-v1.avsc ./schemas/order-v2.avsc -m fu
 # Exit 1 when a field was added, deleted or changed (0 when none, 2 on errors)
 ferrika schema diff-schema ./schemas/order-v1.avsc ./schemas/order-v2.avsc --exit-code
 ```
+
+#### Inferring a schema for a topic without one (`ferrika schema infer`)
+
+`schema infer` reads a sample of a topic's JSON records (the newest 500,
+spread over the partitions; `-n`, `--from-beginning`, `--from-timestamp`,
+`-p PARTITION`), without a consumer group, and writes a schema for them:
+JSON Schema draft 2020-12 (the default), Avro or Protobuf (proto3).
+
+```bash
+# JSON Schema on stdout; the report (fields below the required ratio,
+# conflicting types, notes) goes to stderr
+ferrika schema infer orders
+
+# Avro into a file; fields present in at least 95% of the records are required
+ferrika schema infer orders --format avro --required-ratio 0.95 --namespace com.acme -o orders.avsc
+
+# Protobuf, with google.protobuf.Timestamp for RFC 3339 date-times
+ferrika schema infer orders --format protobuf --logical-types
+
+# The record keys instead of the values (plain-text keys are strings)
+ferrika schema infer orders --key
+
+# Check against the registry, then register (asks first unless --yes)
+ferrika schema infer orders --format avro --register orders-value --dry-run
+ferrika schema infer orders --format avro --register orders-value
+```
+
+How the schema is built:
+
+- Types per place: `integer` (Avro `long`, Protobuf `int64`, or `uint64` past
+  the int64 range), `number` when any value has a fraction (`double`),
+  `string`, `boolean`, nested objects (Avro records named after the topic
+  and the path, Protobuf nested messages) and arrays, with the items of every
+  array merged. A place that held `null` is nullable (`["string", "null"]`;
+  Avro `["null", T]` with `"default": null`; Protobuf `optional`).
+- `required`: the fields present in at least `--required-ratio` of the
+  objects at their place (default `1.0`, every one). In Avro and Protobuf the
+  other fields are optional.
+- Values of different types at one place (a string here, a number there)
+  are written as a union (Protobuf: `google.protobuf.Value`) and listed as
+  conflicts; `--fail-on-conflict` makes them an error.
+- Formats, only when every string at the place matches: `date-time`
+  (RFC 3339), `date`, `uuid`, `email`, `uri`.
+- Objects whose keys are data (ids, emails, dates, more than 200 keys, or
+  many keys none of which is in half the objects) become maps
+  (`additionalProperties`, Avro `map`, Protobuf `map<string, T>`); the keys
+  are not written. Keys Avro or Protobuf cannot use as field names
+  (`first-name`) make the object a map there too, with a note.
+- `--enums` writes strings with at most `--max-enum-values` (10) distinct
+  values, each seen about twice on average, as enums (JSON Schema `enum`,
+  Avro `enum` when the values are Avro names; Protobuf keeps strings). Values
+  under sensitive keys (passwords, tokens, accounts, names) and values the
+  PII masking would change never become enum values.
+- `--logical-types`: Avro `timestamp-millis` for integers that all read as
+  epoch milliseconds (2000 to 2100) and `uuid` for UUID strings; Protobuf
+  `google.protobuf.Timestamp` for date-times. `--no-additional-properties`
+  closes JSON Schema records (`additionalProperties: false`).
+- Fields are sorted by name and Protobuf fields numbered in that order, so
+  the same records give the same schema. Records that are not JSON, without
+  a value, or in Schema Registry wire format (the topic already has a
+  schema; the ids are named) are counted and left out.
+
+The schema names the records' fields, so `schema infer` passes the export
+gate like `consume` (`-o` as a file export; stdout when redirected); under
+enforced PII masking `--enums` is refused. `--register SUBJECT` is a
+`schema register` for the write gate (not with `--dry-run`): when the subject
+exists, the registry first checks the schema under the subject's
+compatibility level (against every version, or the latest where that is not
+supported) and an incompatible schema is not registered; then it is
+registered through the same path as `schema register` (audit entry and
+change history, so `ferrika undo` soft-deletes the version). `-f json`
+prints one document with the schema text, the sample counts, the report and
+the registration.
 
 ### 8. Synthetic Mock Event Generator (`ferrika generate`)
 ```bash

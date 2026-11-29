@@ -142,6 +142,8 @@ jobs:
         run: python3 tools/e2e/smoke.py target/debug/ferrika --broker localhost:9092
       - name: MCP smoke test
         run: python3 tools/e2e/mcp_smoke.py target/debug/ferrika --broker localhost:9092
+      - name: Schema inference smoke test
+        run: python3 tools/e2e/schema_infer_smoke.py target/debug/ferrika --broker localhost:9092
       - name: Company policy smoke test
         # Debug build: reads the policy from FERRIKA_POLICY_DIR (a temp dir).
         run: python3 tools/e2e/policy_smoke.py target/debug/ferrika --broker localhost:9092 --broker2 localhost:29092
