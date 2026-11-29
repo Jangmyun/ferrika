@@ -9,6 +9,19 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Numeric field series (library)
+
+Additive library API (the CLI's behaviour is unchanged):
+
+- `ferrika_ops::field_series`: `bucketize` puts `SeriesPoint`s (a timestamp
+  and a value) on a fixed grid of time buckets (start, width, count, so it
+  can line up with a front end's own timeline) and summarises each bucket
+  with an `Agg`: `Count`, `Min`, `Max`, `Avg`, `Sum` or `P95` (nearest rank,
+  `ceil(0.95 × n)`). Points outside the grid and non-finite values are
+  ignored; the input need not be sorted. `numeric_histogram` counts values
+  in equal-width bins; `numeric_value` reads a number from a JSON number or
+  a numeric string.
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:
