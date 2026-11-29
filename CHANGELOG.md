@@ -23,7 +23,9 @@ Added:
   type Ferrika does not decode and a Protobuf value read by field numbers
   do not count. `decode_error_message` names every failure of the value
   and the key, transient ones included (`value: decode failed: …`,
-  `key: lookup failed: …`), and is missing when nothing failed. Find or skip poison
+  `key: lookup failed: …`), and is missing when nothing failed.
+  `transform` does not report decode failures (`decode_error` is always
+  `false` there) and warns when a `--filter` names either field. Find or skip poison
   records with `consume orders-v1 -b -D --where 'decode_error'` or
   `--where 'not decode_error'`. Field completion offers both names.
 - `dlq inspect --mask-pii` masks PII in the shown keys, payload previews,

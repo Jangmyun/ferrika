@@ -281,6 +281,47 @@ fn check_args(args: &TransformArgs) -> Result<(), String> {
     }
 }
 
+/// Whether a filter expression names `decode_error` or
+/// `decode_error_message` as a record field (not inside a quoted string,
+/// nor as a part of a path such as `$.decode_error`).
+fn mentions_decode_error(expr: &str) -> bool {
+    let mut chars = expr.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            // Skip the quoted text; only the quote and `\` are escaped.
+            while let Some(q) = chars.next() {
+                if q == '\\' {
+                    chars.next();
+                } else if q == c {
+                    break;
+                }
+            }
+            previous = c;
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            let mut word = String::from(c);
+            while let Some(&n) = chars.peek() {
+                if !(n.is_ascii_alphanumeric() || n == '_') {
+                    break;
+                }
+                word.push(n);
+                chars.next();
+            }
+            let field = !matches!(previous, '.' | '$');
+            if field
+                && (word.eq_ignore_ascii_case("decode_error")
+                    || word.eq_ignore_ascii_case("decode_error_message"))
+            {
+                return true;
+            }
+            previous = 'a';
+        } else if !c.is_whitespace() {
+            previous = c;
+        }
+    }
+    false
+}
+
 /// The summary of a run of `args`.
 fn run_summary(
     args: &TransformArgs,
@@ -388,6 +429,18 @@ pub(crate) async fn run(args: TransformArgs, global: &GlobalOpts) -> KafkaResult
     )
     .map_err(KafkaError::config)?;
     let digest = pipeline.digest();
+    if args
+        .steps
+        .0
+        .iter()
+        .any(|(kind, text)| *kind == StepKind::Filter && mentions_decode_error(text))
+    {
+        eprintln!(
+            "{} transform does not report decode failures: decode_error is always false and \
+             decode_error_message always missing here. Use consume -D --where to find poison records.",
+            "warning:".yellow().bold()
+        );
+    }
     let policy = crate::governance::policy::current();
     // A writing run was checked in `main` (`authorize`); a dry run prints
     // records, so it must mask them first just the same.
@@ -693,6 +746,26 @@ mod tests {
             run_summary(&plain, &stats, &transform, pipeline().digest()).audit_detail(),
             run_summary(&bounded, &stats, &transform, pipeline().digest()).audit_detail()
         );
+    }
+
+    #[test]
+    fn filters_naming_decode_error_are_found() {
+        for (expr, found) in [
+            ("decode_error", true),
+            ("not decode_error", true),
+            ("!DECODE_ERROR", true),
+            ("$.amount > 1 && decode_error_message contains \"x\"", true),
+            ("(decode_error)", true),
+            ("$.decode_error == true", false),
+            ("headers.decode_error exists", false),
+            (r#"$.note == "decode_error""#, false),
+            (r#"key == 'it''s decode_error'"#, false),
+            (r#"$.a == "say \"decode_error\"" "#, false),
+            ("$.decode_errors > 0", false),
+            ("decode_errors", false),
+        ] {
+            assert_eq!(mentions_decode_error(expr), found, "{expr}");
+        }
     }
 
     #[test]
