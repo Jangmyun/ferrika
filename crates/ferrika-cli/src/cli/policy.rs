@@ -56,7 +56,12 @@ pub enum PolicyCommand {
         /// Write it to this file (UTF-8) instead of stdout
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Include example mask_rules (format 3: needs a Ferrika build that reads it)
+        #[arg(long)]
+        mask_rules: bool,
     },
+    /// Try a policy's mask_rules on sample records before signing it
+    Preview(crate::cli::policy_preview::PreviewArgs),
 }
 
 const EXAMPLE: &str = r#"{
@@ -72,6 +77,30 @@ const EXAMPLE: &str = r#"{
 }
 "#;
 
+/// [`EXAMPLE`] with custom masking rules (format 3).
+const EXAMPLE_MASK_RULES: &str = r#"{
+  "issuer": "보안팀",
+  "issued_at": "2026-11-02",
+  "rules": {
+    "read_only": ["prod-*"],
+    "forbid": ["topics.delete", "topics.purge", "offsets.reset", "acl.change"],
+    "masking": "enforced",
+    "unmask": "with_reason",
+    "audit": "required",
+    "mask_rules": [
+      { "id": "customer-email", "field": "$.customer.email", "action": "email_domain_only",
+        "note": "support needs the domain" },
+      { "id": "iban", "field": "**.iban", "action": { "keep_last": 4 } },
+      { "id": "card-header", "field": "header:x-card-number", "action": { "replace": "[CARD]" } },
+      { "id": "order-ref", "pattern": "ORD-[0-9]{6}", "action": "mask" },
+      { "id": "internal-notes", "field": "$.internal_notes", "action": "remove" },
+      { "id": "public-contact", "field": "$.support.email", "action": "keep",
+        "note": "the public support address, not personal data" }
+    ]
+  }
+}
+"#;
+
 pub fn run(args: PolicyArgs, global: &GlobalOpts) -> anyhow::Result<()> {
     match args.command {
         PolicyCommand::Keygen { out, force } => keygen(&out, force, global.wants_json(false)),
@@ -83,13 +112,20 @@ pub fn run(args: PolicyArgs, global: &GlobalOpts) -> anyhow::Result<()> {
             show(policy::current(), global);
             Ok(())
         }
-        PolicyCommand::Example { out: None } => {
-            print!("{EXAMPLE}");
+        PolicyCommand::Preview(args) => crate::cli::policy_preview::run(args, global),
+        PolicyCommand::Example {
+            out: None,
+            mask_rules,
+        } => {
+            print!("{}", example(mask_rules));
             Ok(())
         }
         // A file, because Windows PowerShell 5 re-encodes piped output.
-        PolicyCommand::Example { out: Some(path) } => {
-            std::fs::write(&path, EXAMPLE)?;
+        PolicyCommand::Example {
+            out: Some(path),
+            mask_rules,
+        } => {
+            std::fs::write(&path, example(mask_rules))?;
             if global.wants_json(false) {
                 output::print_json(&serde_json::json!({ "written": path }))?;
             } else {
@@ -97,6 +133,14 @@ pub fn run(args: PolicyArgs, global: &GlobalOpts) -> anyhow::Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+fn example(mask_rules: bool) -> &'static str {
+    if mask_rules {
+        EXAMPLE_MASK_RULES
+    } else {
+        EXAMPLE
     }
 }
 
@@ -482,6 +526,41 @@ fn environment_lines(rules: &PolicyRules) -> Vec<String> {
     lines
 }
 
+/// The custom masking rules for `policy show`, one line each in policy
+/// order. Empty without them, so other output is unchanged.
+fn mask_rule_lines(rules: &PolicyRules) -> Vec<String> {
+    rules
+        .mask_rules
+        .iter()
+        .enumerate()
+        .map(|(i, rule)| {
+            let head = if i == 0 {
+                "mask rules:       "
+            } else {
+                "                  "
+            };
+            let mut target = Vec::new();
+            if let Some(field) = &rule.field {
+                target.push(field.clone());
+            }
+            if let Some(pattern) = &rule.pattern {
+                target.push(format!("/{pattern}/"));
+            }
+            let note = rule
+                .note
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            format!(
+                "{head} {}: {} → {}{note}",
+                rule.id,
+                target.join(" "),
+                rule.action.describe()
+            )
+        })
+        .collect()
+}
+
 /// `rules` for `-f json policy show`: as signed, plus `export`,
 /// `export_clusters`, `watermark` and `copy_down` even at their defaults,
 /// which the payload leaves out.
@@ -500,6 +579,8 @@ fn rules_json(rules: &PolicyRules) -> serde_json::Value {
             .or_insert_with(|| serde_json::json!(rules.mcp_write));
         map.entry("copy_down")
             .or_insert_with(|| serde_json::json!(rules.copy_down));
+        map.entry("mask_rules")
+            .or_insert_with(|| serde_json::json!(rules.mask_rules));
     }
     value
 }
@@ -623,6 +704,9 @@ fn show(policy: &EffectivePolicy, global: &GlobalOpts) {
         println!("  {line}");
     }
     for line in environment_lines(&rules) {
+        println!("  {line}");
+    }
+    for line in mask_rule_lines(&rules) {
         println!("  {line}");
     }
     if let Some(forward) = &rules.audit_forward {
@@ -839,8 +923,34 @@ mod tests {
     }
 
     #[test]
+    fn the_mask_rules_example_is_format_3_and_valid() {
+        let payload = policy::parse_payload(example(true)).unwrap();
+        assert_eq!(payload.format(), crate::model::policy::POLICY_FORMAT_V3);
+        assert_eq!(payload.rules.mask_rules.len(), 6);
+        let lines = mask_rule_lines(&payload.rules);
+        assert_eq!(
+            lines[0],
+            "mask rules:        customer-email: $.customer.email → email_domain_only (support needs the domain)"
+        );
+        assert_eq!(lines[1], "                   iban: **.iban → keep_last 4");
+        assert_eq!(
+            lines[3],
+            "                   order-ref: /ORD-[0-9]{6}/ → mask"
+        );
+        assert!(mask_rule_lines(&PolicyRules::default()).is_empty());
+        assert_eq!(
+            rules_json(&PolicyRules::default())["mask_rules"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            rules_json(&payload.rules)["mask_rules"][1]["action"],
+            serde_json::json!({"keep_last": 4})
+        );
+    }
+
+    #[test]
     fn example_stays_format_1_for_older_builds() {
-        let payload = policy::parse_payload(EXAMPLE).unwrap();
+        let payload = policy::parse_payload(example(false)).unwrap();
         assert!(payload.rules.read_only_brokers.is_empty());
         assert_ne!(payload.format(), crate::model::policy::POLICY_FORMAT_V2);
         assert!(payload.rules.unknown_forbid_entries().is_empty());

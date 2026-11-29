@@ -1,8 +1,16 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::model::policy::MaskAction;
+
+mod rules;
+
+pub use rules::{
+    MaskRules, RuleHit, MAX_KEEP_LAST, MAX_MASK_RULES, MAX_PATTERN_LEN, MAX_RULE_ID_LEN,
+};
 
 /// Classification of detected PII or sensitive secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,18 +409,18 @@ pub fn mask_person_name(name: &str, strategy: MaskStrategy) -> String {
 /// Masks the strings under a name key: a string, or the strings of an array
 /// (`"recipients": ["김민준", "이서연"]`). Objects and other values are
 /// masked as usual (`"customer": {"name": …}` reaches `name` on its own).
-fn mask_name_value(value: &mut Value, strategy: MaskStrategy, depth: usize) {
+fn mask_name_value(value: &mut Value, strategy: MaskStrategy, depth: usize, walk: &mut Walk) {
     match value {
-        Value::String(s) => *s = mask_person_name(s, strategy),
+        Value::String(s) => *s = mask_person_name(&walk.patterns(s), strategy),
         Value::Array(items) => {
             for item in items {
                 match item {
-                    Value::String(s) => *s = mask_person_name(s, strategy),
-                    other => mask_json_at(other, strategy, depth),
+                    Value::String(s) => *s = mask_person_name(&walk.patterns(s), strategy),
+                    other => mask_json_at(other, strategy, depth, walk),
                 }
             }
         }
-        other => mask_json_at(other, strategy, depth),
+        other => mask_json_at(other, strategy, depth, walk),
     }
 }
 
@@ -656,9 +664,204 @@ pub fn mask_ssn(_ssn: &str, strategy: MaskStrategy) -> String {
     }
 }
 
-/// Recursively traverses a JSON value and masks all sensitive keys and detected PII values.
+/// Recursively traverses a JSON value and masks all sensitive keys and
+/// detected PII values, after the installed custom rules (see
+/// [`install_rules`]).
 pub fn mask_json_value(value: &mut Value, strategy: MaskStrategy) {
-    mask_json_at(value, strategy, 0);
+    let rules = installed_rules();
+    mask_json_root(value, strategy, &mut Walk::record(&rules, None));
+}
+
+/// [`mask_json_value`] with `rules` instead of the installed ones; returns
+/// where each custom rule changed something.
+pub fn mask_json_value_with(
+    value: &mut Value,
+    strategy: MaskStrategy,
+    rules: &MaskRules,
+) -> Vec<RuleHit> {
+    let mut hits = Vec::new();
+    mask_json_root(value, strategy, &mut Walk::record(rules, Some(&mut hits)));
+    hits
+}
+
+/// The custom rules every `mask_*` function applies before the built-in
+/// detection: the company policy's `mask_rules` once installed (none by
+/// default). Read on each call; the `*_with` functions take rules
+/// explicitly instead.
+static INSTALLED_RULES: LazyLock<RwLock<Arc<MaskRules>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(MaskRules::default())));
+
+/// Makes `rules` the custom masking rules of this process (the policy's
+/// `mask_rules`, installed where the policy is loaded).
+pub fn install_rules(rules: Arc<MaskRules>) {
+    match INSTALLED_RULES.write() {
+        Ok(mut guard) => *guard = rules,
+        Err(poisoned) => *poisoned.into_inner() = rules,
+    }
+}
+
+/// The custom masking rules of this process.
+pub fn installed_rules() -> Arc<MaskRules> {
+    match INSTALLED_RULES.read() {
+        Ok(guard) => Arc::clone(&guard),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+    }
+}
+
+/// State of one masking pass: the custom rules, the key path of the value
+/// being masked (record keys and payloads only), the pattern rules active
+/// there and, for previews, where the rules fired.
+struct Walk<'r, 'h> {
+    rules: &'r MaskRules,
+    /// Whether field paths are tracked: a record key or payload with rules.
+    paths: bool,
+    path: Vec<String>,
+    /// Pattern rules applying to the current value, in policy order.
+    active: Vec<usize>,
+    /// Set for a header value: hits are located at `header:<name>`.
+    header: Option<String>,
+    hits: Option<&'h mut Vec<RuleHit>>,
+}
+
+impl<'r, 'h> Walk<'r, 'h> {
+    /// A record key or payload: path rules and pattern rules apply.
+    fn record(rules: &'r MaskRules, hits: Option<&'h mut Vec<RuleHit>>) -> Self {
+        Self {
+            rules,
+            paths: !rules.is_empty(),
+            path: Vec::new(),
+            active: rules.pattern_rules_anywhere().collect(),
+            header: None,
+            hits,
+        }
+    }
+
+    /// A header value: pattern rules without a field and those for this
+    /// header apply; `$` paths do not.
+    fn header(rules: &'r MaskRules, name: &str, hits: Option<&'h mut Vec<RuleHit>>) -> Self {
+        let mut active: Vec<usize> = rules
+            .pattern_rules_anywhere()
+            .chain(rules.header_pattern_rules(name))
+            .collect();
+        active.sort_unstable();
+        active.dedup();
+        Self {
+            rules,
+            paths: false,
+            path: Vec::new(),
+            active,
+            header: Some(name.to_string()),
+            hits,
+        }
+    }
+
+    fn location(&self) -> String {
+        match &self.header {
+            Some(name) => format!("header:{name}"),
+            None if self.path.is_empty() => "$".to_string(),
+            None => format!("$.{}", self.path.join(".")),
+        }
+    }
+
+    fn hit(&mut self, rule: usize, original: &str) {
+        if self.hits.is_none() {
+            return;
+        }
+        let hit = RuleHit {
+            rule_id: self.rules.id(rule).to_string(),
+            location: self.location(),
+            original: original.to_string(),
+        };
+        if let Some(hits) = self.hits.as_deref_mut() {
+            hits.push(hit);
+        }
+    }
+
+    /// `text` with the active pattern rules applied, in policy order.
+    fn patterns(&mut self, text: &str) -> String {
+        if self.active.is_empty() {
+            return text.to_string();
+        }
+        let mut current = text.to_string();
+        for rule in self.active.clone() {
+            let mut matched = Vec::new();
+            if let Some(next) = self
+                .rules
+                .replace_matches(rule, &current, |m| matched.push(m.to_string()))
+            {
+                current = next;
+            }
+            for m in matched {
+                self.hit(rule, &m);
+            }
+        }
+        current
+    }
+
+    /// Free text: the active pattern rules, then the built-in detection.
+    fn text(&mut self, text: &str, strategy: MaskStrategy) -> String {
+        mask_text_builtin(&self.patterns(text), strategy)
+    }
+
+    /// Applies the first field rule without a pattern that matches the
+    /// current path, if any. `Some(false)` means the field is removed;
+    /// `Some(true)` that the value is final (no other rule and no built-in
+    /// detection below it); `None` that no such rule matches.
+    fn whole_value(&mut self, value: &mut Value) -> Option<bool> {
+        let rule = self.rules.whole_value_rule(&self.path)?;
+        let action = self.rules.action(rule)?.clone();
+        if self.hits.is_some() {
+            let original = match &*value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            self.hit(rule, &original);
+        }
+        if matches!(action, MaskAction::Remove) && !self.path.is_empty() {
+            return Some(false);
+        }
+        rules::apply_value(&action, value);
+        Some(true)
+    }
+
+    /// Activates the pattern rules whose field matches the current path.
+    /// Returns the active rules before, for [`Self::leave`].
+    fn enter(&mut self) -> Option<Vec<usize>> {
+        let new: Vec<usize> = self
+            .rules
+            .pattern_rules_at(&self.path)
+            .into_iter()
+            .filter(|r| !self.active.contains(r))
+            .collect();
+        if new.is_empty() {
+            return None;
+        }
+        let saved = self.active.clone();
+        self.active.extend(new);
+        self.active.sort_unstable();
+        Some(saved)
+    }
+
+    fn leave(&mut self, saved: Option<Vec<usize>>) {
+        if let Some(saved) = saved {
+            self.active = saved;
+        }
+    }
+}
+
+/// Masks a whole document: a field rule for `$` decides it alone;
+/// otherwise every value is masked by [`mask_json_at`].
+fn mask_json_root(value: &mut Value, strategy: MaskStrategy, walk: &mut Walk) {
+    if !walk.paths {
+        mask_json_at(value, strategy, 0, walk);
+        return;
+    }
+    if walk.whole_value(value).is_some() {
+        return;
+    }
+    let saved = walk.enter();
+    mask_json_at(value, strategy, 0, walk);
+    walk.leave(saved);
 }
 
 /// How many times a JSON document encoded inside a JSON string is unpacked
@@ -680,7 +883,7 @@ fn embedded_json(text: &str) -> Option<Value> {
 /// `key` with PII masked; a masked key that collides with one already in
 /// `map` gets a `#n` suffix so no field is dropped.
 fn masked_key(key: &str, strategy: MaskStrategy, map: &serde_json::Map<String, Value>) -> String {
-    let masked = mask_text(key, strategy);
+    let masked = mask_text_builtin(key, strategy);
     if masked == key || !map.contains_key(&masked) {
         return masked;
     }
@@ -690,33 +893,37 @@ fn masked_key(key: &str, strategy: MaskStrategy, map: &serde_json::Map<String, V
         .unwrap_or(masked)
 }
 
-fn mask_json_at(value: &mut Value, strategy: MaskStrategy, depth: usize) {
+fn mask_json_at(value: &mut Value, strategy: MaskStrategy, depth: usize, walk: &mut Walk) {
     match value {
         Value::Object(map) => {
             let entries = std::mem::take(map);
             for (key, mut val) in entries {
-                mask_json_field(&key, &mut val, strategy, depth);
+                if !mask_json_member(&key, &mut val, strategy, depth, walk) {
+                    continue;
+                }
                 // Keys can carry PII too (`{"jane@x.com": …}`).
                 let key = masked_key(&key, strategy, map);
                 map.insert(key, val);
             }
         }
+        // Arrays are passed through: their items have the array's path.
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                mask_json_at(item, strategy, depth);
+                mask_json_at(item, strategy, depth, walk);
             }
         }
+        // An embedded document is passed through the same way.
         Value::String(s) => match embedded_json(s) {
             Some(mut inner) if depth < MAX_EMBEDDED_JSON_DEPTH => {
-                mask_json_at(&mut inner, strategy, depth + 1);
+                mask_json_at(&mut inner, strategy, depth + 1, walk);
                 *s = inner.to_string();
             }
-            _ => *s = mask_text(s, strategy),
+            _ => *s = walk.text(s, strategy),
         },
         // Card and resident numbers are often sent as JSON numbers.
         Value::Number(n) => {
             let text = n.to_string();
-            let masked = mask_text(&text, strategy);
+            let masked = walk.text(&text, strategy);
             if masked != text {
                 *value = Value::String(masked);
             }
@@ -725,8 +932,42 @@ fn mask_json_at(value: &mut Value, strategy: MaskStrategy, depth: usize) {
     }
 }
 
+/// Masks one object member: a custom field rule for its path first (which
+/// decides the value alone), else the built-in rules with the pattern rules
+/// for its path active. False when a rule removes the member.
+fn mask_json_member(
+    key: &str,
+    val: &mut Value,
+    strategy: MaskStrategy,
+    depth: usize,
+    walk: &mut Walk,
+) -> bool {
+    if !walk.paths {
+        mask_json_field(key, val, strategy, depth, walk);
+        return true;
+    }
+    walk.path.push(key.to_string());
+    let keep = match walk.whole_value(val) {
+        Some(keep) => keep,
+        None => {
+            let saved = walk.enter();
+            mask_json_field(key, val, strategy, depth, walk);
+            walk.leave(saved);
+            true
+        }
+    };
+    walk.path.pop();
+    keep
+}
+
 /// Masks the value of one object field, judged by its (unmasked) key.
-fn mask_json_field(key: &str, val: &mut Value, strategy: MaskStrategy, depth: usize) {
+fn mask_json_field(
+    key: &str,
+    val: &mut Value,
+    strategy: MaskStrategy,
+    depth: usize,
+    walk: &mut Walk,
+) {
     let account = is_account_key(key)
         && match &*val {
             Value::String(s) => looks_like_account(s),
@@ -750,9 +991,9 @@ fn mask_json_field(key: &str, val: &mut Value, strategy: MaskStrategy, depth: us
             MaskStrategy::Partial => Value::String("****".to_string()),
         };
     } else if is_name_key(key) {
-        mask_name_value(val, strategy, depth);
+        mask_name_value(val, strategy, depth, walk);
     } else {
-        mask_json_at(val, strategy, depth);
+        mask_json_at(val, strategy, depth, walk);
     }
 }
 
@@ -843,7 +1084,29 @@ fn looks_like_basic_credentials(token: &str) -> bool {
 /// Masks every card number, email address, SSN and secret token in free
 /// text, wherever it appears (plain-text payloads as well as JSON strings).
 /// Unlike the `detect_*` helpers, this replaces all occurrences, not the first.
+/// The installed custom pattern rules without a field (see
+/// [`install_rules`]) are applied first.
 pub fn mask_text(input: &str, strategy: MaskStrategy) -> String {
+    let rules = installed_rules();
+    if rules.is_empty() {
+        return mask_text_builtin(input, strategy);
+    }
+    Walk::record(&rules, None).text(input, strategy)
+}
+
+/// [`mask_text`] with `rules` instead of the installed ones.
+pub fn mask_text_with(
+    input: &str,
+    strategy: MaskStrategy,
+    rules: &MaskRules,
+) -> (String, Vec<RuleHit>) {
+    let mut hits = Vec::new();
+    let text = Walk::record(rules, Some(&mut hits)).text(input, strategy);
+    (text, hits)
+}
+
+/// The built-in detection alone.
+fn mask_text_builtin(input: &str, strategy: MaskStrategy) -> String {
     let text = SECRET_RE.replace_all(input, "[REDACTED_SECRET]");
     let text = redact_private_keys(&text);
     let text = BASIC_RE.replace_all(&text, |c: &Captures| {
@@ -883,9 +1146,26 @@ pub fn mask_text(input: &str, strategy: MaskStrategy) -> String {
 /// text, a `"password"` field would only be masked if its value looked
 /// like a known pattern.
 pub fn mask_payload(payload: &str, strategy: MaskStrategy) -> String {
+    let rules = installed_rules();
+    mask_payload_in(payload, strategy, &mut Walk::record(&rules, None))
+}
+
+/// [`mask_payload`] with `rules` instead of the installed ones; returns
+/// where each custom rule changed something.
+pub fn mask_payload_with(
+    payload: &str,
+    strategy: MaskStrategy,
+    rules: &MaskRules,
+) -> (String, Vec<RuleHit>) {
+    let mut hits = Vec::new();
+    let text = mask_payload_in(payload, strategy, &mut Walk::record(rules, Some(&mut hits)));
+    (text, hits)
+}
+
+fn mask_payload_in(payload: &str, strategy: MaskStrategy, walk: &mut Walk) -> String {
     let body = payload.strip_prefix('\u{FEFF}').unwrap_or(payload);
     if let Ok(mut json) = serde_json::from_str::<Value>(body) {
-        mask_json_value(&mut json, strategy);
+        mask_json_root(&mut json, strategy, walk);
         return json.to_string();
     }
     let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -896,7 +1176,7 @@ pub fn mask_payload(payload: &str, strategy: MaskStrategy) -> String {
             .collect();
         if let Some(mut docs) = parsed {
             for doc in &mut docs {
-                mask_json_value(doc, strategy);
+                mask_json_root(doc, strategy, walk);
             }
             return docs
                 .iter()
@@ -905,7 +1185,7 @@ pub fn mask_payload(payload: &str, strategy: MaskStrategy) -> String {
                 .join("\n");
         }
     }
-    mask_text(payload, strategy)
+    walk.text(payload, strategy)
 }
 
 /// Masks one record field for display: UTF-8 text through [`mask_payload`],
@@ -915,11 +1195,27 @@ pub fn mask_payload(payload: &str, strategy: MaskStrategy) -> String {
 /// are often valid UTF-8, and scanned as text their names and passwords
 /// would pass, since only field names say what they are.
 pub fn mask_bytes(bytes: &[u8], strategy: MaskStrategy) -> String {
+    let rules = installed_rules();
+    mask_bytes_in(bytes, strategy, &mut Walk::record(&rules, None))
+}
+
+/// [`mask_bytes`] with `rules` instead of the installed ones.
+pub fn mask_bytes_with(
+    bytes: &[u8],
+    strategy: MaskStrategy,
+    rules: &MaskRules,
+) -> (String, Vec<RuleHit>) {
+    let mut hits = Vec::new();
+    let text = mask_bytes_in(bytes, strategy, &mut Walk::record(rules, Some(&mut hits)));
+    (text, hits)
+}
+
+fn mask_bytes_in(bytes: &[u8], strategy: MaskStrategy, walk: &mut Walk) -> String {
     if bytes.len() >= 5 && bytes[0] == 0 {
         return format!("[schema-encoded {} bytes hidden]", bytes.len());
     }
     match std::str::from_utf8(bytes) {
-        Ok(text) => mask_payload(text, strategy),
+        Ok(text) => mask_payload_in(text, strategy, walk),
         Err(_) => format!("[binary {} bytes hidden]", bytes.len()),
     }
 }
@@ -929,9 +1225,40 @@ pub fn mask_bytes(bytes: &[u8], strategy: MaskStrategy) -> String {
 /// `authorization`, `password`…) are hidden whole, names (`customer_name`)
 /// and account numbers partially, anything else through [`mask_bytes`].
 pub fn mask_header_value(name: &str, value: &[u8], strategy: MaskStrategy) -> String {
+    let rules = installed_rules();
+    mask_header_in(name, value, strategy, &mut Walk::header(&rules, name, None))
+}
+
+/// [`mask_header_value`] with `rules` instead of the installed ones.
+pub fn mask_header_value_with(
+    name: &str,
+    value: &[u8],
+    strategy: MaskStrategy,
+    rules: &MaskRules,
+) -> (String, Vec<RuleHit>) {
+    let mut hits = Vec::new();
+    let text = mask_header_in(
+        name,
+        value,
+        strategy,
+        &mut Walk::header(rules, name, Some(&mut hits)),
+    );
+    (text, hits)
+}
+
+/// A header value: a custom rule for the header without a pattern decides
+/// it alone; otherwise the pattern rules, then the built-in rules.
+fn mask_header_in(name: &str, value: &[u8], strategy: MaskStrategy, walk: &mut Walk) -> String {
     let Ok(text) = std::str::from_utf8(value) else {
-        return mask_bytes(value, strategy);
+        // Binary values are hidden whole, whatever the rules say.
+        return mask_bytes_in(value, strategy, walk);
     };
+    if let Some(rule) = walk.rules.whole_header_rule(name) {
+        if let Some(action) = walk.rules.action(rule).cloned() {
+            walk.hit(rule, text);
+            return rules::apply_text(&action, text);
+        }
+    }
     // Header names are usually kebab-case: `x-api-key` should match `api_key`.
     let snake = name.replace('-', "_");
     let lower = snake.to_ascii_lowercase();
@@ -954,9 +1281,9 @@ pub fn mask_header_value(name: &str, value: &[u8], strategy: MaskStrategy) -> St
     }
     // Custom headers often carry an `x-` prefix (`X-Customer-Name`).
     if is_name_key(name) || lower.strip_prefix("x_").is_some_and(is_name_key) {
-        return mask_person_name(text, strategy);
+        return mask_person_name(&walk.patterns(text), strategy);
     }
-    mask_payload(text, strategy)
+    mask_payload_in(text, strategy, walk)
 }
 
 /// One record with every field masked for display.
@@ -977,12 +1304,26 @@ pub fn mask_record<'a>(
     headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     strategy: MaskStrategy,
 ) -> MaskedRecord {
+    mask_record_with(key, payload, headers, strategy, &installed_rules())
+}
+
+/// [`mask_record`] with `rules` instead of the installed ones.
+pub fn mask_record_with<'a>(
+    key: Option<&[u8]>,
+    payload: Option<&[u8]>,
+    headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    strategy: MaskStrategy,
+    rules: &MaskRules,
+) -> MaskedRecord {
     MaskedRecord {
-        key: key.map(|b| mask_bytes(b, strategy)),
-        payload: payload.map(|b| mask_bytes(b, strategy)),
+        key: key.map(|b| mask_bytes_in(b, strategy, &mut Walk::record(rules, None))),
+        payload: payload.map(|b| mask_bytes_in(b, strategy, &mut Walk::record(rules, None))),
         headers: headers
             .into_iter()
-            .map(|(k, v)| (k.to_string(), mask_header_value(k, v, strategy)))
+            .map(|(k, v)| {
+                let masked = mask_header_in(k, v, strategy, &mut Walk::header(rules, k, None));
+                (k.to_string(), masked)
+            })
             .collect(),
     }
 }
@@ -1009,7 +1350,7 @@ pub fn scan_json_for_pii(
             for (key, val) in map {
                 // A key can itself be PII (an email as a map key), and the
                 // audit report prints the path: mask it.
-                let shown_key = mask_text(key, MaskStrategy::Redact);
+                let shown_key = mask_text_builtin(key, MaskStrategy::Redact);
                 let next_path = if current_path == "$" {
                     format!("$.{shown_key}")
                 } else {
@@ -1905,5 +2246,335 @@ mod tests {
         assert_eq!(ellipsize("한글입니다", 2), "한글...");
         assert_eq!(ellipsize("한글", 5), "한글");
         assert_eq!(ellipsize("a\u{1F600}b", 2), "a\u{1F600}...");
+    }
+
+    fn rule(
+        id: &str,
+        field: Option<&str>,
+        pattern: Option<&str>,
+        action: MaskAction,
+    ) -> crate::model::policy::MaskRuleSpec {
+        crate::model::policy::MaskRuleSpec {
+            id: id.to_string(),
+            field: field.map(str::to_string),
+            pattern: pattern.map(str::to_string),
+            action,
+            note: None,
+        }
+    }
+
+    fn hit_list(hits: &[RuleHit]) -> Vec<(String, String)> {
+        hits.iter()
+            .map(|h| (h.rule_id.clone(), h.location.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn custom_rules_apply_every_action_on_nested_objects_and_arrays() {
+        let rules = MaskRules::compile(&[
+            rule(
+                "drop",
+                Some("$.customer.ssn_note"),
+                None,
+                MaskAction::Remove,
+            ),
+            rule(
+                "tier",
+                Some("$.customer.tier"),
+                None,
+                MaskAction::Replace("[TIER]".into()),
+            ),
+            rule("sku", Some("$.items.sku"), None, MaskAction::Mask),
+            rule("iban", Some("**.iban"), None, MaskAction::KeepLast(4)),
+            rule(
+                "mail",
+                Some("$.customer.email"),
+                None,
+                MaskAction::EmailDomainOnly,
+            ),
+            rule(
+                "contact",
+                Some("$.customer.contact"),
+                None,
+                MaskAction::Keep,
+            ),
+            rule("order", None, Some("ORD-[0-9]{6}"), MaskAction::KeepLast(2)),
+            rule(
+                "vip",
+                Some("$.notes"),
+                Some("VIP-[A-Z]+"),
+                MaskAction::Replace("[VIP]".into()),
+            ),
+        ])
+        .unwrap();
+        let mut value = serde_json::json!({
+            "customer": {
+                "ssn_note": "x", "tier": "gold", "email": "kim@corp.com",
+                "contact": "lee@corp.com", "other": "park@corp.com"
+            },
+            "items": [{"sku": "AB-12"}, {"sku": "CD-34"}],
+            "bank": {"iban": "DE89-3704-0044-0532-0130-00"},
+            "ref": "ORD-123456 shipped",
+            "notes": "VIP-GOLD customer ORD-654321",
+            "other_notes": "VIP-GOLD"
+        });
+        let hits = mask_json_value_with(&mut value, MaskStrategy::Partial, &rules);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "customer": {
+                    "tier": "[TIER]", "email": "***@corp.com",
+                    // `keep`: no built-in masking on this path only.
+                    "contact": "lee@corp.com", "other": "p***k@corp.com"
+                },
+                "items": [{"sku": "**-**"}, {"sku": "**-**"}],
+                "bank": {"iban": "****-****-****-****-**30-00"},
+                "ref": "***-****56 shipped",
+                "notes": "[VIP] customer ***-****21",
+                "other_notes": "VIP-GOLD"
+            })
+        );
+        let mut found = hit_list(&hits);
+        found.sort();
+        let mut expected: Vec<(String, String)> = [
+            ("contact", "$.customer.contact"),
+            ("drop", "$.customer.ssn_note"),
+            ("iban", "$.bank.iban"),
+            ("mail", "$.customer.email"),
+            ("order", "$.notes"),
+            ("order", "$.ref"),
+            ("sku", "$.items.sku"),
+            ("sku", "$.items.sku"),
+            ("tier", "$.customer.tier"),
+            ("vip", "$.notes"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        expected.sort();
+        assert_eq!(found, expected);
+        let original = |id: &str| {
+            hits.iter()
+                .find(|h| h.rule_id == id)
+                .map(|h| h.original.clone())
+                .unwrap()
+        };
+        assert_eq!(original("mail"), "kim@corp.com");
+        assert_eq!(original("vip"), "VIP-GOLD");
+    }
+
+    #[test]
+    fn whole_value_rules_on_containers_and_the_root() {
+        let rules = MaskRules::compile(&[
+            rule("cust", Some("$.customer"), None, MaskAction::Mask),
+            rule("list", Some("$.cards"), None, MaskAction::KeepLast(4)),
+        ])
+        .unwrap();
+        let mut value = serde_json::json!({
+            "customer": {"name": "Kim", "age": 42, "vip": true},
+            "cards": ["4111-1111-1111-1111", 5500000000000004u64]
+        });
+        mask_json_value_with(&mut value, MaskStrategy::Partial, &rules);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "customer": {"name": "***", "age": "**", "vip": true},
+                "cards": ["****-****-****-1111", "************0004"]
+            })
+        );
+        let root = MaskRules::compile(&[rule(
+            "all",
+            Some("$"),
+            None,
+            MaskAction::Replace("[HIDDEN]".into()),
+        )])
+        .unwrap();
+        let (out, hits) = mask_payload_with(r#"{"a":1}"#, MaskStrategy::Partial, &root);
+        assert_eq!(out, r#""[HIDDEN]""#);
+        assert_eq!(hit_list(&hits), [("all".to_string(), "$".to_string())]);
+        let gone = MaskRules::compile(&[rule("all", Some("$"), None, MaskAction::Remove)]).unwrap();
+        assert_eq!(
+            mask_payload_with(r#"{"a":1}"#, MaskStrategy::Partial, &gone).0,
+            "null"
+        );
+    }
+
+    #[test]
+    fn keep_suppresses_built_in_detection_only_on_its_path() {
+        let rules = MaskRules::compile(&[rule("ok", Some("$.support.**"), None, MaskAction::Keep)])
+            .unwrap();
+        let payload = r#"{"support":{"email":"help@corp.com","password":"pw"},"email":"kim@corp.com","password":"pw"}"#;
+        let (out, _) = mask_payload_with(payload, MaskStrategy::Redact, &rules);
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["support"]["email"], "help@corp.com");
+        assert_eq!(out["support"]["password"], "pw");
+        assert_eq!(out["email"], "[REDACTED_EMAIL]");
+        assert_eq!(out["password"], "[REDACTED]");
+    }
+
+    #[test]
+    fn pattern_rules_run_before_built_in_detection() {
+        // A pattern rule's output still passes the built-in detection, and
+        // a match inside a name field is masked before the name is.
+        let rules = MaskRules::compile(&[rule(
+            "emp",
+            None,
+            Some("EMP[0-9]{4}"),
+            MaskAction::Replace("[EMP]".into()),
+        )])
+        .unwrap();
+        let (out, hits) = mask_payload_with(
+            "EMP1234 wrote to kim@corp.com",
+            MaskStrategy::Redact,
+            &rules,
+        );
+        assert_eq!(out, "[EMP] wrote to [REDACTED_EMAIL]");
+        assert_eq!(hit_list(&hits), [("emp".to_string(), "$".to_string())]);
+        let (out, _) =
+            mask_payload_with(r#"{"name":"EMP1234 Kim"}"#, MaskStrategy::Partial, &rules);
+        assert_eq!(out, r#"{"name":"[**** K**"}"#);
+        // Embedded JSON documents are passed through by paths too.
+        let rules = MaskRules::compile(&[rule(
+            "m",
+            Some("$.data.customer.email"),
+            None,
+            MaskAction::EmailDomainOnly,
+        )])
+        .unwrap();
+        let (out, hits) = mask_payload_with(
+            r#"{"data":"{\"customer\":{\"email\":\"kim@corp.com\"}}"}"#,
+            MaskStrategy::Partial,
+            &rules,
+        );
+        assert_eq!(
+            out,
+            r#"{"data":"{\"customer\":{\"email\":\"***@corp.com\"}}"}"#
+        );
+        assert_eq!(
+            hit_list(&hits),
+            [("m".to_string(), "$.data.customer.email".to_string())]
+        );
+    }
+
+    #[test]
+    fn header_rules_match_by_header_name() {
+        let rules = MaskRules::compile(&[
+            rule("card", Some("header:x-card"), None, MaskAction::KeepLast(4)),
+            rule("auth", Some("header:Authorization"), None, MaskAction::Keep),
+            rule(
+                "gone",
+                Some("header:x-internal-*"),
+                None,
+                MaskAction::Remove,
+            ),
+            rule("order", None, Some("ORD-[0-9]{6}"), MaskAction::Mask),
+            rule(
+                "trace",
+                Some("header:x-trace"),
+                Some("[0-9a-f]{8}"),
+                MaskAction::Replace("<id>".into()),
+            ),
+            rule("json", Some("$.email"), None, MaskAction::Keep),
+        ])
+        .unwrap();
+        let h = |name: &str, value: &str| {
+            mask_header_value_with(name, value.as_bytes(), MaskStrategy::Redact, &rules)
+        };
+        let (out, hits) = h("X-Card", "4111111111111111");
+        assert_eq!(out, "************1111");
+        assert_eq!(
+            hit_list(&hits),
+            [("card".to_string(), "header:X-Card".to_string())]
+        );
+        // `keep` wins over the built-in credential rule for this header.
+        assert_eq!(
+            h("authorization", "Bearer abcdefghijk").0,
+            "Bearer abcdefghijk"
+        );
+        assert_eq!(h("x-internal-note", "secret").0, "");
+        assert_eq!(h("x-ref", "ORD-123456").0, "***-******");
+        assert_eq!(h("x-trace", "deadbeef-ORD-123456").0, "<id>-***-******");
+        assert_eq!(h("x-other", "deadbeef").0, "deadbeef");
+        // `$` paths are for keys and payloads, not JSON header values.
+        assert_eq!(
+            h("x-json", r#"{"email":"kim@corp.com"}"#).0,
+            r#"{"email":"[REDACTED_EMAIL]"}"#
+        );
+        // Built-in header rules still apply to other headers.
+        assert_eq!(h("x-api-key", "k").0, "[REDACTED]");
+        let record = mask_record_with(
+            Some(b"ORD-123456"),
+            Some(br#"{"email":"kim@corp.com"}"#),
+            [("x-card", b"4111111111111111".as_slice())],
+            MaskStrategy::Redact,
+            &rules,
+        );
+        assert_eq!(record.key.as_deref(), Some("***-******"));
+        assert_eq!(
+            record.payload.as_deref(),
+            Some(r#"{"email":"kim@corp.com"}"#)
+        );
+        assert_eq!(
+            record.headers,
+            vec![("x-card".to_string(), "************1111".to_string())]
+        );
+    }
+
+    #[test]
+    fn no_rules_mask_exactly_as_before() {
+        let none = MaskRules::default();
+        for payload in [
+            r#"{"email":"kim@corp.com","card":"4111 1111 1111 1111","name":"김민준"}"#,
+            "plain kim@corp.com 900101-1234567",
+            "{\"a\":1}\n{\"password\":\"x\"}",
+        ] {
+            for strategy in [MaskStrategy::Partial, MaskStrategy::Redact] {
+                let (out, hits) = mask_payload_with(payload, strategy, &none);
+                assert_eq!(out, mask_payload(payload, strategy));
+                assert!(hits.is_empty());
+            }
+        }
+    }
+
+    /// Serialises the tests that change the installed rules. The rules they
+    /// install only match their own tokens, so tests running alongside are
+    /// not affected.
+    static INSTALL_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn installed_rules_reach_the_plain_mask_functions() {
+        let _guard = INSTALL_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let rules = MaskRules::compile(&[
+            rule(
+                "tok",
+                None,
+                Some("ZQXJ-[0-9]+"),
+                MaskAction::Replace("[ZQXJ]".into()),
+            ),
+            rule("fld", Some("$.zqxj_only"), None, MaskAction::Remove),
+            rule(
+                "hdr",
+                Some("header:x-zqxj"),
+                None,
+                MaskAction::Replace("[H]".into()),
+            ),
+        ])
+        .unwrap();
+        install_rules(Arc::new(rules));
+        let payload = mask_payload(r#"{"zqxj_only":1,"t":"ZQXJ-42"}"#, MaskStrategy::Partial);
+        let text = mask_text("id ZQXJ-7", MaskStrategy::Partial);
+        let header = mask_header_value("X-ZQXJ", b"v", MaskStrategy::Partial);
+        let mut value = serde_json::json!({"zqxj_only": 1});
+        mask_json_value(&mut value, MaskStrategy::Partial);
+        let record = mask_record(None, Some(b"ZQXJ-1"), [], MaskStrategy::Partial);
+        assert_eq!(installed_rules().len(), 3);
+        install_rules(Arc::new(MaskRules::default()));
+        assert_eq!(payload, r#"{"t":"[ZQXJ]"}"#);
+        assert_eq!(text, "id [ZQXJ]");
+        assert_eq!(header, "[H]");
+        assert_eq!(value, serde_json::json!({}));
+        assert_eq!(record.payload.as_deref(), Some("[ZQXJ]"));
+        assert!(installed_rules().is_empty());
+        assert_eq!(mask_text("id ZQXJ-7", MaskStrategy::Partial), "id ZQXJ-7");
     }
 }
