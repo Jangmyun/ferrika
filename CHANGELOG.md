@@ -26,8 +26,8 @@ Added:
   `==` with it are false. `-` subtracts only right after an operand, so
   `$.a-b` is still the field `a-b` and `-5` after an operator is still a
   number; existing expressions keep their meaning. A filter that starts
-  with a function call (`lower(key) == "a"`) counts as an expression in
-  search boxes.
+  with a function call written in lower case (`lower(key) == "a"`) counts
+  as an expression in search boxes.
 - `ferrika_core::model::expr`: `Expr::parse_value` reads a value without
   comparisons (`$.price * $.qty`) as a `ValueExpr`, evaluated with
   `ValueExpr::eval`/`eval_record`; `compare_values` is a total order for

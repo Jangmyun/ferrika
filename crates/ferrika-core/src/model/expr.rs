@@ -470,8 +470,9 @@ fn is_word_char(c: char) -> bool {
 /// leading `?` (as `--where` accepts), `$` followed by `.`, `[`, a space or
 /// nothing, a record field (`key`, `partition`, `offset`, `timestamp`,
 /// `decode_error`, `decode_error_message`, `headers.<name>`) followed by an
-/// operator, or a function name followed by `(` (`lower(key) == "a"`).
-/// `$100`, `$USD` or `key rotation` stay text.
+/// operator, or a function name in lower case followed by `(`
+/// (`lower(key) == "a"`). Names are matched as written, like record fields,
+/// so `$100`, `$USD`, `key rotation` or `String(` stay text.
 pub fn is_expression(query: &str) -> bool {
     let query = query.trim_start();
     if query.starts_with('?') {
@@ -484,7 +485,7 @@ pub fn is_expression(query: &str) -> bool {
             .is_none_or(|c| c == '.' || c == '[' || c.is_whitespace());
     }
     if let Some((name, _)) = query.split_once('(') {
-        if function_named(name).is_some() {
+        if FUNCTIONS.iter().any(|f| f.name == name) {
             return true;
         }
     }
@@ -802,10 +803,11 @@ pub(crate) fn lex(text: &str, mode: LexMode) -> (Vec<Spanned>, Option<String>) {
                     i += 1;
                 }
                 let s = &text[at(start)..at(i)];
-                // A whole number directly followed by a unit is a duration.
+                // A whole number directly followed by a unit is a duration;
+                // the unit ends where a word ends, so `5m-30s` subtracts.
                 let unit = DURATION_UNITS.iter().find(|(u, _)| {
                     let end = i + u.chars().count();
-                    text[at(i)..].starts_with(u) && !ch(end).is_some_and(is_name_char)
+                    text[at(i)..].starts_with(u) && !ch(end).is_some_and(is_word_char)
                 });
                 if let Some((u, unit_ms)) = unit {
                     i += u.chars().count();
@@ -1352,7 +1354,7 @@ impl<'a, 'r> Ctx<'a, 'r> {
                 }
                 Some(current.clone())
             }
-            Val::Neg(inner) => match num(&self.value(inner)?)? {
+            Val::Neg(inner) => match arith_num(&self.value(inner)?)? {
                 Num::Int(i) => int_value(i.checked_neg()?),
                 Num::Float(f) => float_value(-f),
             },
@@ -1408,7 +1410,7 @@ impl<'a, 'r> Ctx<'a, 'r> {
             )),
             Func::Contains => Some(Value::Bool(contains(first, second?))),
             Func::Number => match first {
-                Value::Number(_) | Value::String(_) => num_value(num(first)?),
+                Value::Number(_) | Value::String(_) => num_value(arith_num(first)?),
                 _ => None,
             },
             Func::Int => match first {
@@ -1422,7 +1424,7 @@ impl<'a, 'r> Ctx<'a, 'r> {
                 _ => None,
             },
             Func::String => Some(Value::String(text(first))),
-            Func::Abs => match num(first)? {
+            Func::Abs => match arith_num(first)? {
                 Num::Int(i) => int_value(i.checked_abs()?),
                 Num::Float(f) => float_value(f.abs()),
             },
@@ -1455,6 +1457,18 @@ fn num(value: &Value) -> Option<Num> {
     as_number(value).filter(|f| f.is_finite()).map(Num::Float)
 }
 
+/// [`num`] for arithmetic and conversions: an integer string beyond the
+/// i64/u64 range (only strings can hold one; such JSON numbers are already
+/// floats) is used as a float, as the same number in JSON would be.
+fn arith_num(value: &Value) -> Option<Num> {
+    match num(value)? {
+        Num::Int(i) if i64::try_from(i).is_err() && u64::try_from(i).is_err() => {
+            Some(Num::Float(i as f64))
+        }
+        n => Some(n),
+    }
+}
+
 fn int_value(i: i128) -> Option<Value> {
     if let Ok(i) = i64::try_from(i) {
         return Some(Value::from(i));
@@ -1482,7 +1496,7 @@ fn to_f64(n: Num) -> f64 {
 
 /// `a op b`; `None` on a non-number, an overflow or a division by zero.
 fn arith(op: Arith, a: &Value, b: &Value) -> Option<Value> {
-    let (x, y) = (num(a)?, num(b)?);
+    let (x, y) = (arith_num(a)?, arith_num(b)?);
     if op == Arith::Div {
         let d = to_f64(y);
         return if d == 0.0 {
@@ -2019,6 +2033,21 @@ mod tests {
             assert!(!check(&format!("{expr} < 0"), NUMS), "{expr}");
             assert!(!check(&format!("{expr} == 1"), NUMS), "{expr}");
         }
+        // An integer string beyond i64/u64 computes as a float, like the
+        // same number in JSON, instead of going missing.
+        let huge = r#"{"s":"100000000000000000000000","j":100000000000000000000000}"#;
+        for expr in [
+            "$.s + 0 == 1e23",
+            "$.j + 0 == 1e23",
+            "number($.s) == 1e23",
+            "number($.s) == number($.j)",
+            "-$.s == -1e23",
+            "abs(-$.s) == 1e23",
+            "$.s / 1e23 == 1",
+        ] {
+            assert!(check(expr, huge), "{expr}");
+        }
+        assert!(!check("int($.s) exists", huge));
         // Long sums are flat and evaluate without deep recursion.
         let sum = format!("1{}", " + 1".repeat(999));
         assert!(check(&format!("{sum} == 1000"), "{}"));
@@ -2062,6 +2091,10 @@ mod tests {
             "1d == 86400000",
             "-5m == -300000",
             "1h - 30m == 30m",
+            // A unit ends at a `-`, which then subtracts.
+            "1d-1 == 86399999",
+            "2h-30m-30m == 1h",
+            "1s+1ms == 1001",
         ] {
             assert!(check(expr, "{}"), "{expr}");
         }
@@ -2078,6 +2111,8 @@ mod tests {
         assert!(check_at("timestamp > now() - 5m", "{}", ts + 60_000));
         assert!(!check_at("timestamp > now() - 5m", "{}", ts + 600_000));
         assert!(check_at("now()-timestamp == 1000", "{}", ts + 1_000));
+        assert!(check_at("timestamp > now()-5m-30s", "{}", ts + 320_000));
+        assert!(!check_at("timestamp > now()-5m-30s", "{}", ts + 340_000));
         assert!(check_at("now() == now()", "{}", 7));
         // The clock: some time after 2024.
         assert!(check(r#"now() > ts("2024-01-01T00:00:00Z")"#, "{}"));
@@ -2187,6 +2222,10 @@ mod tests {
         assert!(!is_expression("lower case letters"));
         assert!(!is_expression("frobnicate(key)"));
         assert!(!is_expression("len"));
+        // Matched as written: text such as Java's `String(` stays search text.
+        assert!(!is_expression("String(bytes)"));
+        assert!(!is_expression("Number(42)"));
+        assert!(!is_expression("LOWER(key)"));
         assert_eq!(record_field("OFFSET").map(|f| f.name), Some("offset"));
         assert_eq!(function_named("Lower").map(|f| f.arity()), Some((1, 1)));
     }
