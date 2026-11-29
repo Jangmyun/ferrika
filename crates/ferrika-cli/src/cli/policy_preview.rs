@@ -432,7 +432,11 @@ pub(crate) fn render(report: &PreviewReport, unmask: UnmaskRule) -> Vec<String> 
         ));
     }
     lines.push(String::new());
-    lines.push(format!("Rule hits ({} records):", report.records.len()));
+    let n = report.records.len();
+    lines.push(format!(
+        "Rule hits ({n} record{}):",
+        if n == 1 { "" } else { "s" }
+    ));
     let width = report
         .rule_counts
         .iter()

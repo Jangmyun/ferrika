@@ -800,6 +800,9 @@ impl<'r, 'h> Walk<'r, 'h> {
 
     /// Free text: the active pattern rules, then the built-in detection.
     fn text(&mut self, text: &str, strategy: MaskStrategy) -> String {
+        if self.active.is_empty() {
+            return mask_text_builtin(text, strategy);
+        }
         mask_text_builtin(&self.patterns(text), strategy)
     }
 

@@ -383,19 +383,15 @@ fn path_matches(segments: &[Segment], keys: &[String]) -> bool {
         match segment {
             Segment::AnyDepth => {
                 let mut any = false;
-                for j in 0..=n {
-                    any |= cur[j];
-                    next[j] = any;
+                for (slot, matched) in next.iter_mut().zip(&cur) {
+                    any |= *matched;
+                    *slot = any;
                 }
             }
-            Segment::Any => {
-                for j in 1..=n {
-                    next[j] = cur[j - 1];
-                }
-            }
+            Segment::Any => next[1..].copy_from_slice(&cur[..n]),
             Segment::Key(key) => {
-                for j in 1..=n {
-                    next[j] = cur[j - 1] && keys[j - 1] == *key;
+                for ((slot, matched), k) in next[1..].iter_mut().zip(&cur).zip(keys) {
+                    *slot = *matched && k == key;
                 }
             }
         }

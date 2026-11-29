@@ -1258,6 +1258,7 @@ mod tests {
         "offset reset",
         "policy example",
         "policy keygen",
+        "policy preview",
         "policy show",
         "policy sign",
         "policy verify",
