@@ -28,6 +28,13 @@ Fixed:
   saying share groups have no committed offsets (and pointing to
   `kafka-share-groups.sh --reset-offsets`), instead of a plan of
   `<uncommitted>` rows and a `GroupIdNotFound` commit error.
+  When the group type cannot be read (an older broker, GSSAPI, a broker
+  that does not answer) and DescribeGroups reports the group as `Dead`,
+  which is how Kafka 4 shows consumer-protocol and share groups, the reset
+  is refused too instead of taking the group for an idle one.
+- `history undo` of an offset change is refused while the group is in an
+  active state even when no members were reported (a consumer-protocol
+  group whose description could not be read), not only when it has members.
 
 Added:
 
@@ -50,8 +57,10 @@ Library:
 - `ferrika_core::kafka::wire`: `list_groups`, `group_type`,
   `describe_consumer_groups`, `describe_share_groups` and
   `describe_share_group_offsets` (with `ListedGroup`, `ShareGroupOffset`).
-- `ferrika_core::kafka::offset_reset::check_not_share_group`;
-  `prepare_offset_reset` refuses share groups.
+- `ferrika_core::kafka::offset_reset::check_not_share_group` and
+  `check_group_type_for_reset`; `prepare_offset_reset` refuses share
+  groups, groups of an unknown type, and groups whose type cannot be read
+  while DescribeGroups reports them as `Dead`.
 - `ferrika_ops::group_lag::share_group_lag` and `share_partition_lags`
   (`SharePartitionLag`).
 

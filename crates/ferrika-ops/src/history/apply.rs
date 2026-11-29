@@ -23,6 +23,26 @@ pub struct Target<'a> {
     pub op: &'a str,
 }
 
+/// Why a group's offsets cannot be rewound now: it has members, or it is in
+/// an active state although no members were reported (a consumer-protocol
+/// group whose description could not be read lists none).
+fn group_blocker(group: &str, state: &str, members: usize) -> Option<String> {
+    if members > 0 {
+        Some(format!(
+            "group {group} has {members} active member(s) ({state}); stop its consumers first"
+        ))
+    } else if ["Empty", "Dead"]
+        .iter()
+        .any(|idle| state.eq_ignore_ascii_case(idle))
+    {
+        None
+    } else {
+        Some(format!(
+            "group {group} is {state}, so it may have active members; stop its consumers first"
+        ))
+    }
+}
+
 /// Conditions that stop undo outright, even with `--force`: a topic made
 /// by the change now holds records or committed offsets (deleting it would
 /// lose data), a group to rewind has active members, connector secrets
@@ -39,14 +59,12 @@ pub async fn blockers(steps: &[Step], target: &Target<'_>) -> Vec<String> {
             Step::CommitOffsets { group, .. } | Step::DeleteOffsets { group, .. } => {
                 match target.admin.list_consumer_group_states(None) {
                     Ok(groups) => {
-                        if let Some((_, state, members)) =
-                            groups.iter().find(|(name, _, _)| name == group)
+                        if let Some(problem) = groups
+                            .iter()
+                            .find(|(name, _, _)| name == group)
+                            .and_then(|(_, state, members)| group_blocker(group, state, *members))
                         {
-                            if *members > 0 {
-                                problems.push(format!(
-                                    "group {group} has {members} active member(s) ({state}); stop its consumers first"
-                                ));
-                            }
+                            problems.push(problem);
                         }
                     }
                     Err(e) => problems.push(format!("cannot read the state of group {group}: {e}")),
@@ -371,6 +389,19 @@ mod tests {
             AclOperation::Read,
             AclPermissionType::Allow,
         )
+    }
+
+    #[test]
+    fn active_groups_block_undo_even_without_members() {
+        assert!(group_blocker("g", "Empty", 0).is_none());
+        assert!(group_blocker("g", "Dead", 0).is_none());
+        assert!(group_blocker("g", "Stable", 2)
+            .unwrap()
+            .contains("2 active member(s)"));
+        // A consumer-protocol group whose members could not be read.
+        assert!(group_blocker("g", "Reconciling", 0)
+            .unwrap()
+            .contains("may have active members"));
     }
 
     #[test]

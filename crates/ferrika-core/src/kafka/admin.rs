@@ -117,6 +117,16 @@ pub(crate) fn parse_consumer_assignment(bytes: &[u8]) -> Option<Vec<(String, i32
     Some(assigned)
 }
 
+/// The client settings for native requests made on behalf of a call that
+/// was given `timeout`: each socket connect, read and write of those
+/// requests waits at most that long, as the librdkafka part of the call does.
+fn wire_timeout_config(config: &KafkaClientConfig, timeout: Option<Duration>) -> KafkaClientConfig {
+    match timeout {
+        Some(timeout) => config.clone().with_request_timeout(timeout),
+        None => config.clone(),
+    }
+}
+
 /// Combines librdkafka's listing (`classic`, where non-classic groups show
 /// as `Dead` without members) with the group types of ListGroups v5
 /// (`listed`) and the descriptions of consumer-protocol and share groups
@@ -413,7 +423,8 @@ impl KafkaAdminClient {
         timeout: Option<Duration>,
     ) -> KafkaResult<Vec<GroupListing>> {
         let classic = self.list_classic_group_listings(timeout)?;
-        let listed = match wire::list_groups(&self.config) {
+        let config = wire_timeout_config(&self.config, timeout);
+        let listed = match wire::list_groups(&config) {
             Ok(listed) => listed,
             Err(e) => {
                 tracing::debug!(%e, "Group types unavailable; listing groups as classic");
@@ -436,8 +447,8 @@ impl KafkaAdminClient {
                 continue;
             }
             let result = match kind {
-                GroupType::Share => wire::describe_share_groups(&self.config, &groups),
-                _ => wire::describe_consumer_groups(&self.config, &groups),
+                GroupType::Share => wire::describe_share_groups(&config, &groups),
+                _ => wire::describe_consumer_groups(&config, &groups),
             };
             match result {
                 Ok(results) => described.extend(results),
@@ -449,7 +460,7 @@ impl KafkaAdminClient {
 
     /// Groups as librdkafka lists and describes them (ListGroups +
     /// DescribeGroups), all reported as classic.
-    fn list_classic_group_listings(
+    pub(crate) fn list_classic_group_listings(
         &self,
         timeout: Option<Duration>,
     ) -> KafkaResult<Vec<GroupListing>> {
@@ -1165,6 +1176,20 @@ mod tests {
                 state: Some(state.to_string()),
                 group_type,
             }
+        }
+
+        #[test]
+        fn native_group_requests_use_the_callers_timeout() {
+            let config = KafkaClientConfig::new("localhost:9092")
+                .with_request_timeout(Duration::from_secs(30));
+            assert_eq!(
+                wire_timeout_config(&config, Some(Duration::from_secs(2))).request_timeout,
+                Duration::from_secs(2)
+            );
+            assert_eq!(
+                wire_timeout_config(&config, None).request_timeout,
+                Duration::from_secs(30)
+            );
         }
 
         #[test]

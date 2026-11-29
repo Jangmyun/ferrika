@@ -84,11 +84,11 @@ pub async fn prepare_offset_reset(
     target_partition: Option<i32>,
     strategy: &ResetStrategy,
 ) -> KafkaResult<Vec<OffsetResetPlan>> {
-    check_not_share_group(group_id, share_group_type(config, group_id))?;
     // Every read below is bounded by the profile's request timeout (`None`),
     // like the rest of the client: a fixed wait would outlast a profile that
     // asks for less and cut short one that allows more.
     let admin = KafkaAdminClient::new(config)?;
+    check_resettable_group(config, &admin, group_id)?;
     let topic_metadata = admin.describe_topic(topic, None)?;
 
     let mut consumer_cfg = config.clone();
@@ -229,17 +229,57 @@ pub fn check_group_idle(group_id: &str, state: Option<(&str, usize)>) -> KafkaRe
     }
 }
 
-/// The type of `group_id` as its coordinator reports it (ListGroups v5).
-/// `None` when the group is unknown or the type cannot be read (a broker
-/// before Kafka 4, a security setting the native client does not support):
-/// such clusters have no share groups.
-fn share_group_type(config: &KafkaClientConfig, group_id: &str) -> Option<GroupType> {
-    match crate::kafka::wire::group_type(config, group_id) {
-        Ok(kind) => kind,
+/// Refuses a reset that the type of `group_id` rules out, reading the type
+/// from the group's coordinator (ListGroups v5). When the type cannot be
+/// read (a broker before Kafka 3.8, a security setting the native client does
+/// not support, a broker that does not answer), librdkafka's DescribeGroups
+/// view decides: it shows consumer-protocol and share groups as `Dead`, so a
+/// listed `Dead` group is refused rather than taken for an idle one.
+fn check_resettable_group(
+    config: &KafkaClientConfig,
+    admin: &KafkaAdminClient,
+    group_id: &str,
+) -> KafkaResult<()> {
+    let group_type = crate::kafka::wire::group_type(config, group_id).map_err(|e| e.to_string());
+    let classic_state = match &group_type {
+        Ok(_) => None,
         Err(e) => {
             tracing::debug!(group = group_id, %e, "Group type unknown");
-            None
+            admin
+                .list_classic_group_listings(None)?
+                .into_iter()
+                .find(|g| g.name == group_id)
+                .map(|g| g.state)
         }
+    };
+    check_group_type_for_reset(group_id, group_type, classic_state.as_deref())
+}
+
+/// The decision of [`check_resettable_group`]: `group_type` is the type the
+/// coordinator reports (`Ok(None)` for a group it does not know) or why it
+/// could not be read; `classic_state` is the state DescribeGroups reports
+/// for a listed group, read only when the type is unknown.
+pub fn check_group_type_for_reset(
+    group_id: &str,
+    group_type: Result<Option<GroupType>, String>,
+    classic_state: Option<&str>,
+) -> KafkaResult<()> {
+    match group_type {
+        Ok(kind) => {
+            check_not_share_group(group_id, kind)?;
+            if kind == Some(GroupType::Unknown) {
+                return Err(KafkaError::Offset(format!(
+                    "'{group_id}' is a group of a type this version of Ferrika does not know;                      its offsets are not reset. No offsets were changed."
+                )));
+            }
+            Ok(())
+        }
+        Err(reason) if classic_state.is_some_and(|s| s.eq_ignore_ascii_case("dead")) => {
+            Err(KafkaError::Offset(format!(
+                "cannot tell whether '{group_id}' is idle: its group type could not be read                  ({reason}), and DescribeGroups reports it as Dead, which is how Kafka 4 shows                  consumer-protocol and share groups. No offsets were changed."
+            )))
+        }
+        Err(_) => Ok(()),
     }
 }
 
@@ -325,6 +365,31 @@ mod tests {
         ));
         let why = time_target(Some(&failed), 100).unwrap_err();
         assert!(why.contains("NotLeaderForPartition"), "{why}");
+    }
+
+    #[test]
+    fn reset_fails_closed_when_the_group_type_is_unknown() {
+        let ok = |kind, state| check_group_type_for_reset("g", kind, state).is_ok();
+        // Type known.
+        assert!(ok(Ok(Some(GroupType::Classic)), None));
+        assert!(ok(Ok(Some(GroupType::Consumer)), None));
+        assert!(ok(Ok(None), None));
+        assert!(!ok(Ok(Some(GroupType::Share)), None));
+        assert!(!ok(Ok(Some(GroupType::Unknown)), None));
+        // Type unknown: a group DescribeGroups calls Dead may be a live
+        // consumer-protocol or share group.
+        let err = check_group_type_for_reset("g", Err("timed out".into()), Some("Dead"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("timed out") && err.contains("No offsets"),
+            "{err}"
+        );
+        // Classic groups DescribeGroups can see, and unknown groups, go on
+        // to the usual checks.
+        assert!(ok(Err("old broker".into()), Some("Empty")));
+        assert!(ok(Err("old broker".into()), Some("Stable")));
+        assert!(ok(Err("old broker".into()), None));
     }
 
     #[test]
