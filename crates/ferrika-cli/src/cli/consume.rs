@@ -209,7 +209,8 @@ impl ProtoDecodeArgs {
                 );
             }
         }
-        Ok((!decoding.is_empty()).then_some(decoding))
+        // Include paths alone load nothing.
+        Ok((!decoding.loads_nothing()).then_some(decoding))
     }
 }
 
@@ -2029,6 +2030,12 @@ mod tests {
         // Nothing configured: no local decoding.
         let none = ProtoDecodeArgs::default();
         assert_eq!(none.decoding_for("t", None).unwrap(), None);
+        // Include paths alone (a profile being set up) load nothing either.
+        let includes_only = ProtobufDecoding {
+            include_paths: vec!["protos".into()],
+            ..Default::default()
+        };
+        assert_eq!(none.decoding_for("t", Some(&includes_only)).unwrap(), None);
         // The profile alone.
         assert_eq!(
             none.decoding_for("t", Some(&profile)).unwrap(),

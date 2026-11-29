@@ -743,15 +743,23 @@ fn where_matches(
 }
 
 /// The decoder of `peek_messages`: the profile's Schema Registry and its
-/// local Protobuf types (`protobuf`); `None` when it has neither. Local
-/// files that do not load are an error, not silently undecoded records.
+/// local Protobuf types (`protobuf`, when it has topic rules); `None` when
+/// it has neither. Local files that do not load are an error, not silently
+/// undecoded records.
 fn peek_decoder(
     context: &ResolvedContext,
 ) -> KafkaResult<Option<ferrika_core::kafka::schema::PayloadDecoder>> {
     let mut decoder = ferrika_core::kafka::schema::PayloadDecoder::new(
         context.config.schema_registry_url.as_deref(),
     );
-    if let Some(protobuf) = context.profile.as_ref().and_then(|p| p.protobuf.as_ref()) {
+    // Without topic rules nothing is decoded with local types, so files
+    // (or include paths alone) are not loaded.
+    if let Some(protobuf) = context
+        .profile
+        .as_ref()
+        .and_then(|p| p.protobuf.as_ref())
+        .filter(|p| !p.topics.is_empty())
+    {
         decoder = decoder
             .with_local_protobuf(ferrika_core::kafka::schema::load_local_protobuf(protobuf)?);
     }
@@ -965,6 +973,15 @@ mod tests {
         let file = dir.join("m.proto");
         std::fs::write(&file, "package t; message M { string s = 1; }").unwrap();
         let mut profile = ferrika_core::kafka::profile::ClusterProfile::new("dev", "127.0.0.1:1");
+        // Include paths or files without topic rules decode nothing: no
+        // decoder, and no error for a half-set-up profile.
+        profile.protobuf = Some(ProtobufDecoding {
+            include_paths: vec!["missing-dir".into()],
+            proto_files: vec!["missing.proto".into()],
+            ..Default::default()
+        });
+        ctx.profile = Some(profile.clone());
+        assert!(peek_decoder(&ctx).unwrap().is_none());
         profile.protobuf = Some(ProtobufDecoding {
             proto_files: vec![file.to_string_lossy().into_owned()],
             topics: vec![ProtoTopicRule {

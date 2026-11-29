@@ -43,6 +43,12 @@ impl ProtobufDecoding {
             && self.descriptor_sets.is_empty()
             && self.topics.is_empty()
     }
+
+    /// Whether there is nothing to load or decode with: no files, descriptor
+    /// sets or topic rules (include paths alone, a step while setting it up).
+    pub fn loads_nothing(&self) -> bool {
+        self.proto_files.is_empty() && self.descriptor_sets.is_empty() && self.topics.is_empty()
+    }
 }
 
 /// The message types of the topics a pattern matches.
