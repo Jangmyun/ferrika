@@ -253,7 +253,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-An end-to-end smoke test (Python 3, standard library only) runs 35 checks of
+An end-to-end smoke test (Python 3, standard library only) runs 52 checks of
 the built binary against a throw-away Kafka:
 
 ```bash

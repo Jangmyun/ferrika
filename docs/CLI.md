@@ -1165,12 +1165,19 @@ ferrika transform orders --to orders-by-customer --rekey customer.id \
 # Avro/Protobuf values decoded with the Schema Registry, written as JSON
 ferrika transform payments --to payments-json -D --rename amt=amount \
   --from-timestamp 1767225600000 --until-end --execute
+
+# Copy one day (2026-01-01 UTC) of orders, then stop
+ferrika transform orders --to orders-20260101 \
+  --from-timestamp 1767225600000 --to-timestamp 1767311999999 --execute
 ```
 
 - Start: the current end (default), `-b/--from-beginning`,
   `--from-timestamp MS`, or a consumer group's committed offsets (`-g`).
 - Stop: `-n/--max-records` written, `--until-end` (each partition up to the
-  end it had when the run started), or Ctrl-C.
+  end it had when the run started), `--to-timestamp MS` (each partition at
+  its first record after that time, which is not copied; when the time is
+  already past, also at the end the partition had when the run started),
+  or Ctrl-C. With `-g`, records after `--to-timestamp` are not committed.
 - `-g/--group` (with `--execute`): an offset is committed only after the
   destination acknowledged the record, so a failed or interrupted run copies
   records again rather than skipping them (at least once). A dry run ignores

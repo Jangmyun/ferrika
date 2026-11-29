@@ -28,6 +28,13 @@ Added:
   does. It is always on while a company policy enforces masking (as
   before); `--filter-error` searches the raw exception text unless the
   policy enforces masking, as `consume --where` does.
+- `transform --to-timestamp MS`: copy records up to an end time, the
+  counterpart of `--from-timestamp` (as `consume --to-timestamp`). Each
+  partition stops at its first record after the time (not copied, and with
+  `-g` not committed), and the run ends once every partition stopped; a
+  time already past also stops partitions at the end they had when the run
+  started. `--to-timestamp` before `--from-timestamp` is refused. The audit
+  entry is unchanged.
 
 Library API:
 
@@ -39,6 +46,10 @@ Library API:
   `PayloadDecoder::decode` sets `error` on the same records whose `label`
   says `decode failed`, `lookup failed` or `unusable schema`; labels are
   unchanged.
+- `ferrika_ops::mirror::MirrorConfig` has a new field `to_timestamp`
+  (**breaking** for code that builds it with every field listed; use
+  `MirrorConfig::new`) and `with_to_timestamp`; `run_copy_pipeline` honours
+  it.
 
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
