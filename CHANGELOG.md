@@ -37,6 +37,9 @@ Fixed:
 - `history undo` of an offset change is refused while the group is in an
   active state even when no members were reported (a consumer-protocol
   group whose description could not be read), not only when it has members.
+  It is also refused for share groups, and when the group type cannot be
+  read while DescribeGroups reports the group as `Dead`, as for
+  `offset reset`.
 
 Added:
 
@@ -60,10 +63,11 @@ Library:
   the brokers that did not answer), `group_type`,
   `describe_consumer_groups`, `describe_share_groups` and
   `describe_share_group_offsets` (with `ListedGroup`, `ShareGroupOffset`).
-- `ferrika_core::kafka::offset_reset::check_not_share_group` and
-  `check_group_type_for_reset`; `prepare_offset_reset` refuses share
-  groups, groups of an unknown type, and groups whose type cannot be read
-  while DescribeGroups reports them as `Dead`.
+- `ferrika_core::kafka::offset_reset::check_not_share_group`,
+  `check_group_type_for_reset` and `check_resettable_group`;
+  `prepare_offset_reset` refuses share groups, groups of an unknown type,
+  and groups whose type cannot be read while DescribeGroups reports them
+  as `Dead`.
 - `ferrika_ops::group_lag::share_group_lag` and `share_partition_lags`
   (`SharePartitionLag`).
 

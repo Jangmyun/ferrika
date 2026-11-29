@@ -235,7 +235,7 @@ pub fn check_group_idle(group_id: &str, state: Option<(&str, usize)>) -> KafkaRe
 /// not support, a broker that does not answer), librdkafka's DescribeGroups
 /// view decides: it shows consumer-protocol and share groups as `Dead`, so a
 /// listed `Dead` group is refused rather than taken for an idle one.
-fn check_resettable_group(
+pub fn check_resettable_group(
     config: &KafkaClientConfig,
     admin: &KafkaAdminClient,
     group_id: &str,
