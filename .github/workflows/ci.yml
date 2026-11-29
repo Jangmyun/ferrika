@@ -145,6 +145,33 @@ jobs:
       - name: Company policy smoke test
         # Debug build: reads the policy from FERRIKA_POLICY_DIR (a temp dir).
         run: python3 tools/e2e/policy_smoke.py target/debug/ferrika --broker localhost:9092 --broker2 localhost:29092
+      - name: Start Kafka 4.1 with share groups
+        # Not a service: the check runs the Kafka console clients inside it.
+        run: |
+          docker run -d --name ferrika-kafka4 -p 39092:39092 \
+            -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=PLAINTEXT://:39092,CONTROLLER://:39093 \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:39092 \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:39093 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+            -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=1 \
+            -e KAFKA_GROUP_COORDINATOR_REBALANCE_PROTOCOLS=classic,consumer,share \
+            -e "KAFKA_HEAP_OPTS=-Xmx512m -Xms512m" \
+            apache/kafka:4.1.1
+          for i in $(seq 60); do
+            docker exec ferrika-kafka4 /opt/kafka/bin/kafka-features.sh \
+              --bootstrap-server localhost:39092 upgrade --feature share.version=1 && break
+            sleep 2
+          done
+          docker exec ferrika-kafka4 /opt/kafka/bin/kafka-features.sh \
+            --bootstrap-server localhost:39092 describe | grep -q "share.version.*FinalizedVersionLevel: 1"
+      - name: Kafka 4 group types (consumer protocol, share groups)
+        run: python3 tools/e2e/kafka4_groups.py target/debug/ferrika --broker localhost:39092 --container ferrika-kafka4
 
   # The same smoke test against Redpanda, a Kafka API compatible broker.
   # (A service container cannot take Redpanda's start arguments.)

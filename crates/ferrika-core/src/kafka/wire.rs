@@ -1,7 +1,8 @@
 //! Minimal Kafka wire-protocol client for admin APIs that librdkafka does not
 //! expose (`AlterPartitionReassignments`, `DescribeQuorum`,
-//! `IncrementalAlterConfigs`, and batched committed-offset lookups for many
-//! groups).
+//! `IncrementalAlterConfigs`, batched committed-offset lookups for many
+//! groups, and the Kafka 4 group APIs: group types, consumer-protocol and
+//! share group descriptions, share group start offsets).
 //!
 //! Supports `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` and `SASL_SSL` with the
 //! `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` and `OAUTHBEARER` (OIDC or AWS
@@ -21,6 +22,12 @@ use crate::model::acl::{
     AclBinding, AclFilter, AclOperation, AclPermissionType, AclResourcePatternType, AclResourceType,
 };
 use crate::model::quota::{quota_entity_label, QuotaEntity};
+
+mod groups;
+pub use groups::{
+    describe_consumer_groups, describe_share_group_offsets, describe_share_groups, group_type,
+    list_groups, GroupDescribeResult, ListedGroup, ShareGroupOffset,
+};
 
 const API_OFFSET_FETCH: i16 = 9;
 const API_FIND_COORDINATOR: i16 = 10;
@@ -2069,8 +2076,10 @@ fn describe_error(code: i16, message: Option<&str>) -> String {
     let name = match code {
         3 => "UNKNOWN_TOPIC_OR_PARTITION",
         7 => "REQUEST_TIMED_OUT",
+        14 => "COORDINATOR_LOAD_IN_PROGRESS",
         15 => "COORDINATOR_NOT_AVAILABLE",
         16 => "NOT_COORDINATOR",
+        24 => "INVALID_GROUP_ID",
         29 => "TOPIC_AUTHORIZATION_FAILED",
         30 => "GROUP_AUTHORIZATION_FAILED",
         31 => "CLUSTER_AUTHORIZATION_FAILED",

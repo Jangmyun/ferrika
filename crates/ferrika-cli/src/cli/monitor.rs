@@ -9,7 +9,8 @@ use crate::error::KafkaError;
 use crate::kafka::admin::KafkaAdminClient;
 use crate::kafka::consumer::KafkaConsumerClient;
 use crate::kafka::metrics::{calculate_partition_lag, PartitionLag};
-use crate::model::cluster::{BrokerInfo, ConsumerGroupSummary};
+use crate::model::cluster::{BrokerInfo, ConsumerGroupSummary, GroupType};
+use crate::ops::group_lag::SharePartitionLag;
 
 /// Command line arguments for cluster and consumer group monitoring.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -237,6 +238,13 @@ async fn handle_lag(
         };
         ensure_group_exists(&groups, target_group)?;
 
+        // Share groups (KIP-932) have start offsets, not committed offsets.
+        if let Ok(Some(GroupType::Share)) =
+            crate::kafka::wire::group_type(&kafka_config, target_group)
+        {
+            return print_share_group_lag(global, target_group, topic_filter).await;
+        }
+
         // Detailed partition lag for a specific consumer group
         let summaries = match admin.list_topic_summaries(None) {
             Ok(s) => s,
@@ -428,6 +436,115 @@ async fn handle_lag(
     }
 
     Ok(())
+}
+
+/// `monitor lag` for a share group: its members and, per partition, the
+/// start offset, end offset and the lag the broker reports.
+async fn print_share_group_lag(
+    global: &GlobalOpts,
+    group: &str,
+    topic_filter: Option<&str>,
+) -> anyhow::Result<()> {
+    let kafka_config = global.to_kafka_config();
+    let description =
+        crate::kafka::wire::describe_share_groups(&kafka_config, &[group.to_string()])?
+            .into_iter()
+            .find(|(name, _)| name == group)
+            .map(|(_, result)| result.map_err(KafkaError::admin))
+            .transpose()?;
+    let mut lags = crate::ops::group_lag::share_group_lag(&kafka_config, group).await?;
+    if let Some(filter) = topic_filter {
+        lags.retain(|l| l.topic == filter);
+    }
+    let (state, members) = description
+        .map(|d| (d.state, d.members))
+        .unwrap_or_default();
+
+    match global.format {
+        OutputFormat::Table => {
+            println!(
+                "{} {} {}",
+                "Share Group:".bright_black(),
+                group.cyan().bold(),
+                format!("({state}, {} member(s))", members.len()).bright_black()
+            );
+            for member in &members {
+                let assigned: Vec<String> = member
+                    .assignment
+                    .iter()
+                    .map(|(t, p)| format!("{t}:{p}"))
+                    .collect();
+                println!("  {} {}", member.label(), assigned.join(",").bright_black());
+            }
+            println!("{}", render_share_lag_table(&lags));
+            if lags.iter().any(|l| l.lag.is_some()) {
+                let total: i64 = lags.iter().filter_map(|l| l.lag).sum();
+                println!(
+                    "{}",
+                    format!("Total Group Lag: {total}").bright_white().bold()
+                );
+            } else if !lags.is_empty() {
+                println!(
+                    "{}",
+                    "The broker does not report share group lag (Kafka 4.2+ does)."
+                        .bright_black()
+                        .italic()
+                );
+            }
+        }
+        OutputFormat::Json => {
+            let members: Vec<serde_json::Value> = members
+                .iter()
+                .map(|m| {
+                    let assignment: Vec<serde_json::Value> = m
+                        .assignment
+                        .iter()
+                        .map(|(t, p)| serde_json::json!({"topic": t, "partition": p}))
+                        .collect();
+                    serde_json::json!({
+                        "member_id": m.member_id,
+                        "client_id": m.client_id,
+                        "host": m.host,
+                        "assignment": assignment,
+                    })
+                })
+                .collect();
+            output::print_json(&serde_json::json!({
+                "group": group,
+                "type": GroupType::Share,
+                "state": state,
+                "members": members,
+                "partitions": lags,
+            }))?;
+        }
+    }
+    Ok(())
+}
+
+/// Start offset, end offset and lag of each partition of a share group.
+pub fn render_share_lag_table(lags: &[SharePartitionLag]) -> String {
+    let mut table = output::table(vec![
+        Cell::new("TOPIC").fg(Color::Cyan),
+        Cell::new("PARTITION"),
+        Cell::new("START OFFSET"),
+        Cell::new("LOG END OFFSET"),
+        Cell::new("LAG").fg(Color::Yellow),
+    ]);
+    let or_dash = |v: Option<i64>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
+    for l in lags {
+        table.add_row(vec![
+            Cell::new(&l.topic).fg(Color::Cyan),
+            Cell::new(l.partition).set_alignment(CellAlignment::Right),
+            Cell::new(or_dash(l.start_offset)).set_alignment(CellAlignment::Right),
+            Cell::new(or_dash(l.end_offset)).set_alignment(CellAlignment::Right),
+            Cell::new(match (&l.error, l.lag) {
+                (Some(error), _) => error.clone(),
+                (None, lag) => or_dash(lag),
+            })
+            .set_alignment(CellAlignment::Right),
+        ]);
+    }
+    table.to_string()
 }
 
 async fn handle_export(
@@ -625,6 +742,7 @@ pub fn render_lag_table_with(
 pub fn render_group_list_table(groups: &[ConsumerGroupSummary]) -> String {
     let mut table = output::table(vec![
         Cell::new("CONSUMER GROUP ID").fg(Color::Cyan),
+        Cell::new("TYPE"),
         Cell::new("STATE").fg(Color::Green),
         Cell::new("MEMBERS"),
         Cell::new("TOTAL LAG").fg(Color::Yellow),
@@ -633,13 +751,20 @@ pub fn render_group_list_table(groups: &[ConsumerGroupSummary]) -> String {
     for g in groups {
         table.add_row(vec![
             Cell::new(&g.group_id).fg(Color::Cyan),
+            Cell::new(g.group_type.as_str()),
             Cell::new(g.state.as_str()).fg(Color::Green),
             Cell::new(g.active_members),
-            Cell::new(g.total_lag).fg(if g.total_lag > 0 {
-                Color::Yellow
+            // Share groups have no committed offsets: `monitor lag <group>`
+            // shows their start offsets.
+            if g.group_type.has_committed_offsets() {
+                Cell::new(g.total_lag).fg(if g.total_lag > 0 {
+                    Color::Yellow
+                } else {
+                    Color::White
+                })
             } else {
-                Color::White
-            }),
+                Cell::new("-")
+            },
         ]);
     }
 
@@ -682,6 +807,7 @@ mod tests {
     #[test]
     fn group_overview_shows_members_and_lag() {
         let group = ConsumerGroupSummary {
+            group_type: Default::default(),
             group_id: "billing".into(),
             state: crate::model::cluster::ConsumerState::Empty,
             active_members: 0,
@@ -700,6 +826,52 @@ mod tests {
         );
         assert!(table.contains("Empty") && table.contains("42"), "{table}");
         assert!(!table.contains("COORDINATOR"), "{table}");
+    }
+
+    #[test]
+    fn group_overview_shows_types_and_no_lag_for_share_groups() {
+        let mut share = crate::model::cluster::ClusterSnapshot::demo().consumers[0].clone();
+        share.group_id = "jobs".into();
+        share.group_type = GroupType::Share;
+        share.total_lag = 99;
+        let mut consumer = share.clone();
+        consumer.group_id = "orders".into();
+        consumer.group_type = GroupType::Consumer;
+        consumer.total_lag = 7;
+        let table = render_group_list_table(&[share, consumer]);
+        assert!(table.contains("TYPE"), "{table}");
+        let share_row = table.lines().find(|l| l.contains("jobs")).unwrap();
+        assert!(share_row.contains("share"), "{share_row}");
+        assert!(!share_row.contains("99"), "{share_row}");
+        let consumer_row = table.lines().find(|l| l.contains("orders")).unwrap();
+        assert!(consumer_row.contains("consumer"), "{consumer_row}");
+        assert!(consumer_row.contains('7'), "{consumer_row}");
+    }
+
+    #[test]
+    fn share_lag_table_shows_unknown_values_as_dashes() {
+        let rows = [
+            SharePartitionLag {
+                topic: "orders".into(),
+                partition: 0,
+                start_offset: Some(40),
+                end_offset: Some(100),
+                lag: Some(60),
+                error: None,
+            },
+            SharePartitionLag {
+                topic: "orders".into(),
+                partition: 1,
+                start_offset: None,
+                end_offset: Some(5),
+                lag: None,
+                error: None,
+            },
+        ];
+        let table = render_share_lag_table(&rows);
+        assert!(table.contains("START OFFSET"), "{table}");
+        assert!(table.contains("60"), "{table}");
+        assert!(table.contains(" - "), "{table}");
     }
 
     #[test]

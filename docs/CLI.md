@@ -1005,6 +1005,25 @@ ferrika monitor lag billing-service -w -i 2
 
 # Inspect broker health and metadata
 ferrika monitor brokers
+```
+
+On Kafka 4 the group list has a TYPE column: `classic`, `consumer` (the
+KIP-848 consumer group protocol, `group.protocol=consumer`), `share` (KIP-932
+share groups) or `streams`. librdkafka describes groups with DescribeGroups,
+which only knows classic groups, so Ferrika reads the others with
+ListGroups v5, ConsumerGroupDescribe and ShareGroupDescribe (state, members,
+assignments). On older brokers, or with GSSAPI (which these native requests
+do not support), every group is shown as librdkafka describes it.
+
+Consumer-protocol groups commit offsets like classic ones, so their lag is
+the same. Share groups have no committed offsets: the list shows `-` for
+their lag, and `monitor lag <share-group>` shows the members and, per
+partition, the share-partition start offset (DescribeShareGroupOffsets) and
+the end offset. The lag column is filled only where the broker reports it
+(Kafka 4.2+); Kafka 4.1 stores the start offset lazily, so it can trail
+records already acknowledged and is not turned into a lag.
+
+```bash
 
 # Start Prometheus metrics exporter & K8s healthcheck server (default port 9102)
 # Binds to 127.0.0.1 by default (no auth); add --host 0.0.0.0 to expose it, e.g. in a pod
@@ -1199,6 +1218,11 @@ ferrika offset reset billing-service -t orders-v1 -p 0 --to-offset 150000 --exec
 # Delete idle consumer groups and their committed offsets (groups with members are refused)
 ferrika offset delete-group old-billing-service stale-etl-group --yes
 ```
+
+An offset reset needs the group to be empty; this holds for classic and
+consumer-protocol (KIP-848) groups alike. A share group (KIP-932) is refused,
+also in a dry run: it has no committed offsets, and its start offsets are
+moved with `kafka-share-groups.sh --reset-offsets`.
 
 ### 11. Topic Backup & Restore (`ferrika dump` & `ferrika restore`)
 ```bash

@@ -15,7 +15,7 @@ use ferrika_core::kafka::admin::KafkaAdminClient;
 use ferrika_core::kafka::consumer::KafkaConsumerClient;
 use ferrika_core::kafka::consumer::StartOffset;
 use ferrika_core::kafka::context::ResolvedContext;
-use ferrika_core::model::cluster::TopicSummary;
+use ferrika_core::model::cluster::{GroupType, TopicSummary};
 use ferrika_governance::policy::{self, AuditSink, EffectivePolicy, ExportChannel, ExportRequest};
 
 /// Most records `peek_messages` returns.
@@ -97,7 +97,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
         },
         {
             "name": "list_consumer_groups",
-            "description": "Consumer groups with state, member count, topics and total lag.",
+            "description": "Consumer groups with type (classic, consumer for the KIP-848 protocol, share, streams), state, member count, topics and total lag (null for share groups, which have no committed offsets).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -108,7 +108,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
         },
         {
             "name": "consumer_group_lag",
-            "description": "Per-partition committed offset, end offset and lag of one consumer group, with how old the first unconsumed record is (seconds) where known.",
+            "description": "Per-partition committed offset, end offset and lag of one consumer group, with how old the first unconsumed record is (seconds) where known. For a share group: its start offset, end offset and lag per partition (lag only where the broker reports it, Kafka 4.2+).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "group": { "type": "string" } },
@@ -644,12 +644,17 @@ async fn list_consumer_groups(context: &ResolvedContext, args: &Value) -> KafkaR
             let mut topics: Vec<&str> = mine.iter().map(|l| l.topic.as_str()).collect();
             topics.sort();
             topics.dedup();
+            let total_lag = g
+                .group_type
+                .has_committed_offsets()
+                .then(|| mine.iter().map(|l| l.lag).sum::<i64>());
             json!({
                 "group": g.name,
+                "type": g.group_type,
                 "state": g.state,
                 "members": g.members.len(),
                 "topics": topics,
-                "total_lag": mine.iter().map(|l| l.lag).sum::<i64>(),
+                "total_lag": total_lag,
             })
         })
         .collect();
@@ -666,6 +671,19 @@ async fn consumer_group_lag(context: &ResolvedContext, args: &Value) -> KafkaRes
         .any(|g| g == group)
     {
         return Err(KafkaError::config(format!("No consumer group '{group}'")));
+    }
+    if let Ok(Some(GroupType::Share)) = ferrika_core::kafka::wire::group_type(&config, group) {
+        let partitions = ferrika_ops::group_lag::share_group_lag(&config, group).await?;
+        let total = partitions
+            .iter()
+            .any(|p| p.lag.is_some())
+            .then(|| partitions.iter().filter_map(|p| p.lag).sum::<i64>());
+        return Ok(json!({
+            "group": group,
+            "type": GroupType::Share,
+            "total_lag": total,
+            "partitions": partitions,
+        }));
     }
     let metrics = ferrika_ops::exporter::scrape_cluster_metrics(&admin, &config).await;
     let partitions: Vec<Value> = metrics

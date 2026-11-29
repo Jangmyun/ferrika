@@ -11,7 +11,8 @@ use rdkafka::metadata::{Metadata, MetadataTopic};
 use crate::error::{KafkaError, KafkaResult};
 use crate::kafka::config::KafkaClientConfig;
 use crate::kafka::detached::DetachedDrop;
-use crate::model::cluster::{BrokerInfo, PartitionDetail, TopicSummary};
+use crate::kafka::wire;
+use crate::model::cluster::{BrokerInfo, GroupType, PartitionDetail, TopicSummary};
 
 /// The partition count or replication factor that asks the broker for its
 /// default (`num.partitions`, `default.replication.factor`; KIP-464).
@@ -49,6 +50,8 @@ pub struct GroupListing {
     pub name: String,
     pub state: String,
     pub members: Vec<GroupMemberListing>,
+    /// Classic, consumer-protocol (KIP-848) or share group (KIP-932).
+    pub group_type: GroupType,
 }
 
 /// One member of a consumer group.
@@ -112,6 +115,48 @@ pub(crate) fn parse_consumer_assignment(bytes: &[u8]) -> Option<Vec<(String, i32
         }
     }
     Some(assigned)
+}
+
+/// Combines librdkafka's listing (`classic`, where non-classic groups show
+/// as `Dead` without members) with the group types of ListGroups v5
+/// (`listed`) and the descriptions of consumer-protocol and share groups
+/// (`described`). A group whose description failed keeps the state
+/// ListGroups reported and no members. Sorted by group name.
+fn merge_group_listings(
+    classic: Vec<GroupListing>,
+    listed: &[wire::ListedGroup],
+    described: Vec<wire::GroupDescribeResult>,
+) -> Vec<GroupListing> {
+    let mut groups: std::collections::BTreeMap<String, GroupListing> =
+        classic.into_iter().map(|g| (g.name.clone(), g)).collect();
+    for group in listed {
+        let entry = groups
+            .entry(group.group_id.clone())
+            .or_insert_with(|| GroupListing {
+                name: group.group_id.clone(),
+                state: group.state.clone().unwrap_or_default(),
+                members: Vec::new(),
+                group_type: group.group_type,
+            });
+        entry.group_type = group.group_type;
+        if group.group_type != GroupType::Classic {
+            // DescribeGroups does not know this group: its state and
+            // members came out as Dead and empty.
+            entry.members.clear();
+            if let Some(state) = &group.state {
+                entry.state = state.clone();
+            }
+        }
+    }
+    for (name, result) in described {
+        match result {
+            Ok(listing) => {
+                groups.insert(name, listing);
+            }
+            Err(reason) => tracing::debug!(group = name, reason, "Group not described"),
+        }
+    }
+    groups.into_values().collect()
 }
 
 /// Adds brokers that partitions still list as replicas but metadata no longer
@@ -354,9 +399,57 @@ impl KafkaAdminClient {
             .collect())
     }
 
-    /// Lists consumer groups with their state and members, including the
-    /// partitions each member is assigned. Sorted by group name.
+    /// Lists consumer groups with their type, state and members, including
+    /// the partitions each member is assigned. Sorted by group name.
+    ///
+    /// librdkafka describes groups with DescribeGroups, which only knows
+    /// classic groups. On Kafka 4, groups using the consumer protocol
+    /// (KIP-848) and share groups (KIP-932) are described with their own
+    /// requests instead (see [`crate::kafka::wire::list_groups`]). When those
+    /// cannot be sent (an older broker, a security setting the native client
+    /// does not support), every group is listed as librdkafka describes it.
     pub fn list_consumer_group_listings(
+        &self,
+        timeout: Option<Duration>,
+    ) -> KafkaResult<Vec<GroupListing>> {
+        let classic = self.list_classic_group_listings(timeout)?;
+        let listed = match wire::list_groups(&self.config) {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::debug!(%e, "Group types unavailable; listing groups as classic");
+                return Ok(classic);
+            }
+        };
+        let names = |kind: GroupType| -> Vec<String> {
+            listed
+                .iter()
+                .filter(|g| g.group_type == kind)
+                .map(|g| g.group_id.clone())
+                .collect()
+        };
+        let mut described = Vec::new();
+        for (kind, groups) in [
+            (GroupType::Consumer, names(GroupType::Consumer)),
+            (GroupType::Share, names(GroupType::Share)),
+        ] {
+            if groups.is_empty() {
+                continue;
+            }
+            let result = match kind {
+                GroupType::Share => wire::describe_share_groups(&self.config, &groups),
+                _ => wire::describe_consumer_groups(&self.config, &groups),
+            };
+            match result {
+                Ok(results) => described.extend(results),
+                Err(e) => tracing::debug!(%e, %kind, "Cannot describe groups"),
+            }
+        }
+        Ok(merge_group_listings(classic, &listed, described))
+    }
+
+    /// Groups as librdkafka lists and describes them (ListGroups +
+    /// DescribeGroups), all reported as classic.
+    fn list_classic_group_listings(
         &self,
         timeout: Option<Duration>,
     ) -> KafkaResult<Vec<GroupListing>> {
@@ -370,6 +463,7 @@ impl KafkaAdminClient {
                 GroupListing {
                     name: g.name().to_string(),
                     state: g.state().to_string(),
+                    group_type: GroupType::Classic,
                     members: g
                         .members()
                         .iter()
@@ -1045,6 +1139,79 @@ pub fn known_brokers(config: &KafkaClientConfig) -> Result<Vec<String>, String> 
 
 #[cfg(test)]
 mod tests {
+    mod kafka4_groups {
+        use super::super::*;
+
+        fn listing(name: &str, state: &str, members: usize) -> GroupListing {
+            GroupListing {
+                name: name.to_string(),
+                state: state.to_string(),
+                members: (0..members)
+                    .map(|i| GroupMemberListing {
+                        member_id: format!("m-{i}"),
+                        client_id: "app".to_string(),
+                        host: "10.0.0.1".to_string(),
+                        assignment: Vec::new(),
+                    })
+                    .collect(),
+                group_type: GroupType::Classic,
+            }
+        }
+
+        fn listed(name: &str, state: &str, group_type: GroupType) -> wire::ListedGroup {
+            wire::ListedGroup {
+                group_id: name.to_string(),
+                protocol_type: "consumer".to_string(),
+                state: Some(state.to_string()),
+                group_type,
+            }
+        }
+
+        #[test]
+        fn kafka4_groups_replace_what_describe_groups_reported() {
+            // librdkafka's DescribeGroups view: the KIP-848 and share groups
+            // are Dead without members.
+            let classic = vec![
+                listing("billing", "Stable", 2),
+                listing("orders", "Dead", 0),
+                listing("jobs", "Dead", 0),
+                listing("unreadable", "Dead", 0),
+            ];
+            let listed = [
+                listed("billing", "Stable", GroupType::Classic),
+                listed("orders", "Stable", GroupType::Consumer),
+                listed("jobs", "Stable", GroupType::Share),
+                listed("unreadable", "Reconciling", GroupType::Consumer),
+                listed("late", "Empty", GroupType::Streams),
+            ];
+            let mut orders = listing("orders", "Stable", 3);
+            orders.group_type = GroupType::Consumer;
+            let mut jobs = listing("jobs", "Stable", 1);
+            jobs.group_type = GroupType::Share;
+            let described = vec![
+                ("orders".to_string(), Ok(orders.clone())),
+                ("jobs".to_string(), Ok(jobs.clone())),
+                (
+                    "unreadable".to_string(),
+                    Err("GROUP_AUTHORIZATION_FAILED (code 30)".to_string()),
+                ),
+            ];
+            let merged = merge_group_listings(classic, &listed, described);
+            let names: Vec<&str> = merged.iter().map(|g| g.name.as_str()).collect();
+            assert_eq!(names, ["billing", "jobs", "late", "orders", "unreadable"]);
+            assert_eq!(merged[0].members.len(), 2);
+            assert_eq!(merged[0].group_type, GroupType::Classic);
+            assert_eq!(merged[1], jobs);
+            assert_eq!(merged[2].group_type, GroupType::Streams);
+            assert_eq!(merged[2].state, "Empty");
+            assert_eq!(merged[3], orders);
+            // Not described: the type and state from ListGroups, members unknown.
+            assert_eq!(merged[4].group_type, GroupType::Consumer);
+            assert_eq!(merged[4].state, "Reconciling");
+            assert!(merged[4].members.is_empty());
+        }
+    }
+
     #[test]
     fn writes_give_up_shortly_after_their_timeout() {
         use super::write_timeouts;

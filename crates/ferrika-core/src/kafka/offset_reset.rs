@@ -6,6 +6,7 @@ use crate::error::{KafkaError, KafkaResult};
 use crate::kafka::admin::KafkaAdminClient;
 use crate::kafka::config::KafkaClientConfig;
 use crate::kafka::consumer::{KafkaConsumerClient, Lookup};
+use crate::model::cluster::GroupType;
 
 /// Supported strategy for resetting consumer group offsets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +84,7 @@ pub async fn prepare_offset_reset(
     target_partition: Option<i32>,
     strategy: &ResetStrategy,
 ) -> KafkaResult<Vec<OffsetResetPlan>> {
+    check_not_share_group(group_id, share_group_type(config, group_id))?;
     // Every read below is bounded by the profile's request timeout (`None`),
     // like the rest of the client: a fixed wait would outlast a profile that
     // asks for less and cut short one that allows more.
@@ -227,6 +229,35 @@ pub fn check_group_idle(group_id: &str, state: Option<(&str, usize)>) -> KafkaRe
     }
 }
 
+/// The type of `group_id` as its coordinator reports it (ListGroups v5).
+/// `None` when the group is unknown or the type cannot be read (a broker
+/// before Kafka 4, a security setting the native client does not support):
+/// such clusters have no share groups.
+fn share_group_type(config: &KafkaClientConfig, group_id: &str) -> Option<GroupType> {
+    match crate::kafka::wire::group_type(config, group_id) {
+        Ok(kind) => kind,
+        Err(e) => {
+            tracing::debug!(group = group_id, %e, "Group type unknown");
+            None
+        }
+    }
+}
+
+/// Refuses an offset reset of a share group (KIP-932): share groups have no
+/// committed offsets, so committing some would neither move the group nor
+/// fail cleanly. Their start offsets are moved with AlterShareGroupOffsets
+/// (`kafka-share-groups.sh --reset-offsets`), which Ferrika does not send.
+pub fn check_not_share_group(group_id: &str, group_type: Option<GroupType>) -> KafkaResult<()> {
+    if group_type == Some(GroupType::Share) {
+        return Err(KafkaError::Offset(format!(
+            "'{group_id}' is a share group (KIP-932). Share groups have no committed offsets \
+             to reset; move their start offsets with `kafka-share-groups.sh --reset-offsets` \
+             while the group is empty. No offsets were changed."
+        )));
+    }
+    Ok(())
+}
+
 /// The broker-reported state and member count of `group_id`, `None` when
 /// the broker does not know the group.
 pub fn group_state(
@@ -294,6 +325,18 @@ mod tests {
         ));
         let why = time_target(Some(&failed), 100).unwrap_err();
         assert!(why.contains("NotLeaderForPartition"), "{why}");
+    }
+
+    #[test]
+    fn share_groups_are_not_reset() {
+        let err = check_not_share_group("jobs", Some(GroupType::Share))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("share group"), "{err}");
+        assert!(err.contains("No offsets were changed"), "{err}");
+        for kind in [None, Some(GroupType::Classic), Some(GroupType::Consumer)] {
+            assert!(check_not_share_group("g", kind).is_ok());
+        }
     }
 
     #[test]

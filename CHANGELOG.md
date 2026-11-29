@@ -9,6 +9,52 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Kafka 4 groups: consumer protocol (KIP-848) and share groups (KIP-932)
+
+Fixed:
+
+- On Kafka 4, groups using the consumer protocol (`group.protocol=consumer`)
+  and share groups were listed as `Dead` with no members, because
+  librdkafka describes groups with DescribeGroups, which only knows classic
+  groups. `monitor lag`, `top`, `health`, `report`, `lint` and the MCP tool
+  `list_consumer_groups` now show their real state and members (read with
+  ListGroups v5, ConsumerGroupDescribe and ShareGroupDescribe). Older
+  brokers, and GSSAPI profiles, keep the librdkafka view.
+- `offset reset --execute` on a consumer-protocol group with members passed
+  the "group must be empty" check (it saw `Dead`) and then failed at commit
+  with `UnknownMemberId` under a connection-troubleshooting hint. It is now
+  refused before anything is written, as for classic groups.
+- `offset reset` on a share group, dry run or not, is refused with a message
+  saying share groups have no committed offsets (and pointing to
+  `kafka-share-groups.sh --reset-offsets`), instead of a plan of
+  `<uncommitted>` rows and a `GroupIdNotFound` commit error.
+
+Added:
+
+- The group list of `monitor lag` has a TYPE column (`classic`, `consumer`,
+  `share`, `streams`) and shows `-` as the lag of share groups; JSON has
+  `group_type`. `monitor lag <share-group>` shows the members and the
+  share-partition start offset, end offset and (Kafka 4.2+) lag per
+  partition; MCP `consumer_group_lag` returns the same for share groups and
+  `list_consumer_groups` adds `type`.
+- `tools/e2e/kafka4_groups.py` (16 checks) runs against Apache Kafka 4.1
+  with share groups enabled, in CI on every pull request.
+
+Library:
+
+- `ferrika_core::model::cluster::GroupType`; `ConsumerGroupSummary` and
+  `ferrika_core::kafka::admin::GroupListing` have a new `group_type` field
+  (code that builds them must set it; `ConsumerGroupSummary` reads JSON
+  without it as `classic`). `ConsumerState::from_broker_state` maps the
+  KIP-848 states `Assigning` and `Reconciling` to `Rebalancing`.
+- `ferrika_core::kafka::wire`: `list_groups`, `group_type`,
+  `describe_consumer_groups`, `describe_share_groups` and
+  `describe_share_group_offsets` (with `ListedGroup`, `ShareGroupOffset`).
+- `ferrika_core::kafka::offset_reset::check_not_share_group`;
+  `prepare_offset_reset` refuses share groups.
+- `ferrika_ops::group_lag::share_group_lag` and `share_partition_lags`
+  (`SharePartitionLag`).
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:
