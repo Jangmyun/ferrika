@@ -71,6 +71,9 @@ const MAX_DEPTH: usize = 64;
 /// The most comparisons, arithmetic operations and function calls one
 /// expression may hold.
 const MAX_TERMS: usize = 1024;
+/// The most memory, in bytes, the compiled patterns of one expression (`=~`
+/// and `matches()` together) may take, measured as their compiled NFA.
+const MAX_REGEX_BYTES: usize = 4 * 1024 * 1024;
 
 /// What kind of value a record field or function gives (for completion and
 /// help text; evaluation itself is dynamically typed).
@@ -550,6 +553,14 @@ impl Expr {
         eval(&self.0, &ctx)
     }
 
+    /// [`Self::matches`] with `now()` fixed at `now_ms` when given, so a
+    /// bounded scan sees one time for every record; with `None` each record
+    /// reads the clock (a live read's sliding window).
+    pub fn matches_now(&self, record: &RecordView, now_ms: Option<i64>) -> bool {
+        let ctx = Ctx::new(record, None, now_ms);
+        eval(&self.0, &ctx)
+    }
+
     /// [`Self::matches_parsed`] with `now()` fixed at `now_ms`, for tests
     /// and for scans that should see one time for every record.
     pub fn matches_at(&self, record: &RecordView, value: Option<&Value>, now_ms: i64) -> bool {
@@ -886,19 +897,35 @@ struct Parser {
     depth: usize,
     /// Comparisons, arithmetic operations and calls parsed so far.
     terms: usize,
+    /// Compiled size of the patterns parsed so far (see [`MAX_REGEX_BYTES`]).
+    regex_bytes: usize,
 }
 
-fn compile_pattern(pattern: &str) -> Result<regex::Regex, String> {
-    regex::RegexBuilder::new(pattern)
-        .case_insensitive(true)
-        .build()
-        .map_err(|e| {
-            let text = e.to_string();
-            format!(
-                "Invalid pattern: {}",
-                text.lines().last().unwrap_or(&text).trim()
-            )
-        })
+/// The error for patterns beyond [`MAX_REGEX_BYTES`].
+fn too_big() -> String {
+    format!(
+        "The patterns in the expression are too large (max {} MiB compiled in total); use simpler or fewer patterns",
+        MAX_REGEX_BYTES / (1024 * 1024)
+    )
+}
+
+/// The size `pattern` compiles to (its NFA, case-insensitive as
+/// [`Parser::compile_pattern`] builds it), refused when larger than `limit`.
+fn pattern_size(pattern: &str, limit: usize) -> Result<usize, String> {
+    use regex_automata::nfa::thompson;
+    let nfa = thompson::Compiler::new()
+        .syntax(regex_automata::util::syntax::Config::new().case_insensitive(true))
+        .configure(thompson::Config::new().nfa_size_limit(Some(limit)))
+        .build(pattern)
+        .map_err(|e| match e.size_limit() {
+            Some(_) => too_big(),
+            None => format!("Invalid pattern: {e}"),
+        })?;
+    let size = nfa.memory_usage();
+    if size > limit {
+        return Err(too_big());
+    }
+    Ok(size)
 }
 
 fn arith_op(token: Option<&Token>, ops: &[(&str, Arith)]) -> Option<Arith> {
@@ -923,6 +950,7 @@ impl Parser {
             pos: 0,
             depth: 0,
             terms: 0,
+            regex_bytes: 0,
         })
     }
 
@@ -956,6 +984,27 @@ impl Parser {
             ));
         }
         Ok(())
+    }
+
+    /// Compiles a `=~` or `matches()` pattern (case-insensitive unless it
+    /// starts with `(?-i)`), within the expression's [`MAX_REGEX_BYTES`].
+    fn compile_pattern(&mut self, pattern: &str) -> Result<regex::Regex, String> {
+        let re = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| {
+                if matches!(e, regex::Error::CompiledTooBig(_)) {
+                    return too_big();
+                }
+                let text = e.to_string();
+                format!(
+                    "Invalid pattern: {}",
+                    text.lines().last().unwrap_or(&text).trim()
+                )
+            })?;
+        let remaining = MAX_REGEX_BYTES.saturating_sub(self.regex_bytes);
+        self.regex_bytes += pattern_size(pattern, remaining)?;
+        Ok(re)
     }
 
     /// Counts one more term, refusing more than [`MAX_TERMS`].
@@ -1052,7 +1101,9 @@ impl Parser {
             Some(Token::Op("=~")) => {
                 self.pos += 1;
                 return match self.sum()? {
-                    Val::Literal(Value::String(p)) => Ok(Node::Match(left, compile_pattern(&p)?)),
+                    Val::Literal(Value::String(p)) => {
+                        Ok(Node::Match(left, self.compile_pattern(&p)?))
+                    }
                     _ => Err("'=~' needs a quoted pattern".into()),
                 };
             }
@@ -1233,7 +1284,7 @@ impl Parser {
                 let text = args.pop();
                 match (text, pattern) {
                     (Some(text), Some(Val::Literal(Value::String(p)))) => {
-                        Ok(Val::MatchFn(Box::new(text), compile_pattern(&p)?))
+                        Ok(Val::MatchFn(Box::new(text), self.compile_pattern(&p)?))
                     }
                     _ => Err("matches() needs a quoted pattern as its second argument".into()),
                 }
@@ -2211,6 +2262,52 @@ mod tests {
         assert!(Expr::parse(&many_calls)
             .unwrap_err()
             .contains("too many terms"));
+    }
+
+    #[test]
+    fn patterns_share_one_size_budget() {
+        // About 0.9 MB each compiled (Unicode \w, case-insensitive).
+        let one = pattern_size(r"\w{50}", usize::MAX).unwrap();
+        let fit = MAX_REGEX_BYTES / one;
+        assert!((2..20).contains(&fit), "{one}");
+        // `=~` and matches() draw on the same budget.
+        let terms = |n: usize| -> String {
+            (0..n)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        r#"key =~ "\w{50}""#
+                    } else {
+                        r#"matches(key, "\w{50}")"#
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" || ")
+        };
+        assert!(Expr::parse(&terms(fit)).is_ok());
+        assert!(Expr::parse_value(r#"matches(key, "\w{50}")"#).is_ok());
+        let err = Expr::parse(&terms(fit + 1)).unwrap_err();
+        assert!(
+            err.contains("patterns in the expression are too large"),
+            "{err}"
+        );
+        // Small patterns stay cheap: hundreds of them fit.
+        let small = vec![r#"key =~ "^ord-\d+$""#; 300].join(" || ");
+        assert!(Expr::parse(&small).is_ok());
+        // A single pattern over the budget is refused too.
+        let err = Expr::parse(r#"key =~ "\w{300}""#).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn matches_now_fixes_or_reads_the_clock() {
+        let headers = Vec::new();
+        let record = view("{\"a\":1}", &headers);
+        let ts = record.timestamp_ms;
+        let expr = Expr::parse("timestamp > now() - 5m && $.a == 1").unwrap();
+        assert!(expr.matches_now(&record, Some(ts + 60_000)));
+        assert!(!expr.matches_now(&record, Some(ts + 600_000)));
+        // The clock: years after the record's 2023 timestamp.
+        assert!(!expr.matches_now(&record, None));
     }
 
     #[test]

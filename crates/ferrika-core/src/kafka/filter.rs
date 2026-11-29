@@ -270,12 +270,24 @@ impl FilterStats {
 }
 
 /// Evaluates a field expression (`consume --where`) on a record, using the decoded key and value when the
-/// record was schema-encoded.
+/// record was schema-encoded. `now()` reads the clock for each record.
 pub fn expression_matches(
     expr: &crate::model::expr::Expr,
     msg: &ConsumedMessage,
     decoded: Option<&crate::codec::schema::DecodedPayload>,
     decoded_key: Option<&crate::codec::schema::DecodedPayload>,
+) -> bool {
+    expression_matches_at(expr, msg, decoded, decoded_key, None)
+}
+
+/// [`expression_matches`] with `now()` fixed at `now_ms` when given: a
+/// bounded read passes its start time so every record sees the same `now()`.
+pub fn expression_matches_at(
+    expr: &crate::model::expr::Expr,
+    msg: &ConsumedMessage,
+    decoded: Option<&crate::codec::schema::DecodedPayload>,
+    decoded_key: Option<&crate::codec::schema::DecodedPayload>,
+    now_ms: Option<i64>,
 ) -> bool {
     let value = match decoded {
         Some(d) => Some(d.text.clone()),
@@ -298,17 +310,20 @@ pub fn expression_matches(
         .collect();
     let decode_error = decode_error_message(decoded, decoded_key);
     let poison = is_poison(decoded);
-    expr.matches(&crate::model::expr::RecordView {
-        key: key.as_deref(),
-        value: value.as_deref(),
-        headers: &headers,
-        partition: msg.partition,
-        offset: msg.offset,
-        timestamp_ms: msg.timestamp_ms.unwrap_or(0),
-        decode_error: decode_error
-            .as_deref()
-            .map(|message| crate::model::expr::DecodeFailure { message, poison }),
-    })
+    expr.matches_now(
+        &crate::model::expr::RecordView {
+            key: key.as_deref(),
+            value: value.as_deref(),
+            headers: &headers,
+            partition: msg.partition,
+            offset: msg.offset,
+            timestamp_ms: msg.timestamp_ms.unwrap_or(0),
+            decode_error: decode_error
+                .as_deref()
+                .map(|message| crate::model::expr::DecodeFailure { message, poison }),
+        },
+        now_ms,
+    )
 }
 
 /// What the field expressions read as `decode_error`: whether the value is
@@ -364,6 +379,29 @@ mod tests {
             headers: header_map,
             null_headers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn expression_now_is_fixed_when_given() {
+        let msg = make_test_message(None, Some(r#"{"a":1}"#), &[], Some(1_000_000));
+        let expr = crate::model::expr::Expr::parse("timestamp > now() - 1s && $.a == 1").unwrap();
+        assert!(expression_matches_at(
+            &expr,
+            &msg,
+            None,
+            None,
+            Some(1_000_500)
+        ));
+        assert!(!expression_matches_at(
+            &expr,
+            &msg,
+            None,
+            None,
+            Some(1_002_000)
+        ));
+        // Without a fixed time it is the clock, long after this record.
+        assert!(!expression_matches_at(&expr, &msg, None, None, None));
+        assert!(!expression_matches(&expr, &msg, None, None));
     }
 
     #[test]

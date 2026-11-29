@@ -32,7 +32,14 @@ Added:
   comparisons (`$.price * $.qty`) as a `ValueExpr`, evaluated with
   `ValueExpr::eval`/`eval_record`; `compare_values` is a total order for
   sorting values; `Expr::matches_at` fixes `now()` for a whole scan;
-  `RECORD_FIELDS` and `FUNCTIONS` list the names an expression knows.
+  `RECORD_FIELDS` and `FUNCTIONS` list the names an expression knows;
+  `Expr::matches_now` and `kafka::filter::expression_matches_at` take an
+  optional fixed `now()`.
+- `now()` is the scan's start time for every record in bounded reads (MCP
+  `peek_messages`, `consume` with a `--to-timestamp` already past) and the
+  clock per record in a live `consume`. The `=~` and `matches()` patterns
+  of one expression may take at most 4 MiB compiled together; more is
+  refused when the expression is read.
 - Expression completion offers functions with their signatures
   (`SuggestKind::Function`, a new variant), operands inside calls and after
   arithmetic operators, `,` and `)` in calls, arithmetic operators after

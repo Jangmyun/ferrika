@@ -39,6 +39,9 @@ serde = { version = "1.0", features = ["derive"] }
 # payloads and `-f json` output depend on it; without it keys come out sorted.
 serde_json = { version = "1.0", features = ["preserve_order"] }
 regex = "1.11"
+# Only to measure a compiled pattern's size (the NFA regex builds too), so
+# one filter expression's patterns stay within a total budget.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "nfa-thompson", "unicode"] }
 
 # TLS for the native clients: the Schema Registry and Kafka Connect REST
 # clients, OAuth token requests, audit forwarding and the native admin
