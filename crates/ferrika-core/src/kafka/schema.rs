@@ -634,6 +634,19 @@ pub fn load_local_protobuf(
     )
 }
 
+/// [`load_local_protobuf`], but files that do not load leave the topics
+/// their rules match undecoded with the error in the label instead of
+/// failing ([`crate::codec::proto_local::LocalProtobuf::load_or_unavailable`]);
+/// the error is returned to warn about once.
+pub fn load_local_protobuf_or_unavailable(
+    config: &crate::codec::proto_local::ProtobufDecoding,
+) -> (crate::codec::proto_local::LocalProtobuf, Option<KafkaError>) {
+    crate::codec::proto_local::LocalProtobuf::load_or_unavailable(
+        config,
+        &mut crate::files::read_with_canonical_path,
+    )
+}
+
 /// How long a failed schema lookup is remembered.
 const LOOKUP_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 

@@ -744,14 +744,20 @@ fn where_matches(
 
 /// The decoder of `peek_messages`: the profile's Schema Registry and its
 /// local Protobuf types (`protobuf`, when it has topic rules); `None` when
-/// it has neither. Local files that do not load are an error, not silently
-/// undecoded records.
+/// it has neither. When the local files do not load, the second value says
+/// why (a note for the result): topics without a rule still decode through
+/// the registry, and records of the topics the rules map show the error in
+/// their `decoded` label.
 fn peek_decoder(
     context: &ResolvedContext,
-) -> KafkaResult<Option<ferrika_core::kafka::schema::PayloadDecoder>> {
+) -> (
+    Option<ferrika_core::kafka::schema::PayloadDecoder>,
+    Option<String>,
+) {
     let mut decoder = ferrika_core::kafka::schema::PayloadDecoder::new(
         context.config.schema_registry_url.as_deref(),
     );
+    let mut note = None;
     // Without topic rules nothing is decoded with local types, so files
     // (or include paths alone) are not loaded.
     if let Some(protobuf) = context
@@ -760,10 +766,16 @@ fn peek_decoder(
         .and_then(|p| p.protobuf.as_ref())
         .filter(|p| !p.topics.is_empty())
     {
-        decoder = decoder
-            .with_local_protobuf(ferrika_core::kafka::schema::load_local_protobuf(protobuf)?);
+        let (local, error) =
+            ferrika_core::kafka::schema::load_local_protobuf_or_unavailable(protobuf);
+        note = error.map(|e| {
+            format!(
+                "the profile's Protobuf types did not load ({e}); records of topics its rules map are not decoded"
+            )
+        });
+        decoder = decoder.with_local_protobuf(local);
     }
-    Ok(decoder.is_active().then_some(decoder))
+    (decoder.is_active().then_some(decoder), note)
 }
 
 async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<Value> {
@@ -813,7 +825,7 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
     // Schema-encoded records are decoded through the profile's registry, and
     // Protobuf records with the profile's local types, for both `where` and
     // the returned text.
-    let mut decoder = peek_decoder(context)?;
+    let (mut decoder, note) = peek_decoder(context);
     let mut partitions = consumer.topic_partitions(topic, timeout())?;
     if let Some(p) = only {
         if !partitions.contains(&p) {
@@ -940,6 +952,9 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
     if filter.is_some() {
         result["examined"] = json!(examined);
     }
+    if let Some(note) = note {
+        result["note"] = json!(note);
+    }
     Ok(result)
 }
 
@@ -966,7 +981,7 @@ mod tests {
         use ferrika_core::codec::proto_local::{ProtoTopicRule, ProtobufDecoding};
         // No registry and no Protobuf section: nothing to decode with.
         let mut ctx = context();
-        assert!(peek_decoder(&ctx).unwrap().is_none());
+        assert!(peek_decoder(&ctx).0.is_none());
 
         let dir = std::env::temp_dir().join(format!("ferrika-mcp-proto-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -981,7 +996,7 @@ mod tests {
             ..Default::default()
         });
         ctx.profile = Some(profile.clone());
-        assert!(peek_decoder(&ctx).unwrap().is_none());
+        assert!(peek_decoder(&ctx).0.is_none());
         profile.protobuf = Some(ProtobufDecoding {
             proto_files: vec![file.to_string_lossy().into_owned()],
             topics: vec![ProtoTopicRule {
@@ -992,23 +1007,35 @@ mod tests {
             ..Default::default()
         });
         ctx.profile = Some(profile.clone());
-        let mut decoder = peek_decoder(&ctx).unwrap().expect("local types");
+        let (decoder, note) = peek_decoder(&ctx);
+        assert_eq!(note, None);
+        let mut decoder = decoder.expect("local types");
         let decoded = decoder
             .decode_record("events", RecordPart::Value, &[0x0a, 0x02, b'h', b'i'])
             .await
             .unwrap();
         assert_eq!(decoded.text, r#"{"s":"hi"}"#);
 
-        // A type the files do not have is an error, not undecoded records.
+        // Types that do not load: a note, the mapped topic's records carry
+        // the error, and other topics are left to the registry path.
         if let Some(p) = profile.protobuf.as_mut() {
             p.topics[0].value_type = Some("t.Nope".into());
         }
         ctx.profile = Some(profile);
-        let e = peek_decoder(&ctx)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(e.contains("t.Nope"), "{e}");
+        let (decoder, note) = peek_decoder(&ctx);
+        let note = note.expect("a note");
+        assert!(note.contains("t.Nope"), "{note}");
+        let mut decoder = decoder.expect("the rules still apply");
+        let decoded = decoder
+            .decode_record("events", RecordPart::Value, b"hi")
+            .await
+            .unwrap();
+        assert_eq!(decoded.text, "hi");
+        assert!(decoded.label.contains("not loaded"), "{}", decoded.label);
+        assert!(decoder
+            .decode_record("other", RecordPart::Value, b"plain")
+            .await
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

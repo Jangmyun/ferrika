@@ -1025,7 +1025,18 @@ ferrika -p prod consume orders.eu -b -D
 
 Paths are stored as absolute paths. The files are loaded and every rule's
 types looked up before the profile is saved, and again by each command, so
-an edited `.proto` file is picked up without saving the profile again.
+an edited `.proto` file is picked up without saving the profile again. When
+the profile's files no longer load (moved, deleted, a broken edit),
+`consume -D` prints one warning and MCP `peek_messages` adds a `note`;
+topics without a rule still decode through the Schema Registry, and
+records of the topics the rules map are shown undecoded with the error in
+their label. Types and files given on the command line
+(`--value-proto-type`, `--proto-file`, ...) must load, or the command
+stops.
+
+With a local rule, a Confluent wire-format header is only stripped: its
+schema id and Protobuf message-index list are ignored, and the record is
+decoded as the rule's type. Give each message type its own topic rule.
 
 List the paths a subject's schema gives, e.g. to write `--where`: `ferrika schema fields --topic orders-v1 --plain` (or `ferrika schema fields orders-v1-value` for types, flags and enum values).
 

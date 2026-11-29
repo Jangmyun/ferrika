@@ -166,6 +166,12 @@ impl ProtoDecodeArgs {
         self.value_proto_type.is_some() || self.key_proto_type.is_some()
     }
 
+    /// Whether the command line gives types or files to load, which must
+    /// then load; the profile's alone only warn when they do not.
+    pub fn must_load(&self) -> bool {
+        self.names_a_type() || !self.proto_file.is_empty() || !self.proto_descriptor.is_empty()
+    }
+
     /// The Protobuf decoding for `topic`: the profile's (`profile`), with
     /// these flags' files added and, when they name a type, a rule for
     /// `topic` that comes before the profile's rules. `None` when neither
@@ -266,7 +272,25 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         let profile_protobuf = context.profile.as_ref().and_then(|p| p.protobuf.as_ref());
         let local = match args.proto.decoding_for(&args.topic, profile_protobuf)? {
             Some(decoding) => {
-                let local = crate::kafka::schema::load_local_protobuf(&decoding)?;
+                let local = if args.proto.must_load() {
+                    crate::kafka::schema::load_local_protobuf(&decoding)?
+                } else {
+                    // The profile's files: other topics still decode
+                    // through the registry, and the topics its rules map
+                    // show the error on each record.
+                    let (local, error) =
+                        crate::kafka::schema::load_local_protobuf_or_unavailable(&decoding);
+                    if let Some(e) = error {
+                        eprintln!(
+                            "{}",
+                            format!(
+                                "Warning: the profile's Protobuf types did not load ({e}); records of topics its rules map are shown undecoded."
+                            )
+                            .yellow()
+                        );
+                    }
+                    local
+                };
                 if local
                     .message_type(&args.topic, RecordPart::Value)
                     .or(local.message_type(&args.topic, RecordPart::Key))
@@ -2048,6 +2072,12 @@ mod tests {
             TestCli::try_parse_from(argv).map(|c| c.args.proto)
         };
         assert!(parse(&["--proto-wire-header", "magic"]).is_err());
+        // Command-line types and files must load; include paths alone (and
+        // the profile's files) only warn when they do not.
+        assert!(proto.must_load());
+        assert!(parse(&["--proto-file", "a.proto"]).unwrap().must_load());
+        assert!(parse(&["--proto-descriptor", "s.pb"]).unwrap().must_load());
+        assert!(!parse(&["--proto-include", "protos"]).unwrap().must_load());
         // Header and skip options need a type.
         let e = parse(&["--proto-skip-bytes", "3"])
             .unwrap()

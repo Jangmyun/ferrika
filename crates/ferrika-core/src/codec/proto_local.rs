@@ -205,10 +205,19 @@ fn config_err(msg: impl std::fmt::Display) -> KafkaError {
 #[derive(Debug, Clone)]
 struct Rule {
     pattern: TopicPattern,
-    key: Option<MessageId>,
-    value: Option<MessageId>,
+    key: Option<Target>,
+    value: Option<Target>,
     skip_bytes: usize,
     wire_header: WireHeader,
+}
+
+/// The message type a rule names for keys or values.
+#[derive(Debug, Clone)]
+struct Target {
+    /// As the rule writes it.
+    name: String,
+    /// `None` when the files did not load ([`LocalProtobuf::unavailable`]).
+    id: Option<MessageId>,
 }
 
 impl Rule {
@@ -244,6 +253,8 @@ const MAX_FILES: usize = 2_000;
 pub struct LocalProtobuf {
     schema: ProtoSchema,
     rules: Vec<Rule>,
+    /// Why the files did not load ([`Self::unavailable`]).
+    failed: Option<String>,
 }
 
 impl LocalProtobuf {
@@ -259,11 +270,15 @@ impl LocalProtobuf {
                     rule.topic
                 )));
             }
-            let id = |name: &Option<String>| -> KafkaResult<Option<MessageId>> {
+            let id = |name: &Option<String>| -> KafkaResult<Option<Target>> {
                 name.as_deref()
                     .map(|n| {
                         schema
                             .message_id(n)
+                            .map(|id| Target {
+                                name: n.to_string(),
+                                id: Some(id),
+                            })
                             .map_err(|e| config_err(format!("topic {}: {e}", rule.topic)))
                     })
                     .transpose()
@@ -276,23 +291,78 @@ impl LocalProtobuf {
                 wire_header: rule.wire_header,
             });
         }
-        Ok(Self { schema, rules })
+        Ok(Self {
+            schema,
+            rules,
+            failed: None,
+        })
+    }
+
+    /// [`Self::load`], or when that fails, the topic rules of `config`
+    /// without types: the records of the topics they match are shown
+    /// undecoded with the error in the label, and other topics are left to
+    /// the other decoders. The error is returned too, to warn about once.
+    pub fn load_or_unavailable(
+        config: &ProtobufDecoding,
+        read: &mut ReadFile<'_>,
+    ) -> (Self, Option<KafkaError>) {
+        match Self::load(config, read) {
+            Ok(local) => (local, None),
+            Err(e) => (Self::unavailable(config, &e.to_string()), Some(e)),
+        }
+    }
+
+    /// The topic rules of `config` (those whose pattern parses), with no
+    /// message types because the files did not load (`error`).
+    pub fn unavailable(config: &ProtobufDecoding, error: &str) -> Self {
+        let target = |name: &Option<String>| {
+            name.as_ref().map(|n| Target {
+                name: n.clone(),
+                id: None,
+            })
+        };
+        let rules = config
+            .topics
+            .iter()
+            .filter_map(|rule| {
+                Some(Rule {
+                    pattern: TopicPattern::parse(&rule.topic).ok()?,
+                    key: target(&rule.key_type),
+                    value: target(&rule.value_type),
+                    skip_bytes: rule.skip_bytes,
+                    wire_header: rule.wire_header,
+                })
+            })
+            .collect();
+        Self {
+            schema: ProtoSchema::default(),
+            rules,
+            failed: Some(error.to_string()),
+        }
+    }
+
+    /// Why the files did not load, for a [`Self::unavailable`] one.
+    pub fn load_error(&self) -> Option<&str> {
+        self.failed.as_deref()
     }
 
     /// The full name of the message type `topic`'s `part` is decoded as, if
-    /// a rule names one.
+    /// a rule names one (as the rule writes it when the files did not load).
     pub fn message_type(&self, topic: &str, part: RecordPart) -> Option<&str> {
         self.rule_for(topic, part)
-            .map(|(_, id)| self.schema.message_full_name(id))
+            .map(|(_, target)| match target.id {
+                Some(id) => self.schema.message_full_name(id),
+                None => target.name.as_str(),
+            })
     }
 
-    fn rule_for(&self, topic: &str, part: RecordPart) -> Option<(&Rule, MessageId)> {
+    fn rule_for(&self, topic: &str, part: RecordPart) -> Option<(&Rule, &Target)> {
         self.rules.iter().find_map(|rule| {
-            let id = match part {
-                RecordPart::Key => rule.key,
-                RecordPart::Value => rule.value,
+            let target = match part {
+                RecordPart::Key => rule.key.as_ref(),
+                RecordPart::Value => rule.value.as_ref(),
             }?;
-            rule.pattern.matches(topic).then_some((rule, id))
+            rule.pattern.matches(topic).then_some((rule, target))
         })
     }
 
@@ -300,9 +370,18 @@ impl LocalProtobuf {
     /// type; `None` when none does. A record that does not decode as that
     /// type is shown by field number, or as text, with the reason in the label.
     pub fn decode(&self, topic: &str, part: RecordPart, bytes: &[u8]) -> Option<DecodedPayload> {
-        let (rule, id) = self.rule_for(topic, part)?;
-        let name = self.schema.message_full_name(id);
+        let (rule, target) = self.rule_for(topic, part)?;
         let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let Some(id) = target.id else {
+            // The files did not load: the bytes are not at fault.
+            let error = self.failed.as_deref().unwrap_or("not loaded");
+            return Some(DecodedPayload {
+                text: lossy(bytes),
+                label: format!("PROTOBUF {} (local types not loaded: {error})", target.name),
+                schema_ref: None,
+            });
+        };
+        let name = self.schema.message_full_name(id);
         let body = match rule.body(bytes) {
             Ok(body) => body,
             Err(reason) => {
@@ -1129,5 +1208,47 @@ mod tests {
         let (value, label) = decoded(&local, "t", RecordPart::Value, &[0x0b, 0x08, 0x2a, 0x0c]);
         assert_eq!(value, json!({"g": {"x": 42}}));
         assert_eq!(label, "PROTOBUF p.M (local)");
+    }
+
+    #[test]
+    fn files_that_do_not_load_leave_their_topics_undecoded_with_the_error() {
+        let broken = ProtobufDecoding {
+            proto_files: vec!["gone.proto".into()],
+            topics: vec![
+                ProtoTopicRule {
+                    topic: "orders.*".into(),
+                    key_type: Some("shop.v1.OrderKey".into()),
+                    value_type: Some("shop.v1.Order".into()),
+                    ..Default::default()
+                },
+                rule("/[bad/", "X"),
+            ],
+            ..Default::default()
+        };
+        let (local, error) = LocalProtobuf::load_or_unavailable(&broken, &mut reader(&[]));
+        let error = error.expect("the file is missing").to_string();
+        assert!(error.contains("gone.proto"), "{error}");
+        assert_eq!(local.load_error(), Some(error.as_str()));
+        let d = local
+            .decode("orders.eu", RecordPart::Value, b"\x0a\x01x")
+            .expect("the rule still matches");
+        assert_eq!(d.text, "\n\u{1}x");
+        assert_eq!(
+            d.label,
+            format!("PROTOBUF shop.v1.Order (local types not loaded: {error})")
+        );
+        assert_eq!(
+            local.message_type("orders.eu", RecordPart::Key),
+            Some("shop.v1.OrderKey")
+        );
+        // Other topics are left to the other decoders.
+        assert!(local.decode("payments", RecordPart::Value, b"x").is_none());
+
+        // Files that load: no error.
+        let (local, error) = LocalProtobuf::load_or_unavailable(
+            &config(rule("orders", "Order")),
+            &mut reader(&files()),
+        );
+        assert!(error.is_none() && local.load_error().is_none());
     }
 }

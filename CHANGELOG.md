@@ -37,7 +37,12 @@ Added:
   saved. `consume -D` and MCP `peek_messages` use it; command-line options
   add to it, and a command-line type comes before the profile's rules. A
   topic rule wins over the Schema Registry for its topics. `profile add` on
-  an existing profile keeps the section.
+  an existing profile keeps the section. When the profile's files do not
+  load, `consume -D` warns once and MCP `peek_messages` adds a `note`;
+  other topics still decode through the registry, and records of the mapped
+  topics show the error in their label. Types and files given on the
+  command line must load. With a local rule the Confluent message-index
+  list is ignored: the rule's type is used.
 - Library: `ferrika_core::codec::proto_local` (`ProtobufDecoding`,
   `ProtoTopicRule`, `WireHeader`, `LocalProtobuf`, `RecordPart`),
   `ProtoSchema::message_id`, `message_full_name` and `decode_message_id`,
