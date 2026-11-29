@@ -51,6 +51,12 @@ echo "$API_SECRET" | ferrika profile add cc -b "pkc-xxxx.confluent.cloud:9092" \
 # Import a Kafka client .properties file (e.g. the one Confluent Cloud gives you)
 ferrika profile import cloud -f client.properties --use
 
+# Import the connections of another tool (see "Importing from other tools")
+ferrika profile import --from kaf --dry-run          # reads ~/.kaf/config
+ferrika profile import --from akhq application.yml --prefix akhq- --only prod,staging
+ferrika profile import --from properties a.properties b.properties
+pbpaste | ferrika profile import --from properties -  # pasted properties / JAAS text
+
 # Use a specific profile for any command with -p
 ferrika -p prod topics list
 
@@ -90,6 +96,49 @@ ferrika profile partitioner prod murmur2_random
 ferrika profile partitioner prod --unset
 ferrika --partitioner murmur2_random produce orders -k order-17 -m '{"id":17}'
 ```
+
+#### Importing from other tools
+
+`ferrika profile import --from KIND [PATH...]` reads another tool's
+connection settings and creates one profile per connection. Nothing is
+written to the source file. Without PATH it reads the tool's usual file:
+
+| KIND | Reads | Default location |
+| --- | --- | --- |
+| `properties` | Java client `.properties` (also librdkafka keys); several files at once, `-` for pasted text; one profile per file, named after it (`pasted` for stdin) | none |
+| `kcat` | kcat / kafkacat configuration (librdkafka properties) | `$KCAT_CONFIG`, `~/.config/kcat.conf`, `~/.config/kafkacat.conf` |
+| `kaf` | `clusters:` with brokers, `SASL`, `TLS`, Schema Registry; `current-cluster` is what `--use` activates | `~/.kaf/config` |
+| `kafka-king` | `connects:` (Go field names such as `bootstrapservers` or JSON tags such as `bootstrap_servers`); its one Schema Registry goes into every profile | `~/.kafka-king/config.yaml` |
+| `akhq` | `akhq.connections.<name>`: `properties`, `schema-registry`, `connect`, `ksqldb` | none (`application.yml` where AKHQ runs) |
+| `kafbat` | Kafbat UI `kafka.clusters[]` (`readOnly` becomes a read-only profile), or `KAFKA_CLUSTERS_<n>_*` variables from an `.env` file or a docker-compose `environment:` block | none |
+
+Options: `--only NAME,...` (names in the source), `--prefix TEXT`,
+`--dry-run` (show the table, save nothing), `--overwrite` (replace profiles
+with the same name; a read-only profile stays read-only) or
+`--skip-existing`, `--use`, `--json` (or `-f json` before the command) and
+`--expand-env`. Without `--overwrite` or `--skip-existing`, a name that
+exists already stops the import before anything is saved.
+
+Secrets are never printed: the table shows `(set)` for a profile that
+carries one, and they are saved like other profile secrets (OS credential
+store, or the file with `FERRIKA_SECRET_STORE=file`). A secret that is
+empty, masked (`****`) or a `${VAR}` placeholder (AKHQ and Kafbat UI
+configurations often take them from the environment) is listed as missing;
+`--expand-env` resolves `${VAR}` and `${VAR:default}` from Ferrika's own
+environment instead. Settings a profile cannot hold become warnings and
+the profile is still created: Kerberos (GSSAPI), SSH tunnels, Java key and
+trust stores (JKS/PKCS12; export them to PEM), turned-off host name or
+certificate verification, fixed OAuth tokens, non-Confluent Schema
+Registries, and the second and later Connect, ksqlDB or Schema Registry
+URLs (the first is taken). Broker names that look container-internal
+(`kafka:29092`) in AKHQ and Kafbat UI files are flagged. Input files are
+limited to 1 MiB.
+
+In `sasl.jaas.config`, values may be double-quoted (with `\"` escapes),
+single-quoted or bare, and option names must match whole (`password` does
+not match `truststorepassword`). Without `sasl.mechanism`, the login module
+decides: `PlainLoginModule` is PLAIN, `ScramLoginModule` SCRAM-SHA-512 (with
+a warning), `OAuthBearerLoginModule` OAUTHBEARER.
 
 #### Partitioner
 

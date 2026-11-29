@@ -39,6 +39,10 @@ serde = { version = "1.0", features = ["derive"] }
 # payloads and `-f json` output depend on it; without it keys come out sorted.
 serde_json = { version = "1.0", features = ["preserve_order"] }
 regex = "1.11"
+# YAML for importing connection profiles from other Kafka tools (kaf,
+# Kafka-King, AKHQ, Kafbat UI). Deserialize only; it has input budgets
+# (depth, aliases) against hostile files.
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 
 # TLS for the native clients: the Schema Registry and Kafka Connect REST
 # clients, OAuth token requests, audit forwarding and the native admin

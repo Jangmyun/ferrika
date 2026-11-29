@@ -1,0 +1,14 @@
+[
+  {
+    "id": 7,
+    "name": "exported",
+    "bootstrap_servers": ["kafka.example.com:9092"],
+    "tls": "disable",
+    "skipTLSVerify": "false",
+    "sasl": "enable",
+    "sasl_mechanism": "PLAIN",
+    "sasl_user": "alice",
+    "sasl_pwd": "",
+    "use_ssh": "false"
+  }
+]

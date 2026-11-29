@@ -9,6 +9,37 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Import connection profiles from other Kafka tools
+
+Command line:
+
+- `ferrika profile import --from KIND [PATH...]` creates profiles from
+  Java `.properties` files (several at once, or pasted text with `-`), kcat
+  configuration, kaf (`~/.kaf/config`), Kafka-King
+  (`~/.kafka-king/config.yaml`), AKHQ (`application.yml`) and Kafbat UI
+  (`application.yml` or `KAFKA_CLUSTERS_<n>_*` variables). Without PATH it
+  reads the tool's usual file. Options: `--only`, `--prefix`, `--dry-run`,
+  `--overwrite` / `--skip-existing`, `--expand-env`, `--use`, `--json`.
+  Secrets are shown as `(set)` and saved through the credential store;
+  empty, masked or `${VAR}` secrets are reported as missing, and settings a
+  profile cannot hold (Kerberos, SSH tunnels, Java key stores, turned-off
+  verification, extra Connect/ksqlDB/Schema Registry URLs) as warnings.
+  Input files are limited to 1 MiB. `profile import NAME -f FILE` works as
+  before.
+- `profile import NAME -f FILE` reads `sasl.jaas.config` more carefully:
+  escaped quotes (`\"`), single-quoted and bare values, whole option names
+  (`password` no longer matches `truststorepassword`), and the SASL mechanism
+  from the login module when the file names none. Its JSON output adds
+  `missing_secrets`, and imported profiles get a description naming the
+  file.
+
+Library (`ferrika-core`):
+
+- New `kafka::profile_import` (parsers that return profile candidates with
+  warnings and missing secrets, without saving), `kafka::jaas` (JAAS option
+  parsing) and `ClusterProfile::from_property_map`. New dependency
+  `serde-saphyr` for YAML.
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:

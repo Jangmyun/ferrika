@@ -1,0 +1,51 @@
+current-cluster: prod
+clusteroverride: ""
+clusters:
+- name: local
+  version: "2.8.0"
+  brokers:
+  - localhost:9092
+  SASL: null
+  TLS: null
+  security-protocol: ""
+  schema-registry-url: http://localhost:8081
+- name: prod
+  brokers:
+  - b1.prod.example.com:9096
+  - b2.prod.example.com:9096
+  SASL:
+    mechanism: SCRAM-SHA-512
+    username: app
+    password: app-secret
+  TLS:
+    cafile: /home/dev/certs/prod-ca.pem
+    clientfile: /home/dev/certs/client.pem
+    clientkeyfile: /home/dev/certs/client.key
+    insecure: true
+  security-protocol: SASL_SSL
+  schema-registry-url: https://sr.prod.example.com
+  schema-registry-credentials:
+    username: sr-key
+    password: sr-secret
+- name: cloud oidc
+  brokers: [pkc-1.cloud.example.com:9092]
+  SASL:
+    mechanism: OAUTHBEARER
+    clientID: kaf-client
+    clientSecret: oidc-secret
+    tokenURL: https://idp.example.com/oauth2/token
+    scopes: [kafka, profile]
+  TLS: {}
+- name: msk
+  brokers: [b-1.msk.example.com:9098]
+  SASL:
+    mechanism: AWS_MSK_IAM
+  security-protocol: SASL_SSL
+- name: static-token
+  brokers: [kafka.example.com:9093]
+  SASL:
+    mechanism: OAUTHBEARER
+    token: eyJhbGciOiJub25lIn0.e30.
+  security-protocol: SASL_SSL
+- name: broken
+  brokers: []

@@ -11,6 +11,7 @@ use crate::kafka::config::{
     KafkaClientConfig, OAuthClientAuth, OAuthConfig, OAuthMethod, Partitioner, SaslMechanism,
     SecurityProtocol,
 };
+use crate::kafka::jaas::{extensions as jaas_extensions, value as jaas_value};
 use crate::kafka::secrets;
 
 /// Represents a configured Kafka cluster connection profile.
@@ -925,39 +926,20 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-/// `extension_<name>="value"` entries of an OAuthBearerLoginModule line.
-fn jaas_extensions(jaas: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let mut rest = jaas;
-    while let Some(i) = rest.find("extension_") {
-        rest = &rest[i + "extension_".len()..];
-        let Some((name, after)) = rest.split_once("=\"") else {
-            break;
-        };
-        let Some(end) = after.find('"') else {
-            break;
-        };
-        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic()) {
-            out.insert(name.to_string(), after[..end].to_string());
-        }
-        rest = &after[end..];
-    }
-    out
-}
-
-/// `key="value"` from a JAAS config line (`username="x" password="y"`).
-fn jaas_value(jaas: &str, key: &str) -> Option<String> {
-    let start = jaas.find(&format!("{key}=\""))? + key.len() + 2;
-    let end = jaas[start..].find('"')? + start;
-    Some(jaas[start..end].to_string())
-}
-
 impl ClusterProfile {
     /// Builds a profile from a Kafka client `.properties` file (Java client
     /// or librdkafka keys, Schema Registry settings included). Returns the
     /// profile and notes about settings that were not taken over.
     pub fn from_properties(name: &str, text: &str) -> KafkaResult<(Self, Vec<String>)> {
-        let props = parse_properties(text);
+        Self::from_property_map(name, &parse_properties(text))
+    }
+
+    /// [`Self::from_properties`] for key/value pairs already read, such as
+    /// the `properties:` map in another tool's YAML configuration.
+    pub fn from_property_map(
+        name: &str,
+        props: &BTreeMap<String, String>,
+    ) -> KafkaResult<(Self, Vec<String>)> {
         let get = |k: &str| props.get(k).map(String::as_str).filter(|v| !v.is_empty());
         let bootstrap = get("bootstrap.servers")
             .ok_or_else(|| KafkaError::config("The file has no bootstrap.servers"))?;

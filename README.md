@@ -111,7 +111,7 @@ still starting can answer.
 
 | Task | Commands |
 | --- | --- |
-| Clusters and profiles | `profile` (add, use, show, import a client `.properties` file, read-only guard), `cluster`, `topology` |
+| Clusters and profiles | `profile` (add, use, show, import a client `.properties` file or the connections of kcat, kaf, Kafka-King, AKHQ and Kafbat UI, read-only guard), `cluster`, `topology` |
 | Topics | `topics` (list, describe, create, clone, config, purge, delete, histogram, analyze, ...), `compact`, `reassign` |
 | Records | `produce`, `consume` (regex, key, header and `--where` expression filters), `generate`, `mirror`, `transform` (filter, reshape and mask while copying), `dump`, `restore`, `diff`, `dlq`, `trace`, `probe` |
 | Consumer groups | `monitor`, `top`, `offset` (inspect and reset) |
