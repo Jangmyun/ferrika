@@ -56,13 +56,24 @@ pub struct ShareGroupOffset {
 /// One group's description or why it failed, as `(group id, result)`.
 pub type GroupDescribeResult = (String, Result<GroupListing, String>);
 
+/// The groups of the brokers that answered ListGroups, and the brokers
+/// that did not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupList {
+    /// Sorted by group id.
+    pub groups: Vec<ListedGroup>,
+    /// `(broker "host:port", reason)` of each broker that could not be
+    /// asked; the groups it coordinates are missing from `groups`.
+    pub unreachable: Vec<(String, String)>,
+}
+
 /// Lists every group of the cluster with its type and state: ListGroups (the
 /// highest of v3 to v5 the broker offers) to every broker, since each broker
-/// reports only the groups it coordinates. Sorted by group id.
+/// reports only the groups it coordinates.
 ///
-/// Fails when a broker cannot be asked, so callers do not show a partial
-/// list as the whole cluster.
-pub fn list_groups(config: &KafkaClientConfig) -> KafkaResult<Vec<ListedGroup>> {
+/// A broker that cannot be asked is named in [`GroupList::unreachable`];
+/// this fails only when no broker answered.
+pub fn list_groups(config: &KafkaClientConfig) -> KafkaResult<GroupList> {
     check_supported_security(config)?;
     let mut bootstrap = connect_bootstrap(config)?;
     // Metadata v1 for no topics: just the brokers.
@@ -77,18 +88,49 @@ pub fn list_groups(config: &KafkaClientConfig) -> KafkaResult<Vec<ListedGroup>> 
         addrs.push(bootstrap.addr.clone());
     }
 
-    let mut groups = BTreeMap::new();
     let mut bootstrap = Some(bootstrap);
+    let mut answers = Vec::with_capacity(addrs.len());
     for addr in addrs {
-        let mut conn = match bootstrap.take() {
-            Some(conn) if conn.addr == addr => conn,
-            _ => WireConnection::connect(&addr, config)?,
+        let listed = match bootstrap.take() {
+            Some(mut conn) if conn.addr == addr => list_groups_on(&mut conn),
+            _ => WireConnection::connect(&addr, config)
+                .and_then(|mut conn| list_groups_on(&mut conn)),
         };
-        for group in list_groups_on(&mut conn)? {
-            groups.insert(group.group_id.clone(), group);
+        answers.push((addr, listed));
+    }
+    collect_group_lists(answers)
+}
+
+/// Joins the ListGroups answers of the brokers; an error only when none
+/// answered (the first broker's error).
+fn collect_group_lists(
+    answers: Vec<(String, KafkaResult<Vec<ListedGroup>>)>,
+) -> KafkaResult<GroupList> {
+    let mut groups = BTreeMap::new();
+    let mut unreachable = Vec::new();
+    let mut first_error = None;
+    let mut answered = false;
+    for (addr, listed) in answers {
+        match listed {
+            Ok(listed) => {
+                answered = true;
+                for group in listed {
+                    groups.insert(group.group_id.clone(), group);
+                }
+            }
+            Err(e) => {
+                unreachable.push((addr, e.to_string()));
+                first_error.get_or_insert(e);
+            }
         }
     }
-    Ok(groups.into_values().collect())
+    match first_error {
+        Some(e) if !answered => Err(e),
+        _ => Ok(GroupList {
+            groups: groups.into_values().collect(),
+            unreachable,
+        }),
+    }
 }
 
 /// The type of `group`, asking only its coordinator; `None` when the
@@ -579,6 +621,45 @@ mod tests {
         assert!(
             err.to_string().contains("GROUP_AUTHORIZATION_FAILED"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn group_lists_use_the_brokers_that_answered() {
+        let group = |id: &str| ListedGroup {
+            group_id: id.to_string(),
+            protocol_type: "consumer".to_string(),
+            state: Some("Stable".to_string()),
+            group_type: GroupType::Consumer,
+        };
+        let list = collect_group_lists(vec![
+            ("b:9092".to_string(), Ok(vec![group("orders")])),
+            (
+                "c:9092".to_string(),
+                Err(KafkaError::io("connection refused")),
+            ),
+            (
+                "a:9092".to_string(),
+                Ok(vec![group("billing"), group("orders")]),
+            ),
+        ])
+        .unwrap();
+        let ids: Vec<&str> = list.groups.iter().map(|g| g.group_id.as_str()).collect();
+        assert_eq!(ids, ["billing", "orders"]);
+        assert_eq!(list.unreachable.len(), 1);
+        assert_eq!(list.unreachable[0].0, "c:9092");
+        assert!(list.unreachable[0].1.contains("connection refused"));
+
+        // No broker answered: the first error.
+        let err = collect_group_lists(vec![
+            ("a:9092".to_string(), Err(KafkaError::io("first"))),
+            ("b:9092".to_string(), Err(KafkaError::io("second"))),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("first"), "{err}");
+        assert_eq!(
+            collect_group_lists(Vec::new()).unwrap(),
+            GroupList::default()
         );
     }
 

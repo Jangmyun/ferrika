@@ -117,6 +117,26 @@ pub(crate) fn parse_consumer_assignment(bytes: &[u8]) -> Option<Vec<(String, i32
     Some(assigned)
 }
 
+/// The warning for brokers that did not answer ListGroups, each named once
+/// per process (a refreshing view such as `top` lists groups again and
+/// again); `None` when there is nothing new to say.
+fn unreachable_brokers_notice(unreachable: &[(String, String)]) -> Option<String> {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let new: Vec<String> = unreachable
+        .iter()
+        .filter(|(addr, _)| warned.insert(addr.clone()))
+        .map(|(addr, reason)| format!("{addr} ({reason})"))
+        .collect();
+    (!new.is_empty()).then(|| {
+        format!(
+            "could not list groups on broker(s) {}; the groups they coordinate are shown              as DescribeGroups reports them (consumer-protocol and share groups as Dead,              type classic)",
+            new.join(", ")
+        )
+    })
+}
+
 /// The client settings for native requests made on behalf of a call that
 /// was given `timeout`: each socket connect, read and write of those
 /// requests waits at most that long, as the librdkafka part of the call does.
@@ -417,7 +437,10 @@ impl KafkaAdminClient {
     /// (KIP-848) and share groups (KIP-932) are described with their own
     /// requests instead (see [`crate::kafka::wire::list_groups`]). When those
     /// cannot be sent (an older broker, a security setting the native client
-    /// does not support), every group is listed as librdkafka describes it.
+    /// does not support, no broker answering), every group is listed as
+    /// librdkafka describes it. When only some brokers answer, their groups
+    /// are used and a warning ([`crate::notice::warn`], once per broker)
+    /// names the others, whose groups keep librdkafka's view.
     pub fn list_consumer_group_listings(
         &self,
         timeout: Option<Duration>,
@@ -425,7 +448,12 @@ impl KafkaAdminClient {
         let classic = self.list_classic_group_listings(timeout)?;
         let config = wire_timeout_config(&self.config, timeout);
         let listed = match wire::list_groups(&config) {
-            Ok(listed) => listed,
+            Ok(list) => {
+                if let Some(message) = unreachable_brokers_notice(&list.unreachable) {
+                    crate::notice::warn(&message);
+                }
+                list.groups
+            }
             Err(e) => {
                 tracing::debug!(%e, "Group types unavailable; listing groups as classic");
                 return Ok(classic);
@@ -1176,6 +1204,21 @@ mod tests {
                 state: Some(state.to_string()),
                 group_type,
             }
+        }
+
+        #[test]
+        fn unreachable_brokers_are_named_once() {
+            let down = vec![(
+                "unreachable-test-broker:9092".to_string(),
+                "connection refused".to_string(),
+            )];
+            let message = unreachable_brokers_notice(&down).unwrap();
+            assert!(
+                message.contains("unreachable-test-broker:9092 (connection refused)"),
+                "{message}"
+            );
+            assert_eq!(unreachable_brokers_notice(&down), None);
+            assert_eq!(unreachable_brokers_notice(&[]), None);
         }
 
         #[test]

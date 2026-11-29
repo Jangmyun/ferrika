@@ -26,7 +26,7 @@ use crate::model::quota::{quota_entity_label, QuotaEntity};
 mod groups;
 pub use groups::{
     describe_consumer_groups, describe_share_group_offsets, describe_share_groups, group_type,
-    list_groups, GroupDescribeResult, ListedGroup, ShareGroupOffset,
+    list_groups, GroupDescribeResult, GroupList, ListedGroup, ShareGroupOffset,
 };
 
 const API_OFFSET_FETCH: i16 = 9;

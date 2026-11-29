@@ -19,7 +19,9 @@ Fixed:
   groups. `monitor lag`, `top`, `health`, `report`, `lint` and the MCP tool
   `list_consumer_groups` now show their real state and members (read with
   ListGroups v5, ConsumerGroupDescribe and ShareGroupDescribe). Older
-  brokers, and GSSAPI profiles, keep the librdkafka view.
+  brokers, and GSSAPI profiles, keep the librdkafka view. When some
+  brokers do not answer, the groups of those that did are used and a
+  warning names the others (once per broker and process).
 - `offset reset --execute` on a consumer-protocol group with members passed
   the "group must be empty" check (it saw `Dead`) and then failed at commit
   with `UnknownMemberId` under a connection-troubleshooting hint. It is now
@@ -54,7 +56,8 @@ Library:
   (code that builds them must set it; `ConsumerGroupSummary` reads JSON
   without it as `classic`). `ConsumerState::from_broker_state` maps the
   KIP-848 states `Assigning` and `Reconciling` to `Rebalancing`.
-- `ferrika_core::kafka::wire`: `list_groups`, `group_type`,
+- `ferrika_core::kafka::wire`: `list_groups` (returns `GroupList`, with
+  the brokers that did not answer), `group_type`,
   `describe_consumer_groups`, `describe_share_groups` and
   `describe_share_group_offsets` (with `ListedGroup`, `ShareGroupOffset`).
 - `ferrika_core::kafka::offset_reset::check_not_share_group` and
