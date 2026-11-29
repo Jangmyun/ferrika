@@ -3,8 +3,14 @@
 //! field names and typed values instead of raw field numbers.
 //!
 //! Only what decoding needs is parsed: messages (nested), enums, fields,
-//! `oneof`, and `map<K, V>`. Options, services, extensions and imports are
-//! skipped; types from imports are unknown and decode like `decode_raw`.
+//! `oneof`, `map<K, V>` and the `import` paths. Options, services and
+//! extensions are skipped; types from imports that were not loaded are
+//! unknown and decode like `decode_raw`.
+//!
+//! A compiled `FileDescriptorSet` (`protoc --descriptor_set_out`) is read
+//! into the same model by [`descriptor`].
+
+mod descriptor;
 
 use std::collections::HashMap;
 
@@ -207,7 +213,14 @@ pub struct ProtoSchema {
     enums: HashMap<String, HashMap<i64, String>>,
     /// Package-qualified enum name -> its key in `enums`.
     enum_qualified: HashMap<String, String>,
+    /// The files this one imports, as written (`"shop/common.proto"`).
+    imports: Vec<String>,
 }
+
+/// A message type of a [`ProtoSchema`], found by [`ProtoSchema::message_id`].
+/// Only meaningful for the schema that returned it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageId(usize);
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -373,6 +386,23 @@ impl Parser {
     fn parse_file(mut self) -> KafkaResult<ProtoSchema> {
         while let Some(token) = self.peek().cloned() {
             match token {
+                Token::Ident(word) if word == "import" => {
+                    self.next();
+                    if matches!(self.peek(), Some(Token::Ident(w)) if w == "public" || w == "weak")
+                    {
+                        self.next();
+                    }
+                    match self.peek().cloned() {
+                        Some(Token::Str(path)) => {
+                            self.next();
+                            self.schema.imports.push(path);
+                            if self.is_sym(';') {
+                                self.next();
+                            }
+                        }
+                        _ => self.skip_statement(),
+                    }
+                }
                 Token::Ident(word) if word == "package" => {
                     self.next();
                     self.schema.package = self.ident()?;
@@ -554,6 +584,12 @@ fn parse_unresolved(text: &str) -> KafkaResult<ProtoSchema> {
         depth: 0,
     }
     .parse_file()?;
+    qualify(&mut schema);
+    Ok(schema)
+}
+
+/// Sets the package-qualified names of one file's messages and enums.
+fn qualify(schema: &mut ProtoSchema) {
     let package = schema.package.clone();
     for m in &mut schema.messages {
         m.qualified = join(&package, &m.full_name);
@@ -563,7 +599,6 @@ fn parse_unresolved(text: &str) -> KafkaResult<ProtoSchema> {
         .keys()
         .map(|k| (join(&package, k), k.clone()))
         .collect();
-    Ok(schema)
 }
 
 fn join(scope: &str, name: &str) -> String {
@@ -591,6 +626,99 @@ impl ProtoSchema {
             return Err(err("no message types"));
         }
         Ok(schema)
+    }
+
+    /// Parses one `.proto` file without resolving its type references, for
+    /// [`Self::from_files`]. Unlike [`Self::parse`] a file without messages
+    /// (only enums, or only imports) is fine.
+    pub(crate) fn parse_file(text: &str) -> KafkaResult<Self> {
+        parse_unresolved(text)
+    }
+
+    /// The files of a compiled `FileDescriptorSet`, by their names
+    /// (`shop/order.proto`), unresolved, for [`Self::from_files`].
+    pub(crate) fn parse_descriptor_set(bytes: &[u8]) -> KafkaResult<Vec<(String, Self)>> {
+        descriptor::parse_set(bytes)
+    }
+
+    /// The import paths of a file from [`Self::parse_file`], as written.
+    pub(crate) fn imports(&self) -> &[String] {
+        &self.imports
+    }
+
+    /// Combines files from [`Self::parse_file`] and
+    /// [`Self::parse_descriptor_set`] into one schema whose messages are
+    /// found by name ([`Self::message_id`]) across all of them.
+    pub(crate) fn from_files(files: Vec<ProtoSchema>) -> KafkaResult<Self> {
+        let mut all = ProtoSchema::default();
+        for file in files {
+            let offset = all.messages.len();
+            let top: Vec<usize> = file.top.iter().map(|&t| t + offset).collect();
+            all.merge(file);
+            all.top.extend(top);
+        }
+        all.resolve();
+        if all.messages.is_empty() {
+            return Err(err("no message types"));
+        }
+        Ok(all)
+    }
+
+    /// The message named `name`: its full name with the package
+    /// (`shop.v1.Order`, `shop.v1.Order.Line`, a leading `.` allowed), or a
+    /// shorter suffix of it (`Order`, `v1.Order`) when only one message has it.
+    pub fn message_id(&self, name: &str) -> KafkaResult<MessageId> {
+        let name = name.trim().trim_start_matches('.');
+        if name.is_empty() {
+            return Err(err("empty message name"));
+        }
+        if let Some(i) = self.messages.iter().position(|m| m.qualified == name) {
+            return Ok(MessageId(i));
+        }
+        let suffix = format!(".{name}");
+        let mut found: Vec<usize> = Vec::new();
+        for (i, m) in self.messages.iter().enumerate() {
+            let same = |&j: &usize| self.messages[j].qualified == m.qualified;
+            if m.qualified.ends_with(&suffix) && !found.iter().any(same) {
+                found.push(i);
+            }
+        }
+        match found.as_slice() {
+            [one] => Ok(MessageId(*one)),
+            [] => {
+                let mut known: Vec<&str> =
+                    self.messages.iter().map(|m| m.qualified.as_str()).collect();
+                known.sort_unstable();
+                known.dedup();
+                let more = known.len().saturating_sub(20);
+                known.truncate(20);
+                let mut list = known.join(", ");
+                if more > 0 {
+                    list.push_str(&format!(" and {more} more"));
+                }
+                Err(err(format!("no message type {name} (known: {list})")))
+            }
+            many => Err(err(format!(
+                "message name {name} is ambiguous: {}; give the full name",
+                many.iter()
+                    .map(|&i| self.messages[i].qualified.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    /// The full name (with the package) of message `id`.
+    pub fn message_full_name(&self, id: MessageId) -> &str {
+        self.messages.get(id.0).map_or("", |m| m.qualified.as_str())
+    }
+
+    /// Decodes `bytes` as message `id`, into JSON keyed by field name.
+    pub fn decode_message_id(&self, id: MessageId, bytes: &[u8]) -> KafkaResult<Value> {
+        if id.0 >= self.messages.len() {
+            return Err(err("unknown message id"));
+        }
+        self.decode_message(id.0, bytes, 0)
     }
 
     /// Adds an imported file's types. Types from another package keep their
@@ -714,6 +842,10 @@ impl ProtoSchema {
         while pos < bytes.len() {
             let key = read_varint(bytes, &mut pos)?;
             let (number, wire) = (key >> 3, (key & 7) as u8);
+            if number == 0 {
+                // Not valid protobuf: these bytes are not this message.
+                return Err(err("field number 0"));
+            }
             let raw = read_field(bytes, &mut pos, wire)?;
             let Some(field) = def.fields.iter().find(|f| f.number == number) else {
                 let value = match raw {

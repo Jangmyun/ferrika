@@ -53,6 +53,10 @@ pub enum ProfileSubcommands {
         #[arg(long)]
         unset: bool,
     },
+    /// Decode Protobuf without a Schema Registry: add local .proto files or
+    /// descriptor sets and say which topics use which message type (used by
+    /// consume -D and MCP peek_messages). Without options, shows the setting
+    Protobuf(Box<crate::cli::profile_protobuf::ProfileProtobufArgs>),
     /// Mark a profile read-only (refuse changes to its cluster), or undo it with --off
     ReadOnly {
         /// Profile name
@@ -560,6 +564,9 @@ pub async fn run(args: ProfileArgs, global: &GlobalOpts) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        ProfileSubcommands::Protobuf(protobuf) => {
+            crate::cli::profile_protobuf::handle(&mut store, &protobuf, json)
+        }
         ProfileSubcommands::ReadOnly { name, off } => {
             let profile = store
                 .profiles
@@ -957,6 +964,25 @@ fn handle_show(
             ]);
         }
     }
+    if let Some(ref protobuf) = profile.protobuf {
+        let mut lines: Vec<String> = protobuf
+            .proto_files
+            .iter()
+            .chain(&protobuf.descriptor_sets)
+            .cloned()
+            .collect();
+        lines.extend(protobuf.topics.iter().map(|rule| {
+            format!(
+                "{}: {}",
+                rule.topic,
+                crate::cli::profile_protobuf::rule_text(rule)
+            )
+        }));
+        table.add_row(vec![
+            Cell::new("Protobuf Types").fg(Color::White),
+            Cell::new(lines.join("\n")).fg(Color::Blue),
+        ]);
+    }
     table.add_row(vec![
         Cell::new("Partitioner").fg(Color::White),
         Cell::new(partitioner_row(global.partitioner, profile.partitioner)).fg(
@@ -1214,6 +1240,10 @@ fn carry_over(existing: &ClusterProfile, new: &mut ClusterProfile) -> Replaced {
         new.read_only = true;
         replaced.kept_read_only = true;
     }
+    // No `add` option sets it.
+    if new.protobuf.is_none() {
+        new.protobuf = existing.protobuf.clone();
+    }
     if new.ssl_key_password.is_none()
         && new.ssl_key_location.is_some()
         && new.ssl_key_location == existing.ssl_key_location
@@ -1367,11 +1397,17 @@ mod tests {
         old.schema_registry_url = Some("https://sr".into());
         old.ssl_key_location = Some("/k.pem".into());
         old.ssl_key_password = Some("keypw".into());
+        old.protobuf = Some(crate::codec::proto_local::ProtobufDecoding {
+            proto_files: vec!["/p/a.proto".into()],
+            ..Default::default()
+        });
         let mut new = ClusterProfile::new("prod", "b:9092");
         new.ssl_key_location = Some("/k.pem".into());
         let replaced = carry_over(&old, &mut new);
         assert!(new.read_only);
         assert_eq!(new.ssl_key_password.as_deref(), Some("keypw"));
+        // No `add` option sets the Protobuf section: it is kept.
+        assert_eq!(new.protobuf, old.protobuf);
         assert_eq!(
             replaced,
             Replaced {

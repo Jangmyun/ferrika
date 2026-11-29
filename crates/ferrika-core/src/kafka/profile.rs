@@ -108,6 +108,11 @@ pub struct ClusterProfile {
     /// (`consistent_random`). `murmur2_random` matches the Java client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitioner: Option<Partitioner>,
+    /// Protobuf decoding without a Schema Registry: local `.proto` files and
+    /// descriptor sets, and which topics' keys and values are which message
+    /// type (`consume -D`, MCP `peek_messages`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protobuf: Option<crate::codec::proto_local::ProtobufDecoding>,
 }
 
 impl ClusterProfile {
@@ -143,6 +148,7 @@ impl ClusterProfile {
             aws_region: None,
             aws_profile: None,
             partitioner: None,
+            protobuf: None,
         }
     }
 
@@ -237,6 +243,8 @@ impl ClusterProfile {
             aws_region: config.oauth.aws_region.clone(),
             aws_profile: config.oauth.aws_profile.clone(),
             partitioner: config.partitioner,
+            // Decoding settings are not part of the client config.
+            protobuf: None,
         }
     }
 
@@ -908,6 +916,7 @@ impl std::fmt::Debug for ClusterProfile {
             .field("aws_region", &self.aws_region)
             .field("aws_profile", &self.aws_profile)
             .field("partitioner", &self.partitioner)
+            .field("protobuf", &self.protobuf)
             .finish()
     }
 }
@@ -1493,5 +1502,32 @@ ssl.truststore.location=/etc/truststore.jks
 
         // Cleanup
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn protobuf_section_round_trips_and_is_optional() {
+        use crate::codec::proto_local::{ProtoTopicRule, ProtobufDecoding, WireHeader};
+        let old: ClusterProfile =
+            serde_json::from_str(r#"{"name":"a","bootstrap_servers":"b:9092"}"#).unwrap();
+        assert_eq!(old.protobuf, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("protobuf"));
+
+        let mut p = ClusterProfile::new("a", "b:9092");
+        p.protobuf = Some(ProtobufDecoding {
+            proto_files: vec!["/protos/shop/v1/order.proto".into()],
+            include_paths: vec!["/protos".into()],
+            descriptor_sets: vec![],
+            topics: vec![ProtoTopicRule {
+                topic: "orders.*".into(),
+                key_type: None,
+                value_type: Some("shop.v1.Order".into()),
+                skip_bytes: 0,
+                wire_header: WireHeader::Confluent,
+            }],
+        });
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(text.contains(r#""wire_header":"confluent""#), "{text}");
+        assert_eq!(serde_json::from_str::<ClusterProfile>(&text).unwrap(), p);
+        assert!(format!("{p:?}").contains("shop.v1.Order"));
     }
 }

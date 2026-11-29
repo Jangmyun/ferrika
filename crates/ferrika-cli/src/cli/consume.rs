@@ -7,6 +7,7 @@ use colored::Colorize;
 
 use crate::cli::{print_connection_hint, GlobalOpts, OutputFormat};
 use crate::codec::pii::{mask_payload, MaskStrategy};
+use crate::codec::proto_local::RecordPart;
 use crate::codec::schema::{format_hexdump, parse_confluent_wire_format};
 use crate::kafka::config::AutoOffsetReset;
 use crate::kafka::consumer::{
@@ -114,6 +115,102 @@ pub struct ConsumeArgs {
     /// payloads and headers (always on when a company policy enforces masking)
     #[arg(long = "mask-pii")]
     pub mask_pii: bool,
+
+    #[command(flatten)]
+    pub proto: ProtoDecodeArgs,
+}
+
+/// Protobuf decoding from local `.proto` files or descriptor sets, without
+/// a Schema Registry.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtoDecodeArgs {
+    /// A .proto file to take Protobuf message types from (repeatable); its
+    /// imports are looked up in --proto-include, then next to it. Added to
+    /// the profile's `protobuf` files
+    #[arg(long = "proto-file", value_name = "PATH")]
+    pub proto_file: Vec<String>,
+
+    /// A directory .proto imports are relative to, like protoc -I (repeatable)
+    #[arg(long = "proto-include", value_name = "DIR")]
+    pub proto_include: Vec<String>,
+
+    /// A compiled descriptor set to take message types from (repeatable):
+    /// protoc --include_imports --descriptor_set_out=FILE, or buf build -o FILE
+    #[arg(long = "proto-descriptor", value_name = "PATH")]
+    pub proto_descriptor: Vec<String>,
+
+    /// Decode record values of this topic as this Protobuf message type
+    /// (full name such as shop.v1.Order, or a unique short name); turns on
+    /// decoding like -D
+    #[arg(long = "value-proto-type", value_name = "TYPE")]
+    pub value_proto_type: Option<String>,
+
+    /// Decode record keys of this topic as this Protobuf message type
+    #[arg(long = "key-proto-type", value_name = "TYPE")]
+    pub key_proto_type: Option<String>,
+
+    /// Bytes to drop from the front of each key and value before Protobuf
+    /// decoding (needs --value-proto-type or --key-proto-type)
+    #[arg(long = "proto-skip-bytes", value_name = "N")]
+    pub proto_skip_bytes: Option<usize>,
+
+    /// Confluent wire-format header before the message: auto (strip it when
+    /// present; default), confluent (always there) or none (never strip)
+    #[arg(long = "proto-wire-header", value_name = "MODE")]
+    pub proto_wire_header: Option<crate::codec::proto_local::WireHeader>,
+}
+
+impl ProtoDecodeArgs {
+    /// Whether a message type is given, which turns decoding on.
+    pub fn names_a_type(&self) -> bool {
+        self.value_proto_type.is_some() || self.key_proto_type.is_some()
+    }
+
+    /// The Protobuf decoding for `topic`: the profile's (`profile`), with
+    /// these flags' files added and, when they name a type, a rule for
+    /// `topic` that comes before the profile's rules. `None` when neither
+    /// configures anything.
+    pub fn decoding_for(
+        &self,
+        topic: &str,
+        profile: Option<&crate::codec::proto_local::ProtobufDecoding>,
+    ) -> anyhow::Result<Option<crate::codec::proto_local::ProtobufDecoding>> {
+        use crate::codec::proto_local::ProtoTopicRule;
+        if !self.names_a_type()
+            && (self.proto_skip_bytes.is_some() || self.proto_wire_header.is_some())
+        {
+            anyhow::bail!(
+                "--proto-skip-bytes and --proto-wire-header need --value-proto-type or --key-proto-type"
+            );
+        }
+        let mut decoding = profile.cloned().unwrap_or_default();
+        decoding.proto_files.extend(self.proto_file.iter().cloned());
+        decoding
+            .include_paths
+            .extend(self.proto_include.iter().cloned());
+        decoding
+            .descriptor_sets
+            .extend(self.proto_descriptor.iter().cloned());
+        if self.names_a_type() {
+            decoding.topics.insert(
+                0,
+                ProtoTopicRule {
+                    topic: topic.to_string(),
+                    key_type: self.key_proto_type.clone(),
+                    value_type: self.value_proto_type.clone(),
+                    skip_bytes: self.proto_skip_bytes.unwrap_or(0),
+                    wire_header: self.proto_wire_header.unwrap_or_default(),
+                },
+            );
+            if decoding.proto_files.is_empty() && decoding.descriptor_sets.is_empty() {
+                anyhow::bail!(
+                    "--value-proto-type and --key-proto-type need --proto-file or --proto-descriptor \
+                     (or `protobuf` files in the profile)"
+                );
+            }
+        }
+        Ok((!decoding.is_empty()).then_some(decoding))
+    }
 }
 
 /// Executes the consumer CLI command.
@@ -157,16 +254,54 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         kafka_config = kafka_config.with_auto_offset_reset(AutoOffsetReset::Earliest);
     }
 
-    // With a registry, wire-format payloads are decoded (Avro/Protobuf to JSON).
+    // A Protobuf message type on the command line turns decoding on.
+    if args.proto.names_a_type() {
+        args.decode_wire_format = true;
+    }
+    // With a registry, wire-format payloads are decoded (Avro/Protobuf to
+    // JSON); with local Protobuf types, the topics they are mapped to.
     let mut decoder = if args.decode_wire_format {
-        args.schema_registry
+        let context = global.context();
+        let profile_protobuf = context.profile.as_ref().and_then(|p| p.protobuf.as_ref());
+        let local = match args.proto.decoding_for(&args.topic, profile_protobuf)? {
+            Some(decoding) => {
+                let local = crate::kafka::schema::load_local_protobuf(&decoding)?;
+                if local
+                    .message_type(&args.topic, RecordPart::Value)
+                    .or(local.message_type(&args.topic, RecordPart::Key))
+                    .is_none()
+                {
+                    eprintln!(
+                        "{}",
+                        format!(
+                            "No Protobuf message type is mapped to '{}'; give --value-proto-type or add a topic rule to the profile.",
+                            args.topic
+                        )
+                        .bright_black()
+                    );
+                }
+                Some(local)
+            }
+            None => None,
+        };
+        let url = args
+            .schema_registry
             .clone()
-            .or_else(|| kafka_config.schema_registry_url.clone())
-            .map(|url| {
-                crate::kafka::schema::PayloadDecoder::new(Some(&url))
-                    .with_timeout(global.http_timeout())
-            })
+            .or_else(|| kafka_config.schema_registry_url.clone());
+        let mut decoder = crate::kafka::schema::PayloadDecoder::new(url.as_deref())
+            .with_timeout(global.http_timeout());
+        if let Some(local) = local {
+            decoder = decoder.with_local_protobuf(local);
+        }
+        decoder.is_active().then_some(decoder)
     } else {
+        if !args.proto.proto_file.is_empty() || !args.proto.proto_descriptor.is_empty() {
+            eprintln!(
+                "{}",
+                "--proto-file and --proto-descriptor are used with -D or --value-proto-type."
+                    .bright_black()
+            );
+        }
         None
     };
 
@@ -489,13 +624,15 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         let decode = !args.hex;
                         let decoded = match (&mut decoder, msg.payload.as_deref()) {
                             (Some(decoder), Some(payload)) if decode => {
-                                decoder.decode(payload).await
+                                decoder.decode_record(&msg.topic, RecordPart::Value, payload).await
                             }
                             _ => None,
                         };
                         // Schema-encoded keys are shown decoded too.
                         let decoded_key = match (&mut decoder, msg.key.as_deref()) {
-                            (Some(decoder), Some(key)) if decode => decoder.decode(key).await,
+                            (Some(decoder), Some(key)) if decode => {
+                                decoder.decode_record(&msg.topic, RecordPart::Key, key).await
+                            }
                             _ => None,
                         };
                         let mask_decoded = |d: Option<crate::codec::schema::DecodedPayload>| {
@@ -1818,5 +1955,103 @@ mod tests {
             cli.args.schema_registry.as_deref(),
             Some("http://registry:8081")
         );
+    }
+
+    #[test]
+    fn proto_flags_parse_and_build_a_rule_for_the_topic() {
+        use crate::codec::proto_local::{ProtoTopicRule, ProtobufDecoding, WireHeader};
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct TestCli {
+            #[command(flatten)]
+            args: ConsumeArgs,
+        }
+
+        let cli = TestCli::try_parse_from([
+            "test",
+            "orders",
+            "--proto-file",
+            "a.proto",
+            "--proto-file",
+            "b.proto",
+            "--proto-include",
+            "protos",
+            "--proto-descriptor",
+            "set.pb",
+            "--value-proto-type",
+            "shop.v1.Order",
+            "--key-proto-type",
+            "OrderKey",
+            "--proto-skip-bytes",
+            "2",
+            "--proto-wire-header",
+            "confluent",
+        ])
+        .unwrap();
+        let proto = &cli.args.proto;
+        assert!(proto.names_a_type());
+        assert_eq!(proto.proto_file, ["a.proto", "b.proto"]);
+        assert_eq!(proto.proto_wire_header, Some(WireHeader::Confluent));
+
+        let profile = ProtobufDecoding {
+            proto_files: vec!["profile.proto".into()],
+            topics: vec![ProtoTopicRule {
+                topic: "orders*".into(),
+                value_type: Some("Other".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let decoding = proto
+            .decoding_for("orders", Some(&profile))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decoding.proto_files,
+            ["profile.proto", "a.proto", "b.proto"]
+        );
+        assert_eq!(decoding.include_paths, ["protos"]);
+        assert_eq!(decoding.descriptor_sets, ["set.pb"]);
+        // The command line's rule comes first.
+        assert_eq!(
+            decoding.topics[0],
+            ProtoTopicRule {
+                topic: "orders".into(),
+                key_type: Some("OrderKey".into()),
+                value_type: Some("shop.v1.Order".into()),
+                skip_bytes: 2,
+                wire_header: WireHeader::Confluent,
+            }
+        );
+        assert_eq!(decoding.topics[1].topic, "orders*");
+
+        // Nothing configured: no local decoding.
+        let none = ProtoDecodeArgs::default();
+        assert_eq!(none.decoding_for("t", None).unwrap(), None);
+        // The profile alone.
+        assert_eq!(
+            none.decoding_for("t", Some(&profile)).unwrap(),
+            Some(profile)
+        );
+
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["test", "orders"];
+            argv.extend_from_slice(extra);
+            TestCli::try_parse_from(argv).map(|c| c.args.proto)
+        };
+        assert!(parse(&["--proto-wire-header", "magic"]).is_err());
+        // Header and skip options need a type.
+        let e = parse(&["--proto-skip-bytes", "3"])
+            .unwrap()
+            .decoding_for("orders", None)
+            .unwrap_err();
+        assert!(e.to_string().contains("--value-proto-type"), "{e}");
+        // A type needs a file to come from.
+        let e = parse(&["--value-proto-type", "M"])
+            .unwrap()
+            .decoding_for("orders", None)
+            .unwrap_err();
+        assert!(e.to_string().contains("--proto-file"), "{e}");
     }
 }

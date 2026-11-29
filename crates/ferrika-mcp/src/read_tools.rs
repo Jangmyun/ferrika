@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use ferrika_core::codec::pii::{mask_bytes, mask_payload, MaskStrategy};
+use ferrika_core::codec::proto_local::RecordPart;
 use ferrika_core::error::{KafkaError, KafkaResult};
 use ferrika_core::kafka::admin::KafkaAdminClient;
 use ferrika_core::kafka::consumer::KafkaConsumerClient;
@@ -150,7 +151,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
         },
         {
             "name": "peek_messages",
-            "description": "Reads a few records without joining a consumer group. By default the newest records across all partitions.",
+            "description": "Reads a few records without joining a consumer group. By default the newest records across all partitions. Schema Registry records are decoded to JSON, and so are Protobuf records of topics the profile maps to local .proto types (`ferrika profile protobuf`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -741,6 +742,22 @@ fn where_matches(
     expression_matches(expr, &m.masked(), value.as_ref(), key.as_ref())
 }
 
+/// The decoder of `peek_messages`: the profile's Schema Registry and its
+/// local Protobuf types (`protobuf`); `None` when it has neither. Local
+/// files that do not load are an error, not silently undecoded records.
+fn peek_decoder(
+    context: &ResolvedContext,
+) -> KafkaResult<Option<ferrika_core::kafka::schema::PayloadDecoder>> {
+    let mut decoder = ferrika_core::kafka::schema::PayloadDecoder::new(
+        context.config.schema_registry_url.as_deref(),
+    );
+    if let Some(protobuf) = context.profile.as_ref().and_then(|p| p.protobuf.as_ref()) {
+        decoder = decoder
+            .with_local_protobuf(ferrika_core::kafka::schema::load_local_protobuf(protobuf)?);
+    }
+    Ok(decoder.is_active().then_some(decoder))
+}
+
 async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<Value> {
     let topic = required(args, "topic")?;
     let limit = args
@@ -785,12 +802,10 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
 
     let config = context.config.clone();
     let consumer = KafkaConsumerClient::scanner(&config)?;
-    // Schema-encoded records are decoded through the profile's registry, for
-    // both `where` and the returned text.
-    let mut decoder = config
-        .schema_registry_url
-        .as_deref()
-        .map(|url| ferrika_core::kafka::schema::PayloadDecoder::new(Some(url)));
+    // Schema-encoded records are decoded through the profile's registry, and
+    // Protobuf records with the profile's local types, for both `where` and
+    // the returned text.
+    let mut decoder = peek_decoder(context)?;
     let mut partitions = consumer.topic_partitions(topic, timeout())?;
     if let Some(p) = only {
         if !partitions.contains(&p) {
@@ -863,10 +878,12 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
             let (mut value, mut key) = (None, None);
             if let Some(decoder) = decoder.as_mut() {
                 if let Some(payload) = m.payload.as_deref() {
-                    value = decoder.decode(payload).await;
+                    value = decoder
+                        .decode_record(&m.topic, RecordPart::Value, payload)
+                        .await;
                 }
                 if let Some(k) = m.key.as_deref() {
-                    key = decoder.decode(k).await;
+                    key = decoder.decode_record(&m.topic, RecordPart::Key, k).await;
                 }
             }
             if filter
@@ -935,6 +952,48 @@ mod tests {
     }
 
     use crate::protocol::tests::context;
+
+    #[tokio::test]
+    async fn peek_decodes_with_the_profiles_local_protobuf_types() {
+        use ferrika_core::codec::proto_local::{ProtoTopicRule, ProtobufDecoding};
+        // No registry and no Protobuf section: nothing to decode with.
+        let mut ctx = context();
+        assert!(peek_decoder(&ctx).unwrap().is_none());
+
+        let dir = std::env::temp_dir().join(format!("ferrika-mcp-proto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("m.proto");
+        std::fs::write(&file, "package t; message M { string s = 1; }").unwrap();
+        let mut profile = ferrika_core::kafka::profile::ClusterProfile::new("dev", "127.0.0.1:1");
+        profile.protobuf = Some(ProtobufDecoding {
+            proto_files: vec![file.to_string_lossy().into_owned()],
+            topics: vec![ProtoTopicRule {
+                topic: "events".into(),
+                value_type: Some("t.M".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        ctx.profile = Some(profile.clone());
+        let mut decoder = peek_decoder(&ctx).unwrap().expect("local types");
+        let decoded = decoder
+            .decode_record("events", RecordPart::Value, &[0x0a, 0x02, b'h', b'i'])
+            .await
+            .unwrap();
+        assert_eq!(decoded.text, r#"{"s":"hi"}"#);
+
+        // A type the files do not have is an error, not undecoded records.
+        if let Some(p) = profile.protobuf.as_mut() {
+            p.topics[0].value_type = Some("t.Nope".into());
+        }
+        ctx.profile = Some(profile);
+        let e = peek_decoder(&ctx)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(e.contains("t.Nope"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_listed_read_tool_only_reads() {
