@@ -255,10 +255,11 @@ fn check_resettable_group(
     check_group_type_for_reset(group_id, group_type, classic_state.as_deref())
 }
 
-/// The decision of [`check_resettable_group`]: `group_type` is the type the
-/// coordinator reports (`Ok(None)` for a group it does not know) or why it
-/// could not be read; `classic_state` is the state DescribeGroups reports
-/// for a listed group, read only when the type is unknown.
+/// Whether an offset reset may go on, judged by the group type:
+/// `group_type` is the type the coordinator reports (`Ok(None)` for a group
+/// it does not know) or why it could not be read; `classic_state` is the
+/// state DescribeGroups reports for a listed group, read only when the type
+/// is unknown.
 pub fn check_group_type_for_reset(
     group_id: &str,
     group_type: Result<Option<GroupType>, String>,
