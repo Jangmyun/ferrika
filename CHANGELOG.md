@@ -9,6 +9,49 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Company policy: custom masking rules (`mask_rules`, policy format 3)
+
+Command line:
+
+- The signed company policy takes `rules.mask_rules`: up to 200 rules of
+  the security team's own, applied before the built-in PII detection
+  wherever Ferrika masks a record (`consume`, `dlq`, `diff`, `trace`,
+  `compact`, `mirror --mask`, `transform --mask`, ksqlDB, RabbitMQ and
+  MQTT views, MCP). Each rule names a JSON path (`$.customer.email`,
+  `$.items.*.sku`, `**.iban`), a header (`header:x-card`) and/or a regular
+  expression, and an action: `remove`, `replace`, `mask`, `keep_last`,
+  `email_domain_only` or `keep` (an allowlist that turns the built-in
+  detection off on that path). Bad rules (an invalid or oversized regex, a
+  duplicate id, a malformed path, `keep` without a field) make the policy
+  invalid and are refused by `policy sign`. See docs/POLICY.md.
+- `ferrika policy preview <policy> (--input records.jsonl | --topic T [-n
+  20])` tries a policy's `mask_rules` on sample records before it is
+  signed: each record masked, the rules that fired where, hits per rule and
+  the rules that never fired. Raw values are shown only where this
+  machine's policy allows unmasking. `--topic` reads records, so it passes
+  the export gate like `consume`.
+- `policy show` lists the mask rules (`-f json`: `rules.mask_rules`);
+  `policy example --mask-rules` prints an example with them.
+- A policy with `mask_rules` is signed as **format 3**; policies without
+  them stay format 1 or 2, byte for byte as before. Builds before this one
+  refuse format 3 (`unsupported policy format 3`) and run in the strictest
+  mode, so update Ferrika everywhere before installing such a policy. A
+  format 1 or 2 file that carries `mask_rules` is refused.
+
+Library:
+
+- `ferrika_core::model::policy`: `PolicyRules::mask_rules`, `MaskRuleSpec`,
+  `MaskAction`, `POLICY_FORMAT_V3`, `PolicyPayload::uses_v3`.
+- `ferrika_core::codec::pii`: `MaskRules::compile` (checks and compiles
+  rules), `RuleHit`, `install_rules` / `installed_rules` (the process-wide
+  rules every `mask_*` function applies) and explicit-rules variants
+  `mask_json_value_with`, `mask_text_with`, `mask_payload_with`,
+  `mask_bytes_with`, `mask_header_value_with`, `mask_record_with`.
+  `mask_text` now also applies the installed pattern rules.
+- `ferrika_governance::policy::install_mask_rules` and `mask_rules_of`;
+  `parse_payload` and `verify_with` check the rules and accept format 3.
+  The MCP server installs the rules when it starts serving.
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:
