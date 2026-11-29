@@ -8,7 +8,7 @@
 //! unknown and decode like `decode_raw`.
 //!
 //! A compiled `FileDescriptorSet` (`protoc --descriptor_set_out`) is read
-//! into the same model by [`descriptor`].
+//! into the same model by the `descriptor` module.
 
 mod descriptor;
 
