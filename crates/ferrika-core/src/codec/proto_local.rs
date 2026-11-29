@@ -718,11 +718,9 @@ mod tests {
         let mut prefixed = b"XY".to_vec();
         prefixed.extend_from_slice(&confluent);
 
-        let load =
-            |r: ProtoTopicRule,
-             read: &mut dyn FnMut(&Path) -> std::io::Result<(PathBuf, Vec<u8>)>| {
-                LocalProtobuf::load(&config(r), read).unwrap()
-            };
+        let load = |r: ProtoTopicRule, read: &mut ReadFile<'_>| {
+            LocalProtobuf::load(&config(r), read).unwrap()
+        };
         // auto strips a header when there is one, and decodes plain bytes too.
         let auto = load(rule("t", "shop.v1.Order"), &mut read);
         assert_eq!(
@@ -991,6 +989,73 @@ mod tests {
         // card and cash are in oneof `pay`; proto3 `optional` n is not.
         assert!(text.contains("pay"), "{text}");
         assert!(!text.contains("\"_n\""), "{text}");
+    }
+
+    // testdata/proto: the same files as ORDER and COMMON (plus `optional
+    // sint64 delta = 11`), and `orders.binpb` built from them by buf 1.47.2:
+    // `buf build --exclude-source-info -o orders.binpb` (a FileDescriptorSet
+    // with the imports, google/protobuf/timestamp.proto included).
+    const ORDER_FILE: &str = include_str!("../../testdata/proto/shop/v1/order.proto");
+    const MONEY_FILE: &str = include_str!("../../testdata/proto/shop/common/money.proto");
+    const ORDERS_SET: &[u8] = include_bytes!("../../testdata/proto/orders.binpb");
+
+    #[test]
+    fn a_buf_built_descriptor_set_decodes_like_the_proto_files() {
+        let files = vec![
+            ("p/shop/v1/order.proto", ORDER_FILE.as_bytes()),
+            ("p/shop/common/money.proto", MONEY_FILE.as_bytes()),
+            ("orders.binpb", ORDERS_SET),
+        ];
+        let rules = vec![
+            rule("orders", "shop.v1.Order"),
+            ProtoTopicRule {
+                topic: "orders".into(),
+                key_type: Some("OrderKey".into()),
+                ..Default::default()
+            },
+        ];
+        let from_text = ProtobufDecoding {
+            proto_files: vec!["p/shop/v1/order.proto".into()],
+            include_paths: vec!["p".into()],
+            topics: rules.clone(),
+            ..Default::default()
+        };
+        let from_set = ProtobufDecoding {
+            descriptor_sets: vec!["orders.binpb".into()],
+            topics: rules,
+            ..Default::default()
+        };
+        let mut record = order_bytes();
+        varint_field(11, 5, &mut record); // delta = -3 (zig-zag)
+        let mut expected = expected_order();
+        expected["delta"] = json!(-3);
+        let mut key = Vec::new();
+        bytes_field(1, b"o-1", &mut key);
+        for config in [from_text, from_set] {
+            let local = LocalProtobuf::load(&config, &mut reader(&files)).unwrap();
+            assert_eq!(
+                decoded(&local, "orders", RecordPart::Value, &record).0,
+                expected,
+                "{config:?}"
+            );
+            assert_eq!(
+                decoded(&local, "orders", RecordPart::Key, &key).0,
+                json!({"id": "o-1"})
+            );
+        }
+        let names: Vec<String> = ProtoSchema::parse_descriptor_set(ORDERS_SET)
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            names.contains(&"google/protobuf/timestamp.proto".to_string()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"shop/v1/order.proto".to_string()),
+            "{names:?}"
+        );
     }
 
     #[test]

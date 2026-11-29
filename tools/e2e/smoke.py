@@ -136,6 +136,38 @@ def java_partition(key, partitions):
     return (h & 0x7FFFFFFF) % partitions
 
 
+
+def pb_varint(v):
+    out = bytearray()
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+    return bytes(out)
+
+
+def pb_int(field, v):
+    """A varint field (wire type 0)."""
+    return pb_varint(field << 3) + pb_varint(v)
+
+
+def pb_bytes(field, b):
+    """A length-delimited field (wire type 2)."""
+    return pb_varint(field << 3 | 2) + pb_varint(len(b)) + b
+
+
+def jsonl_lines(out):
+    """The JSON objects among the output lines (status lines are skipped)."""
+    records = []
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                pass
+    return records
+
 def produced_partition(out):
     try:
         return json.loads(out[out.index("{"):])["partition"]
@@ -396,6 +428,81 @@ def scenarios():
           f"got={placed} java={expected}")
     rc, out = run(["--partitioner", "java", "topics", "list"])
     check("unknown --partitioner is a usage error (2)", rc == 2 and "murmur2_random" in out, f"rc={rc} {tail(out)}")
+
+    # --- Protobuf from local .proto files, no Schema Registry ------------
+    import base64
+    protos = tmp / "protos"
+    (protos / "shop" / "common").mkdir(parents=True)
+    (protos / "shop" / "v1").mkdir(parents=True)
+    (protos / "shop" / "common" / "money.proto").write_text(
+        'syntax = "proto3";\npackage shop.common;\n'
+        'enum Currency { CURRENCY_UNSPECIFIED = 0; KRW = 1; }\n'
+        'message Money { int64 units = 1; Currency currency = 2; }\n')
+    order_proto = protos / "shop" / "v1" / "order.proto"
+    order_proto.write_text(
+        'syntax = "proto3";\npackage shop.v1;\nimport "shop/common/money.proto";\n'
+        'message OrderKey { string id = 1; }\n'
+        'message Order {\n  string id = 1;\n  shop.common.Money total = 2;\n'
+        '  repeated Line lines = 3;\n  map<string, string> tags = 4;\n'
+        '  oneof payment { string card = 5; bool cash = 6; }\n'
+        '  message Line { string sku = 1; uint32 qty = 2; }\n}\n')
+    order = (pb_bytes(1, b"o-1") + pb_bytes(2, pb_int(1, 1500) + pb_int(2, 1))
+             + pb_bytes(3, pb_bytes(1, b"A-1") + pb_int(2, 2)) + pb_bytes(3, pb_bytes(1, b"B-2"))
+             + pb_bytes(4, pb_bytes(1, b"channel") + pb_bytes(2, b"web")) + pb_int(6, 1))
+    expected = {"id": "o-1", "total": {"units": 1500, "currency": "KRW"},
+                "lines": [{"sku": "A-1", "qty": 2}, {"sku": "B-2"}],
+                "tags": {"channel": "web"}, "cash": True}
+    key = pb_bytes(1, b"o-1")
+    pt = topic("proto")
+    raw = tmp / "proto.jsonl"
+    payloads = [order, bytes([0, 0, 0, 0, 7, 0]) + order]  # plain, Confluent wire format
+    raw.write_text("".join(json.dumps({"topic": pt, "partition": 0, "offset": i,
+                                       "key_base64": base64.b64encode(key).decode(),
+                                       "payload_base64": base64.b64encode(p).decode()}) + "\n"
+                           for i, p in enumerate(payloads)))
+    rc, out = run(["restore", pt, "-i", str(raw)], timeout=40)
+    check("protobuf: restore raw protobuf records", rc == 0, f"rc={rc} {tail(out)}")
+    proto_flags = ["--proto-file", str(order_proto), "--proto-include", str(protos)]
+    rc, out = run(["-f", "json", "consume", pt, "-b", "-n", "2", "-t", "8000", *proto_flags,
+                   "--value-proto-type", "shop.v1.Order", "--key-proto-type", "OrderKey"], timeout=40)
+    recs = jsonl_lines(out)
+    check("protobuf: consume --proto-file decodes plain and wire-format values",
+          rc == 0 and len(recs) == 2 and all(r.get("decoded") == expected for r in recs),
+          f"rc={rc} {tail(out, 600)}")
+    check("protobuf: keys decode with --key-proto-type",
+          len(recs) == 2 and all(r.get("decoded_key") == {"id": "o-1"} for r in recs),
+          f"{recs[:1]}")
+    rc, out = run(["consume", pt, "-b", "-n", "1", "-t", "8000", *proto_flags,
+                   "--value-proto-type", "shop.v1.Order", "--proto-wire-header", "confluent",
+                   "-W", '$.total.currency == "KRW" && $.cash'], timeout=40)
+    check("protobuf: --where sees decoded fields; confluent header mode",
+          rc == 0 and "PROTOBUF shop.v1.Order (local)" in out and '"A-1"' in out, f"rc={rc} {tail(out, 400)}")
+    rc, out = run(["consume", pt, "-b", "-n", "1", "-t", "6000", *proto_flags,
+                   "--value-proto-type", "shop.v1.Nope"], timeout=40)
+    check("protobuf: an unknown message type is an error", rc not in (0, "timeout") and not crashed(rc)
+          and "shop.v1.Nope" in out, f"rc={rc} {tail(out)}")
+
+    # A fixed prefix, and the topic rule kept in the profile (consume -D).
+    st = topic("proto-skip")
+    raw.write_text(json.dumps({"topic": st, "partition": 0, "offset": 0,
+                               "payload_base64": base64.b64encode(b"XY" + order).decode()}) + "\n")
+    run(["restore", st, "-i", str(raw)], timeout=40)
+    rc, out = run(["profile", "add", "proto-e2e", "-b", BROKER], broker=False)
+    check("protobuf: profile add", rc == 0, f"rc={rc} {tail(out)}")
+    rc, out = run(["profile", "protobuf", "proto-e2e", *proto_flags, "--topic", f"{RUN}proto-*",
+                   "--value-proto-type", "shop.v1.Order", "--proto-skip-bytes", "2"], broker=False)
+    check("protobuf: profile protobuf saves a topic rule", rc == 0, f"rc={rc} {tail(out)}")
+    rc, out = run(["profile", "protobuf", "proto-e2e", "--topic", "x", "--value-proto-type", "Missing"],
+                  broker=False)
+    check("protobuf: profile protobuf refuses an unknown type", rc != 0 and "Missing" in out, f"rc={rc} {tail(out)}")
+    rc, out = run(["-p", "proto-e2e", "-f", "json", "consume", st, "-b", "-n", "1", "-t", "8000", "-D"],
+                  broker=False, timeout=40)
+    recs = jsonl_lines(out)
+    check("protobuf: consume -D uses the profile's rule and skip bytes",
+          rc == 0 and len(recs) == 1 and recs[0].get("decoded") == expected, f"rc={rc} {tail(out, 600)}")
+    rc, out = run(["-p", "proto-e2e", "-f", "json", "profile", "show", "proto-e2e"], broker=False)
+    check("protobuf: profile show lists the rule", '"skip_bytes": 2' in out or '"skip_bytes":2' in out,
+          tail(out, 400))
 
     # --- closed stdout/stderr pipes -------------------------------------
     po, wo = os.pipe()

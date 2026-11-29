@@ -116,7 +116,7 @@ still starting can answer.
 | Records | `produce`, `consume` (regex, key, header and `--where` expression filters), `generate`, `mirror`, `transform` (filter, reshape and mask while copying), `dump`, `restore`, `diff`, `dlq`, `trace`, `probe` |
 | Consumer groups | `monitor`, `top`, `offset` (inspect and reset) |
 | Checks | `health` (exit code for CI), `lint` (config rules with fixes), `report`, `crypto audit` (PII scan), `bench` |
-| Schemas and integrations | `schema`, `connect`, `acl`, `quota`, `user` |
+| Schemas and integrations | `schema`, `connect`, `acl`, `quota`, `user`; Protobuf from local `.proto` files or descriptor sets without a registry (`consume --proto-file`, `profile protobuf`) |
 | Change safety | `audit`, `history`, `undo`, `policy` |
 | AI assistants | `mcp` |
 | RabbitMQ (preview) | `rabbit` (queues, exchanges, bindings, peek, publish, DLQ inspect and redrive; queue, exchange and binding changes with history and undo; separate RabbitMQ profiles) |

@@ -253,7 +253,9 @@ for an older one; needs the profile's registry URL and reads no records, so
 it is offered under `export: forbidden` too),
 `peek_messages` and `transform_preview`. None of them changes the cluster.
 `peek_messages` reads without a consumer group and masks emails, card
-numbers and tokens unless `mask_pii` is false. A broken `profiles.json` or
+numbers and tokens unless `mask_pii` is false. It decodes records through
+the profile's Schema Registry, and Protobuf records of topics the profile's
+`protobuf` rules map to local types (`ferrika profile protobuf`). A broken `profiles.json` or
 an unknown `-p` profile stops the server at start instead of falling back to
 another cluster.
 
@@ -967,6 +969,17 @@ ferrika consume orders-v1 -n 100 -t 5000
 # Decode Confluent Schema Registry wire-format headers (0x00 + 4-byte Schema ID)
 ferrika consume orders-v1 -b -D
 
+# Decode Protobuf without a Schema Registry, from .proto files (imports are
+# looked up in --proto-include) or a descriptor set (protoc --include_imports
+# --descriptor_set_out=orders.pb)
+ferrika consume orders-v1 -b --proto-file protos/shop/v1/order.proto \
+  --proto-include protos --value-proto-type shop.v1.Order --key-proto-type shop.v1.OrderKey
+ferrika consume orders-v1 -b --proto-descriptor orders.pb --value-proto-type shop.v1.Order
+# A fixed 4-byte envelope before each message; a Confluent header is stripped
+# when present unless --proto-wire-header none
+ferrika consume telemetry-v1 -b --proto-file telemetry.proto --value-proto-type Reading \
+  --proto-skip-bytes 4
+
 # Inspect raw binary payloads with canonical 16-byte hexdump
 ferrika consume telemetry-v1 -b --hex
 ```
@@ -989,6 +1002,30 @@ audit -b | head -3`), only records whose whole line reached stdout count:
 their offsets are committed (per partition, the last such record + 1), the
 command exits 0, and the next run with the group starts after them. Records
 read but not written yet are read again by that run.
+
+Protobuf types without a Schema Registry can be kept in the profile, with
+rules that map topics (a name, a glob such as `orders.*` or a `/regex/`
+that matches the whole name) to the key and value types. `consume -D` and
+MCP `peek_messages` then decode those topics; the first rule that matches a
+topic and names a type for the key (or value) is used, and a rule wins over
+the Schema Registry. Command-line `--proto-*` options add files to the
+profile's, and `--value-proto-type`/`--key-proto-type` come before its
+rules.
+
+```bash
+ferrika profile protobuf prod --proto-file protos/shop/v1/order.proto --proto-include protos \
+  --topic 'orders.*' --value-proto-type shop.v1.Order --key-proto-type shop.v1.OrderKey
+ferrika profile protobuf prod --proto-descriptor telemetry.pb \
+  --topic '/telemetry-v[0-9]+/' --value-proto-type Reading --proto-skip-bytes 4
+ferrika profile protobuf prod                          # show the setting
+ferrika profile protobuf prod --remove-topic 'orders.*'
+ferrika profile protobuf prod --clear
+ferrika -p prod consume orders.eu -b -D
+```
+
+Paths are stored as absolute paths. The files are loaded and every rule's
+types looked up before the profile is saved, and again by each command, so
+an edited `.proto` file is picked up without saving the profile again.
 
 List the paths a subject's schema gives, e.g. to write `--where`: `ferrika schema fields --topic orders-v1 --plain` (or `ferrika schema fields orders-v1-value` for types, flags and enum values).
 
