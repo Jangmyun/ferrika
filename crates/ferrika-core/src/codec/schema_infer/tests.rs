@@ -655,3 +655,158 @@ fn format_names_parse() {
     assert_eq!(InferFormat::Protobuf.schema_type(), "PROTOBUF");
     assert_eq!(InferFormat::JsonSchema.to_string(), "json-schema");
 }
+
+/// Records of many shapes: unions, maps, nulls, empty and nested arrays,
+/// big integers, formats, keys only JSON Schema can name.
+fn round_trip_corpus() -> Vec<Value> {
+    vec![
+        json!({
+            "id": 1, "label": "a", "price": 1.5, "tags": ["x", "y"],
+            "addr": {"city": "Seoul", "zip": "04524"},
+            "items": [{"sku": "A", "qty": 2, "opts": {"gift": true}}],
+            "by_mail": {"kim@example.com": 1}, "flag": true, "opt": null,
+            "mixed": 1, "when": "2024-01-02T03:04:05Z",
+            "uid": "123e4567-e89b-12d3-a456-426614174000",
+            "ts": 1_700_000_000_000_i64, "big": u64::MAX, "grid": [[1, 2]],
+            "empty": [], "obj_or_str": {"k": 1}, "status": "NEW"
+        }),
+        json!({
+            "id": 2, "label": "b", "price": 2, "tags": [],
+            "addr": {"city": "Busan"}, "items": [],
+            "by_mail": {}, "flag": false, "opt": null,
+            "mixed": "x", "when": "2024-01-02T03:04:05+09:00",
+            "uid": "00000000-0000-0000-0000-000000000000",
+            "ts": 1_700_000_000_001_i64, "big": 1, "grid": [],
+            "empty": [], "obj_or_str": "s", "status": "PAID"
+        }),
+        json!({
+            "id": 3, "price": 3.25, "tags": ["z"],
+            "addr": {"city": "Daegu", "zip": null},
+            "items": [{"sku": "B", "qty": 1}],
+            "by_mail": {"lee@example.com": 2, "park@example.com": 3},
+            "flag": true, "mixed": null, "when": "2024-01-03T00:00:00.5Z",
+            "uid": "123e4567-e89b-12d3-a456-426614174001",
+            "ts": 1_700_000_000_002_i64, "big": 7, "grid": [[3]],
+            "empty": [], "obj_or_str": {"k": 2}, "status": "NEW"
+        }),
+    ]
+}
+
+/// Every option combination the formats react to.
+fn round_trip_options() -> Vec<InferOptions> {
+    let mut all = Vec::new();
+    for logical_types in [false, true] {
+        for enums in [false, true] {
+            for additional_properties in [true, false] {
+                all.push(InferOptions {
+                    logical_types,
+                    enums,
+                    additional_properties,
+                    max_enum_values: 3,
+                    namespace: Some("acme.orders".into()),
+                    ..opts()
+                });
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn json_schemas_accept_every_sample() {
+    let values = round_trip_corpus();
+    for o in round_trip_options() {
+        let schema = json_schema(&values, &o);
+        assert_eq!(
+            schema["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        for value in &values {
+            let problems = crate::codec::json_schema::validate(&schema, value);
+            assert!(problems.is_empty(), "{problems:?}\n{schema:#}\n{value}");
+        }
+    }
+}
+
+#[test]
+fn avro_schemas_parse_and_encode_every_sample() {
+    let values = round_trip_corpus();
+    for o in round_trip_options() {
+        let inferred = sampler(&values).infer(InferFormat::Avro, &o).unwrap();
+        let schema = crate::codec::avro::Schema::parse(&inferred.schema)
+            .unwrap_or_else(|e| panic!("{e}\n{}", inferred.schema));
+        for value in &values {
+            let bytes = crate::codec::avro::encode(&schema, value)
+                .unwrap_or_else(|e| panic!("{e}\n{}\n{value}", inferred.schema));
+            crate::codec::avro::decode(&schema, &bytes).unwrap();
+        }
+    }
+    // Records nested in records, with names only JSON Schema keeps.
+    let nested = [json!({"a": {"b": {"c": {"d": 1}}}, "odd": {"x-y": 1}})];
+    let inferred = sampler(&nested).infer(InferFormat::Avro, &opts()).unwrap();
+    let schema = crate::codec::avro::Schema::parse(&inferred.schema).unwrap();
+    crate::codec::avro::encode(&schema, &nested[0]).unwrap();
+}
+
+#[test]
+fn protobuf_schemas_parse_and_encode_every_sample() {
+    // The places written as google.protobuf.Value (several types, only
+    // nulls, lists of lists) are left out: the core parser does not know
+    // struct.proto.
+    let values: Vec<Value> = round_trip_corpus()
+        .into_iter()
+        .map(|mut v| {
+            let record = v.as_object_mut().unwrap();
+            for key in ["mixed", "opt", "grid", "obj_or_str"] {
+                record.remove(key);
+            }
+            v
+        })
+        .collect();
+    for o in round_trip_options() {
+        let inferred = sampler(&values).infer(InferFormat::Protobuf, &o).unwrap();
+        let schema = crate::codec::proto_schema::ProtoSchema::parse(&inferred.schema)
+            .unwrap_or_else(|e| panic!("{e}\n{}", inferred.schema));
+        assert_eq!(schema.top_message_names(), ["acme.orders.Orders"]);
+        for value in &values {
+            schema
+                .encode_first(value)
+                .unwrap_or_else(|e| panic!("{e}\n{}\n{value}", inferred.schema));
+        }
+    }
+}
+
+#[test]
+fn protobuf_nested_messages_never_share_a_name_with_a_field() {
+    // PascalCase JSON (.NET serializers): a nested message named after its
+    // field would clash with the field in the message's scope.
+    let values = [json!({
+        "Customer": {"Name": "x"},
+        "customer": {"id": 1},
+        "tags": {"kim@example.com": 1},
+        "tags_entry": {"a": 1},
+    })];
+    let (proto, _) = proto(&values, &opts());
+    let expected = "syntax = \"proto3\";\n\nmessage Orders {\n  Customer2 Customer = 1;\n  Customer3 customer = 2;\n  map<string, int64> tags = 3;\n  TagsEntry2 tags_entry = 4;\n\n  message Customer2 {\n    string Name = 1;\n  }\n\n  message Customer3 {\n    int64 id = 1;\n  }\n\n  message TagsEntry2 {\n    int64 a = 1;\n  }\n}\n";
+    assert_eq!(proto, expected);
+    crate::codec::proto_schema::ProtoSchema::parse(&proto).unwrap();
+}
+
+#[test]
+fn enum_values_never_hold_json_the_masking_would_change() {
+    let with_enums = InferOptions {
+        enums: true,
+        ..opts()
+    };
+    let values: Vec<Value> = (0..10)
+        .map(|i| {
+            json!({
+                "payload": if i % 2 == 0 { r#"{"password":"hunter2"}"# } else { r#"{"password":"hunter3"}"# },
+                "kind": if i % 2 == 0 { "a" } else { "b" },
+            })
+        })
+        .collect();
+    let schema = json_schema(&values, &with_enums);
+    assert!(!schema.to_string().contains("hunter"), "{schema}");
+    assert_eq!(schema["properties"]["kind"]["enum"], json!(["a", "b"]));
+}

@@ -745,13 +745,20 @@ fn sensitive_key(key: &str) -> bool {
 }
 
 /// Whether a string may be an enum value: short, single-line and not
-/// something the masking would hide.
+/// something the masking would hide. Judged as a JSON string value, the
+/// way record masking sees it: a string holding JSON is masked field by
+/// field (`{"pin":"1234"}`), which free-text masking would let through.
 fn enum_safe(value: &str) -> bool {
-    use crate::codec::pii::{mask_text, MaskStrategy};
-    !value.is_empty()
-        && value.chars().count() <= MAX_ENUM_VALUE_CHARS
-        && !value.chars().any(char::is_control)
-        && mask_text(value, MaskStrategy::Redact) == value
+    use crate::codec::pii::{mask_json_value, MaskStrategy};
+    if value.is_empty()
+        || value.chars().count() > MAX_ENUM_VALUE_CHARS
+        || value.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut masked = Value::String(value.to_string());
+    mask_json_value(&mut masked, MaskStrategy::Redact);
+    masked.as_str() == Some(value)
 }
 
 /// The formats `s` matches, as [`fmt_bits`].

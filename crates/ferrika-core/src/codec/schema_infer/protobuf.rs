@@ -103,9 +103,18 @@ struct Scope {
 
 impl Writer<'_> {
     fn message(&mut self, object: &ObjectShape, name: String, path: &str) -> Message {
+        // Fields and nested types share one scope (`Customer Customer = 1;`
+        // next to `message Customer` is a duplicate symbol), and every map
+        // field brings an implicit nested `<FieldName>Entry` message: no
+        // nested message may take any of these names.
+        let mut used = BTreeSet::new();
+        for field_name in object.fields.keys() {
+            used.insert(field_name.clone());
+            used.insert(format!("{}Entry", pascal_case(field_name, "")));
+        }
         let mut scope = Scope {
             nested: Vec::new(),
-            used: BTreeSet::new(),
+            used,
         };
         let mut fields = Vec::new();
         for (field_name, field) in &object.fields {
