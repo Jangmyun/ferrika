@@ -18,6 +18,7 @@ pub mod lint;
 pub mod mirror;
 pub mod probe;
 pub mod report;
+pub mod schema_infer;
 pub mod time_histogram;
 pub mod top;
 pub mod topic_stats;
