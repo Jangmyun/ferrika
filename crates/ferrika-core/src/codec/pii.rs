@@ -572,7 +572,13 @@ fn is_bank_format(text: &str) -> bool {
 /// Masks Korean resident/business/mobile numbers (and, with `accounts`,
 /// hyphenated bank account formats) in free text.
 fn mask_korean(input: &str, strategy: MaskStrategy, accounts: bool) -> String {
-    let text = RRN_RE.replace_all(input, |c: &Captures| {
+    let mut text = input.to_string();
+    mask_korean_in(&mut text, strategy, accounts);
+    text
+}
+
+fn mask_korean_in(text: &mut impl Scanned, strategy: MaskStrategy, accounts: bool) {
+    replace_matches(text, &RRN_RE, |c: &Captures| {
         let m = &c[0];
         if !is_korean_rrn(m) {
             return m.to_string();
@@ -586,7 +592,7 @@ fn mask_korean(input: &str, strategy: MaskStrategy, accounts: bool) -> String {
             }
         }
     });
-    let text = BIZ_RE.replace_all(&text, |c: &Captures| {
+    replace_matches(text, &BIZ_RE, |c: &Captures| {
         let m = &c[0];
         if !is_korean_business_number(m) {
             return m.to_string();
@@ -596,7 +602,7 @@ fn mask_korean(input: &str, strategy: MaskStrategy, accounts: bool) -> String {
             MaskStrategy::Partial => format!("{}-**-*****", &m[..3]),
         }
     });
-    let text = MOBILE_RE.replace_all(&text, |c: &Captures| match strategy {
+    replace_matches(text, &MOBILE_RE, |c: &Captures| match strategy {
         MaskStrategy::Redact => "[REDACTED_PHONE]".to_string(),
         MaskStrategy::Partial => {
             let digits: String = c[0].chars().filter(char::is_ascii_digit).collect();
@@ -604,9 +610,9 @@ fn mask_korean(input: &str, strategy: MaskStrategy, accounts: bool) -> String {
         }
     });
     if !accounts {
-        return text.into_owned();
+        return;
     }
-    let text = BANK_RE.replace_all(&text, |c: &Captures| {
+    replace_matches(text, &BANK_RE, |c: &Captures| {
         let m = &c[0];
         if !is_bank_format(m) {
             return m.to_string();
@@ -616,7 +622,6 @@ fn mask_korean(input: &str, strategy: MaskStrategy, accounts: bool) -> String {
             MaskStrategy::Partial => mask_digits_keep_last4(m),
         }
     });
-    text.into_owned()
 }
 
 /// Masks an email according to the specified strategy.
@@ -1178,25 +1183,24 @@ static PEM_END_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// with one lazy `BEGIN[\s\S]*?END` regex: on text with many `BEGIN` lines
 /// and no `END`, that regex rescans to the end of the text for each of them
 /// (quadratic).
-fn redact_private_keys(input: &str) -> std::borrow::Cow<'_, str> {
-    let Some(last_end) = PEM_END_RE.find_iter(input).last().map(|m| m.start()) else {
-        return PEM_BEGIN_RE.replace_all(input, "[REDACTED_SECRET]");
-    };
-    let mut out = String::with_capacity(input.len());
+fn redact_private_keys(text: &mut impl Scanned) {
+    let input = text.scanned();
+    let last_end = PEM_END_RE.find_iter(input).last().map(|m| m.start());
+    let mut ranges = Vec::new();
     let mut pos = 0;
     while let Some(begin) = PEM_BEGIN_RE.find_at(input, pos) {
-        out.push_str(&input[pos..begin.start()]);
         // An END can follow this BEGIN only when the last one starts after it.
-        let end = if last_end >= begin.end() {
-            PEM_END_RE.find_at(input, begin.end()).map(|m| m.end())
-        } else {
-            None
+        let end = match last_end {
+            Some(last_end) if last_end >= begin.end() => {
+                PEM_END_RE.find_at(input, begin.end()).map(|m| m.end())
+            }
+            _ => None,
         };
-        out.push_str("[REDACTED_SECRET]");
-        pos = end.unwrap_or(begin.end());
+        let stop = end.unwrap_or(begin.end());
+        ranges.push((begin.start(), stop, "[REDACTED_SECRET]".to_string()));
+        pos = stop;
     }
-    out.push_str(&input[pos..]);
-    std::borrow::Cow::Owned(out)
+    text.replace_ranges(ranges);
 }
 
 // `Basic <token>`: only a token shaped like real credentials is a secret, so
@@ -1241,11 +1245,27 @@ pub fn mask_text_with(
     (text, hits)
 }
 
-/// The built-in detection alone.
+/// The built-in detection alone. Text with full-width letters and digits
+/// (`４１１１…`), other look-alike spaces and dashes, or invisible
+/// characters inside (`kim\u{200B}@corp.com`) is scanned in a folded
+/// form, and what is found there is masked over the original span.
 fn mask_text_builtin(input: &str, strategy: MaskStrategy) -> String {
-    let text = SECRET_RE.replace_all(input, "[REDACTED_SECRET]");
-    let text = redact_private_keys(&text);
-    let text = BASIC_RE.replace_all(&text, |c: &Captures| {
+    if input.chars().all(|c| fold_char(c) == Some(c)) {
+        let mut text = input.to_string();
+        detect_and_mask(&mut text, strategy);
+        return text;
+    }
+    let mut text = FoldedText::new(input);
+    detect_and_mask(&mut text, strategy);
+    text.shown()
+}
+
+fn detect_and_mask(text: &mut impl Scanned, strategy: MaskStrategy) {
+    replace_matches(text, &SECRET_RE, |_: &Captures| {
+        "[REDACTED_SECRET]".to_string()
+    });
+    redact_private_keys(text);
+    replace_matches(text, &BASIC_RE, |c: &Captures| {
         if looks_like_basic_credentials(&c[1]) {
             "[REDACTED_SECRET]".to_string()
         } else {
@@ -1254,8 +1274,8 @@ fn mask_text_builtin(input: &str, strategy: MaskStrategy) -> String {
     });
     // Korean numbers first: a hyphenated resident number is also 13 digits
     // the card pattern would look at. Bank formats are masked last.
-    let text = mask_korean(&text, strategy, false);
-    let text = CARD_RE.replace_all(&text, |c: &Captures| {
+    mask_korean_in(text, strategy, false);
+    replace_matches(text, &CARD_RE, |c: &Captures| {
         let candidate = &c[0];
         let digits: String = candidate.chars().filter(char::is_ascii_digit).collect();
         if (13..=19).contains(&digits.len()) && is_luhn_valid(&digits) {
@@ -1264,8 +1284,8 @@ fn mask_text_builtin(input: &str, strategy: MaskStrategy) -> String {
             candidate.to_string()
         }
     });
-    let text = EMAIL_RE.replace_all(&text, |c: &Captures| mask_email(&c[0], strategy));
-    let text = SSN_RE.replace_all(&text, |c: &Captures| {
+    replace_matches(text, &EMAIL_RE, |c: &Captures| mask_email(&c[0], strategy));
+    replace_matches(text, &SSN_RE, |c: &Captures| {
         // Placeholder numbers (000-xx-xxxx etc.) are not real SSNs.
         if &c[1] == "000" || &c[2] == "00" || &c[3] == "0000" {
             c[0].to_string()
@@ -1273,7 +1293,196 @@ fn mask_text_builtin(input: &str, strategy: MaskStrategy) -> String {
             mask_ssn(&c[0], strategy)
         }
     });
-    mask_korean(&text, strategy, true)
+    mask_korean_in(text, strategy, true);
+}
+
+/// What the detection patterns see of `c`: full-width ASCII forms
+/// (U+FF01-U+FF5E) as ASCII, other spaces and dashes a number can be
+/// written with as `' '` and `'-'`, invisible characters as nothing
+/// (`None`); anything else as it is.
+fn fold_char(c: char) -> Option<char> {
+    if rules::is_invisible(c) {
+        return None;
+    }
+    Some(match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(u32::from(c) - 0xFEE0).unwrap_or(c),
+        '\u{00A0}' | '\u{2007}' | '\u{202F}' | '\u{3000}' => ' ',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE63}' => '-',
+        _ => c,
+    })
+}
+
+/// Text the detection scans and replaces matches in.
+trait Scanned {
+    /// The text the patterns run on.
+    fn scanned(&self) -> &str;
+    /// Replaces byte ranges of [`Self::scanned`] (in order, not
+    /// overlapping, none empty) with new text.
+    fn replace_ranges(&mut self, ranges: Vec<(usize, usize, String)>);
+}
+
+impl Scanned for String {
+    fn scanned(&self) -> &str {
+        self
+    }
+
+    fn replace_ranges(&mut self, ranges: Vec<(usize, usize, String)>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut out = String::with_capacity(self.len());
+        let mut last = 0;
+        for (start, end, with) in ranges {
+            out.push_str(&self[last..start]);
+            out.push_str(&with);
+            last = end;
+        }
+        out.push_str(&self[last..]);
+        *self = out;
+    }
+}
+
+/// Every match of `re` in `text` replaced by `with` of it; a match `with`
+/// returns unchanged stays as it is (in a [`FoldedText`], its original
+/// characters).
+fn replace_matches(text: &mut impl Scanned, re: &Regex, mut with: impl FnMut(&Captures) -> String) {
+    let ranges: Vec<(usize, usize, String)> = re
+        .captures_iter(text.scanned())
+        .filter_map(|c| {
+            let m = c.get(0)?;
+            let new = with(&c);
+            (!m.as_str().is_empty() && new != m.as_str()).then(|| (m.start(), m.end(), new))
+        })
+        .collect();
+    text.replace_ranges(ranges);
+}
+
+/// One piece of a [`FoldedText`]: what the patterns see and what is shown.
+#[derive(Debug, Clone)]
+struct Piece {
+    folded: String,
+    shown: String,
+}
+
+/// Text scanned in its folded form ([`fold_char`]) and shown as it was,
+/// except where a match was replaced: there the replacement covers the
+/// original characters of the whole match, invisible ones included.
+#[derive(Debug)]
+struct FoldedText {
+    pieces: Vec<Piece>,
+    folded: String,
+}
+
+impl FoldedText {
+    fn new(input: &str) -> Self {
+        let mut pieces: Vec<Piece> = Vec::with_capacity(input.len());
+        for c in input.chars() {
+            match fold_char(c) {
+                Some(f) => pieces.push(Piece {
+                    folded: f.to_string(),
+                    shown: c.to_string(),
+                }),
+                // An invisible character goes with the one before it.
+                None => match pieces.last_mut() {
+                    Some(last) => last.shown.push(c),
+                    None => pieces.push(Piece {
+                        folded: String::new(),
+                        shown: c.to_string(),
+                    }),
+                },
+            }
+        }
+        let folded = pieces.iter().map(|p| p.folded.as_str()).collect();
+        Self { pieces, folded }
+    }
+
+    fn shown(&self) -> String {
+        self.pieces.iter().map(|p| p.shown.as_str()).collect()
+    }
+}
+
+impl Scanned for FoldedText {
+    fn scanned(&self) -> &str {
+        &self.folded
+    }
+
+    fn replace_ranges(&mut self, ranges: Vec<(usize, usize, String)>) {
+        if ranges.is_empty() {
+            return;
+        }
+        // Pieces a range starts or ends inside are split there; only an
+        // earlier replacement can be (it is shown as scanned), the others
+        // are one folded character each. A piece that cannot be split is
+        // replaced whole (more is masked, never less).
+        let cuts: Vec<usize> = ranges.iter().flat_map(|r| [r.0, r.1]).collect();
+        let mut split: Vec<Piece> = Vec::with_capacity(self.pieces.len());
+        let mut pos = 0;
+        let mut cut_at = 0;
+        for piece in std::mem::take(&mut self.pieces) {
+            let (start, end) = (pos, pos + piece.folded.len());
+            pos = end;
+            while cut_at < cuts.len() && cuts[cut_at] <= start {
+                cut_at += 1;
+            }
+            let splits = cut_at < cuts.len() && cuts[cut_at] < end;
+            if !splits || piece.folded != piece.shown {
+                split.push(piece);
+                continue;
+            }
+            let mut from = start;
+            while cut_at < cuts.len() && cuts[cut_at] < end {
+                let cut = cuts[cut_at];
+                cut_at += 1;
+                if let Some(part) = piece.folded.get(from - start..cut - start) {
+                    if !part.is_empty() {
+                        split.push(Piece {
+                            folded: part.to_string(),
+                            shown: part.to_string(),
+                        });
+                    }
+                    from = cut;
+                }
+            }
+            let rest = piece
+                .folded
+                .get(from - start..)
+                .unwrap_or_default()
+                .to_string();
+            split.push(Piece {
+                folded: rest.clone(),
+                shown: rest,
+            });
+        }
+        let mut out: Vec<Piece> = Vec::with_capacity(split.len());
+        let mut next = 0;
+        let mut placed = false;
+        pos = 0;
+        for piece in split {
+            let (start, end) = (pos, pos + piece.folded.len());
+            pos = end;
+            while next < ranges.len() && ranges[next].1 <= start {
+                next += 1;
+                placed = false;
+            }
+            let inside = ranges.get(next).is_some_and(|&(from, to, _)| {
+                (start < to && from < end) || (start == end && from <= start && start < to)
+            });
+            if !inside {
+                out.push(piece);
+                continue;
+            }
+            if !placed {
+                let with = ranges[next].2.clone();
+                out.push(Piece {
+                    folded: with.clone(),
+                    shown: with,
+                });
+                placed = true;
+            }
+        }
+        self.folded = out.iter().map(|p| p.folded.as_str()).collect();
+        self.pieces = out;
+    }
 }
 
 /// Masks one payload: JSON is masked field by field (sensitive keys hidden
@@ -2867,6 +3076,82 @@ mod tests {
             &none,
         );
         assert_eq!(out, "K** M*****");
+    }
+
+    #[test]
+    fn full_width_and_invisible_characters_do_not_hide_pii() {
+        let m = |text: &str| mask_text(text, MaskStrategy::Redact);
+        // Full-width digits and letters.
+        assert_eq!(
+            m("card ４１１１１１１１１１１１１１１１ ok"),
+            "card [REDACTED_CARD] ok"
+        );
+        assert_eq!(m("ｋｉｍ＠ｃｏｒｐ．ｃｏｍ"), "[REDACTED_EMAIL]");
+        assert_eq!(m("tel ０１０－１２３４－５６７８"), "tel [REDACTED_PHONE]");
+        // Zero-width and format characters inside.
+        assert_eq!(m("kim\u{200B}@corp.com!"), "[REDACTED_EMAIL]!");
+        assert_eq!(
+            m("4111\u{200C}1111\u{2060}1111\u{FEFF}1111"),
+            "[REDACTED_CARD]"
+        );
+        assert_eq!(
+            m("4111\u{00AD}1111\u{200E}1111 1111 end"),
+            "[REDACTED_CARD] end"
+        );
+        assert_eq!(m("ssn 123\u{200D}-45-6789"), "ssn [REDACTED_SSN]");
+        // Other dashes and spaces between groups.
+        assert_eq!(
+            m("4111\u{2013}1111\u{2013}1111\u{2013}1111"),
+            "[REDACTED_CARD]"
+        );
+        assert_eq!(
+            m("4111\u{00A0}1111\u{00A0}1111\u{00A0}1111"),
+            "[REDACTED_CARD]"
+        );
+        // The masked form covers the original span; the rest stays as it was.
+        assert_eq!(
+            mask_text(
+                "ｘ ４１１１－１１１１－１１１１－１１１１ ｙ",
+                MaskStrategy::Partial
+            ),
+            "ｘ ****-****-****-1111 ｙ"
+        );
+        assert_eq!(
+            mask_text(
+                "\u{200B}a kim\u{200B}@corp.com b\u{200B}",
+                MaskStrategy::Partial
+            ),
+            "\u{200B}a k***m@corp.com b\u{200B}"
+        );
+        // Nothing found: the text is left exactly as it was.
+        for text in ["ｈｅｌｌｏ　ｗｏｒｌｄ", "a\u{200B}b", "\u{FEFF}", "１２３"] {
+            assert_eq!(m(text), text);
+        }
+        // Inside JSON values and keys too.
+        assert_eq!(
+            mask_payload(
+                "{\"note\":\"ｋｉｍ＠ｃｏｒｐ．ｃｏｍ\",\"kim\u{200B}@corp.com\":1}",
+                MaskStrategy::Redact
+            ),
+            r#"{"note":"[REDACTED_EMAIL]","[REDACTED_EMAIL]":1}"#
+        );
+    }
+
+    #[test]
+    fn folded_text_replaces_whole_spans() {
+        let mut text = FoldedText::new("a\u{200B}ＢＣ\u{200B}d");
+        assert_eq!(text.scanned(), "aBCd");
+        text.replace_ranges(vec![(1, 3, "X".to_string())]);
+        assert_eq!(text.scanned(), "aXd");
+        assert_eq!(text.shown(), "a\u{200B}Xd");
+        // A later match across an earlier replacement.
+        text.replace_ranges(vec![(0, 2, "[Y]".to_string())]);
+        assert_eq!(text.shown(), "[Y]d");
+        text.replace_ranges(vec![(1, 2, "-".to_string())]);
+        assert_eq!(text.shown(), "[-]d");
+        let mut lead = FoldedText::new("\u{200B}ab");
+        lead.replace_ranges(vec![(0, 1, "*".to_string())]);
+        assert_eq!(lead.shown(), "*b");
     }
 
     #[test]

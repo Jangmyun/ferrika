@@ -44,6 +44,12 @@ Command line:
   the export gate like `consume`; without raw values it leaves the file's
   `keep` rules out and applies the file's rules to what this machine's
   masking shows, so no rule in the file can show more than `consume`.
+- The built-in detection also finds card numbers, e-mail addresses, phone,
+  resident and social security numbers written with full-width letters and
+  digits, other spaces and dashes (no-break space, en dash) or invisible
+  characters inside (zero-width space and joiners, direction marks, word
+  joiner, byte order mark, soft hyphen): it scans a folded copy and masks
+  the original span. Text where nothing is found stays exactly as it was.
 - `policy show` lists the mask rules (`-f json`: `rules.mask_rules`);
   `policy example --mask-rules` prints an example with them.
 - A policy with `mask_rules` is signed as **format 3**; policies without
