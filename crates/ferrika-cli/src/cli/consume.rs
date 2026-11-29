@@ -72,7 +72,11 @@ pub struct ConsumeArgs {
     /// and timeouts do not count), decode_error_message (every failure);
     /// operators == != > >= < <= =~ contains exists && || !. =~ (regex) and
     /// contains ignore case; start a =~ pattern with (?-i) to match case,
-    /// e.g. '$.status =~ "(?-i)ERROR"'
+    /// e.g. '$.status =~ "(?-i)ERROR"'. Arithmetic + - * / % and durations
+    /// 500ms 30s 5m 2h 1d, e.g. 'timestamp > now() - 5m'; functions lower,
+    /// upper, trim, len, starts_with, ends_with, contains, matches(text,
+    /// "regex"), number, int, string, abs, coalesce, now(), ts("RFC 3339
+    /// time"), e.g. 'len($.items) > 2 && lower(key) == "eu-1"'
     #[arg(short = 'W', long = "where", value_name = "EXPR")]
     pub where_expr: Option<String>,
 

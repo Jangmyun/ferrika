@@ -9,6 +9,35 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Functions, arithmetic and durations in filter expressions
+
+Added:
+
+- Filter expressions (`consume -W/--where`, MCP `peek_messages` `where`,
+  `transform --filter`) compute: `+ - * / %` with the usual precedence and
+  `( )`, durations `500ms`, `30s`, `5m`, `2h`, `1d` (milliseconds) and the
+  functions `lower`, `upper`, `trim`, `len`, `starts_with`, `ends_with`,
+  `contains`, `matches(text, "regex")`, `number`, `int`, `string`, `abs`,
+  `coalesce`, `now()` and `ts("RFC 3339 time")`, e.g.
+  `--where 'timestamp > now() - 5m && len($.items) > 2'`. Argument counts,
+  `matches` patterns and quoted `ts` times are checked when the expression
+  is read. Integer arithmetic is exact; an overflow, a division by zero or
+  an operand of the wrong type makes the value missing, so `>`, `<` and
+  `==` with it are false. `-` subtracts only right after an operand, so
+  `$.a-b` is still the field `a-b` and `-5` after an operator is still a
+  number; existing expressions keep their meaning. A filter that starts
+  with a function call (`lower(key) == "a"`) counts as an expression in
+  search boxes.
+- `ferrika_core::model::expr`: `Expr::parse_value` reads a value without
+  comparisons (`$.price * $.qty`) as a `ValueExpr`, evaluated with
+  `ValueExpr::eval`/`eval_record`; `compare_values` is a total order for
+  sorting values; `Expr::matches_at` fixes `now()` for a whole scan;
+  `RECORD_FIELDS` and `FUNCTIONS` list the names an expression knows.
+- Expression completion offers functions with their signatures
+  (`SuggestKind::Function`, a new variant), operands inside calls and after
+  arithmetic operators, `,` and `)` in calls, arithmetic operators after
+  numbers and times, and units after a typed number (`5` → `5m`).
+
 ### Poison records in filter expressions, and other small follow-ups
 
 Added:
