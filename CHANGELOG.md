@@ -23,6 +23,11 @@ Added:
   `key: lookup failed: …`) and is missing otherwise. Find or skip poison
   records with `consume orders-v1 -b -D --where 'decode_error'` or
   `--where 'not decode_error'`. Field completion offers both names.
+- `dlq inspect --mask-pii` masks PII in the shown keys, payload previews,
+  headers, exception messages and error breakdown, as `consume --mask-pii`
+  does. It is always on while a company policy enforces masking (as
+  before); `--filter-error` searches the raw exception text unless the
+  policy enforces masking, as `consume --where` does.
 
 Library API:
 

@@ -1326,6 +1326,11 @@ ferrika dlq inspect orders-v1-dlq -n 100
 # Filter failed messages by exception type (e.g. timeout, serde, deserializ)
 ferrika dlq inspect orders-v1-dlq --filter-error "timeout"
 
+# Mask PII in keys, payload previews, headers, exception messages and the error
+# breakdown (always on when a company policy enforces masking; --filter-error
+# then searches the masked text)
+ferrika dlq inspect orders-v1-dlq --mask-pii
+
 # Safe dry-run redrive simulation (previews target routing without modifying cluster)
 ferrika dlq redrive orders-v1-dlq
 
