@@ -225,6 +225,19 @@ pub struct DecodedPayload {
     /// The registry schema it was decoded with; `None` when no schema
     /// could be looked up (no Schema Registry, lookup failed).
     pub schema_ref: Option<SchemaRef>,
+    /// Why the payload could not be decoded, e.g. `decode failed: …`,
+    /// `lookup failed: …` or `unusable schema: …`; `text` is then the raw
+    /// body. `None` when it was decoded, and also when nothing was tried
+    /// (no Schema Registry in the profile, a schema type Ferrika does not
+    /// decode) or a Protobuf value was read by field numbers.
+    pub error: Option<String>,
+}
+
+impl DecodedPayload {
+    /// Whether decoding failed (see [`DecodedPayload::error`]).
+    pub fn failed(&self) -> bool {
+        self.error.is_some()
+    }
 }
 
 /// `def`'s Avro schema and the schemas it references.

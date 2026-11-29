@@ -296,6 +296,7 @@ pub fn expression_matches(
         .iter()
         .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
         .collect();
+    let decode_error = decode_error_message(decoded, decoded_key);
     expr.matches(&crate::model::expr::RecordView {
         key: key.as_deref(),
         value: value.as_deref(),
@@ -303,7 +304,25 @@ pub fn expression_matches(
         partition: msg.partition,
         offset: msg.offset,
         timestamp_ms: msg.timestamp_ms.unwrap_or(0),
+        decode_error: decode_error.as_deref(),
     })
+}
+
+/// What the field expressions read as `decode_error_message`: why the value
+/// and/or key could not be decoded (`value: …; key: …`), or `None` when
+/// neither failed.
+pub fn decode_error_message(
+    decoded: Option<&crate::codec::schema::DecodedPayload>,
+    decoded_key: Option<&crate::codec::schema::DecodedPayload>,
+) -> Option<String> {
+    let parts: Vec<String> = [("value", decoded), ("key", decoded_key)]
+        .into_iter()
+        .filter_map(|(part, d)| {
+            d.and_then(|d| d.error.as_deref())
+                .map(|e| format!("{part}: {e}"))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 #[cfg(test)]
@@ -568,6 +587,46 @@ mod tests {
 
         let msg_no_ts = make_test_message(None, None, &[], None);
         assert!(!filter.matches(&msg_no_ts));
+    }
+
+    #[test]
+    fn expressions_see_decode_failures_of_key_and_value() {
+        use crate::codec::schema::DecodedPayload;
+        let msg = make_test_message(Some("k"), Some("v"), &[], Some(1));
+        let decoded = |error: Option<&str>| DecodedPayload {
+            text: "{}".into(),
+            label: "AVRO schema 1".into(),
+            schema_ref: None,
+            error: error.map(str::to_string),
+        };
+        let ok = decoded(None);
+        let bad = decoded(Some("decode failed: bad varint"));
+        let lookup = decoded(Some("lookup failed: timeout"));
+        let failed = crate::model::expr::Expr::parse("decode_error").unwrap();
+        // Plain records and records decoded without trouble.
+        assert!(!expression_matches(&failed, &msg, None, None));
+        assert!(!expression_matches(&failed, &msg, Some(&ok), Some(&ok)));
+        // Either part failing counts.
+        assert!(expression_matches(&failed, &msg, Some(&bad), None));
+        assert!(expression_matches(&failed, &msg, Some(&ok), Some(&lookup)));
+        assert_eq!(
+            decode_error_message(Some(&bad), Some(&lookup)).as_deref(),
+            Some("value: decode failed: bad varint; key: lookup failed: timeout")
+        );
+        assert_eq!(
+            decode_error_message(None, Some(&lookup)).as_deref(),
+            Some("key: lookup failed: timeout")
+        );
+        assert_eq!(decode_error_message(Some(&ok), None), None);
+        let key_only =
+            crate::model::expr::Expr::parse(r#"decode_error_message =~ "^key: ""#).unwrap();
+        assert!(expression_matches(
+            &key_only,
+            &msg,
+            Some(&ok),
+            Some(&lookup)
+        ));
+        assert!(!expression_matches(&key_only, &msg, Some(&bad), None));
     }
 
     #[test]

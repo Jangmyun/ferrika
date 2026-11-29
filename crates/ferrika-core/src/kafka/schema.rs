@@ -651,12 +651,14 @@ impl PayloadDecoder {
                 text: text_body(),
                 label: format!("schema {id} (no Schema Registry in this profile)"),
                 schema_ref: None,
+                error: None,
             });
         };
         let failed = |error: &str| DecodedPayload {
             text: text_body(),
             label: format!("schema {id} (lookup failed: {error})"),
             schema_ref: None,
+            error: Some(format!("lookup failed: {error}")),
         };
         if let Some((error, at)) = self.failed.get(&id) {
             if at.elapsed() < LOOKUP_RETRY_AFTER {
@@ -688,11 +690,13 @@ impl PayloadDecoder {
                                 text: value.to_string(),
                                 label: format!("AVRO schema {id}"),
                                 schema_ref: Some(SchemaRef::id(id)),
+                                error: None,
                             },
                             Err(e) => DecodedPayload {
                                 text: text_body(),
                                 label: format!("AVRO schema {id} (decode failed: {e})"),
                                 schema_ref: Some(SchemaRef::id(id)),
+                                error: Some(format!("decode failed: {e}")),
                             },
                         }
                     }
@@ -700,6 +704,7 @@ impl PayloadDecoder {
                         text: text_body(),
                         label: format!("AVRO schema {id} (unusable schema: {e})"),
                         schema_ref: Some(SchemaRef::id(id)),
+                        error: Some(format!("unusable schema: {e}")),
                     },
                 })
             }
@@ -707,6 +712,7 @@ impl PayloadDecoder {
                 text: text_body(),
                 label: format!("JSON schema {id}"),
                 schema_ref: Some(SchemaRef::id(id)),
+                error: None,
             }),
             "PROTOBUF" => {
                 let parsed = self.proto.entry(id).or_insert_with(|| {
@@ -733,6 +739,7 @@ impl PayloadDecoder {
                             id,
                             message: Some(name).filter(|n| !n.is_empty()),
                         }),
+                        error: None,
                     },
                     // Fall back to field numbers.
                     Err(reason) => {
@@ -743,11 +750,13 @@ impl PayloadDecoder {
                                 text: value.to_string(),
                                 label: format!("PROTOBUF schema {id} (fields by number: {reason})"),
                                 schema_ref: Some(SchemaRef::id(id)),
+                                error: None,
                             },
                             Err(e) => DecodedPayload {
                                 text: text_body(),
                                 label: format!("PROTOBUF schema {id} (decode failed: {e})"),
                                 schema_ref: Some(SchemaRef::id(id)),
+                                error: Some(format!("decode failed: {e}")),
                             },
                         }
                     }
@@ -757,6 +766,7 @@ impl PayloadDecoder {
                 text: text_body(),
                 label: format!("{other} schema {id} (not decoded)"),
                 schema_ref: Some(SchemaRef::id(id)),
+                error: None,
             }),
         }
     }
@@ -1002,9 +1012,15 @@ mod decoder_tests {
         let bytes = encode_confluent_wire_format(9, b"{}");
         let first = decoder.decode(&bytes).await.unwrap();
         assert!(first.label.contains("lookup failed"), "{}", first.label);
+        assert!(first.failed());
+        assert!(first
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("lookup failed: ")));
         let (_, at) = decoder.failed[&9].clone();
         let second = decoder.decode(&bytes).await.unwrap();
         assert_eq!(second.label, first.label);
+        assert_eq!(second.error, first.error);
         // Answered from the remembered failure, not a new request.
         assert_eq!(decoder.failed[&9].1, at);
     }
@@ -1033,7 +1049,25 @@ mod decoder_tests {
         assert_eq!(decoded.text, r#"{"n":42}"#);
         assert_eq!(decoded.label, "AVRO schema 7");
         assert_eq!(decoded.schema_ref, Some(SchemaRef::id(7)));
+        assert_eq!(decoded.error, None);
         assert!(decoder.decode(b"plain text").await.is_none());
+        // Bytes that do not match the schema: the raw body and the reason.
+        let broken = encode_confluent_wire_format(7, &[]);
+        let decoded = decoder.decode(&broken).await.unwrap();
+        assert!(decoded.failed());
+        assert!(
+            decoded
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("decode failed: ")),
+            "{:?}",
+            decoded.error
+        );
+        assert!(
+            decoded.label.contains("(decode failed: "),
+            "{}",
+            decoded.label
+        );
 
         let proto = SchemaDefinition {
             id: 8,
@@ -1056,6 +1090,7 @@ mod decoder_tests {
         let decoded = decoder.decode(&bytes).await.unwrap();
         assert_eq!(decoded.text, r#"{"n":42}"#);
         assert_eq!(decoded.label, "PROTOBUF schema 8 (M)");
+        assert!(!decoded.failed());
         assert_eq!(
             decoded.schema_ref,
             Some(SchemaRef {
@@ -1070,5 +1105,7 @@ mod decoder_tests {
         assert_eq!(decoded.text, r#"{"a":1}"#);
         assert!(decoded.label.contains("no Schema Registry"));
         assert_eq!(decoded.schema_ref, None);
+        // Nothing was tried, so nothing failed.
+        assert!(!decoded.failed());
     }
 }

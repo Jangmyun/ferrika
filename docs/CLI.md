@@ -979,6 +979,7 @@ Filter expressions (`-W`/`--where`, expressions that start with
 |---|---|
 | `$.a.b`, `$.items[0]`, `$["odd key"]`, `$` | A field of the JSON value; `$` alone is the whole value |
 | `key`, `partition`, `offset`, `timestamp`, `headers.<name>` | Record fields (timestamp in epoch ms) |
+| `decode_error`, `decode_error_message` | `decode_error` is `true` when the key or value carries a Schema Registry schema id but could not be decoded (schema lookup failed, unusable schema, bytes that do not match it); records read without a Schema Registry are not failures. `decode_error_message` says why (`value: decode failed: …`, `key: lookup failed: …`) and is missing otherwise. `consume -D` and MCP `peek_messages` decode; elsewhere `decode_error` is `false` |
 | `== != > >= < <=` | Compare; a number and a numeric string compare as numbers |
 | `=~ "regex"`, `contains "text"` | Case-insensitive match (`=~` too: `key =~ "^EU-"` matches `eu-1`); `contains` also checks array elements. Start a `=~` pattern with `(?-i)` for a case-sensitive match: `$.status =~ "(?-i)ERROR"` matches `ERROR` but not `error` |
 | `exists`, `&&`/`and`, `\|\|`/`or`, `!`/`not`, `( )` | Presence and logic; a bare field is true unless missing, null, false, 0 or "" |
