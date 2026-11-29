@@ -63,7 +63,31 @@ pub(super) fn write(
     }
     out.push('\n');
     message.render(&mut out, 0);
+    if writer.imports.contains(STRUCT_PROTO) {
+        writer.notes.push(format!(
+            "the schema uses {VALUE}/Struct: Schema Registry accepts it, but Ferrika's own \
+             Protobuf decoder cannot read those types yet"
+        ));
+    }
     Ok(out)
+}
+
+/// protoc's default JSON name of a field: underscores dropped, the letter
+/// after each upper-cased.
+pub(super) fn json_name(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut upper = false;
+    for c in field.chars() {
+        if c == '_' {
+            upper = true;
+        } else if upper {
+            out.push(c.to_ascii_uppercase());
+            upper = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 struct Message {
@@ -103,12 +127,13 @@ struct Scope {
 
 impl Writer<'_> {
     fn message(&mut self, object: &ObjectShape, name: String, path: &str) -> Message {
+        let names = self.proto_field_names(object, path);
         // Fields and nested types share one scope (`Customer Customer = 1;`
         // next to `message Customer` is a duplicate symbol), and every map
         // field brings an implicit nested `<FieldName>Entry` message: no
         // nested message may take any of these names.
         let mut used = BTreeSet::new();
-        for field_name in object.fields.keys() {
+        for field_name in &names {
             used.insert(field_name.clone());
             used.insert(format!("{}Entry", pascal_case(field_name, "")));
         }
@@ -117,22 +142,51 @@ impl Writer<'_> {
             used,
         };
         let mut fields = Vec::new();
-        for (field_name, field) in &object.fields {
+        for ((key, field), field_name) in object.fields.iter().zip(names) {
             let optional = !object.required(field, self.opts.required_ratio) || field.nullable();
             let ty = self.field(
                 field,
                 optional,
-                field_name,
-                &child_path(path, field_name),
+                &field_name,
+                &child_path(path, key),
                 &mut scope,
             );
-            fields.push((ty, field_name.clone()));
+            fields.push((ty, field_name));
         }
         Message {
             name,
             fields,
             nested: scope.nested,
         }
+    }
+
+    /// The field names, in key order. proto3 refuses two fields whose JSON
+    /// names (underscores dropped, the next letter upper-cased) are the
+    /// same, such as `foo_bar` and `fooBar`, and a `json_name` option does
+    /// not lift that: the later field gets a number added until both of its
+    /// names are free, with a note.
+    fn proto_field_names(&mut self, object: &ObjectShape, path: &str) -> Vec<String> {
+        let mut names: BTreeSet<String> = object.fields.keys().cloned().collect();
+        let mut json_names = BTreeSet::new();
+        let mut out = Vec::with_capacity(object.fields.len());
+        for key in object.fields.keys() {
+            if json_names.insert(json_name(key)) {
+                out.push(key.clone());
+                continue;
+            }
+            let renamed = (2..)
+                .map(|n| format!("{key}{n}"))
+                .find(|c| !names.contains(c) && !json_names.contains(&json_name(c)))
+                .unwrap_or_else(|| key.clone());
+            names.insert(renamed.clone());
+            json_names.insert(json_name(&renamed));
+            self.notes.push(format!(
+                "{}: its proto3 JSON name clashes with another field's; written as                  field '{renamed}', so JSON with the key '{key}' does not map to it",
+                child_path(path, key)
+            ));
+            out.push(renamed);
+        }
+        out
     }
 
     fn value_type(&mut self, path: &str, why: &str) -> String {

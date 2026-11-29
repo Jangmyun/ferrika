@@ -1111,10 +1111,17 @@ How the schema is built:
   Avro `["null", T]` with `"default": null`; Protobuf `optional`).
 - `required`: the fields present in at least `--required-ratio` of the
   objects at their place (default `1.0`, every one). In Avro and Protobuf the
-  other fields are optional.
+  other fields are optional. Below `1.0`, a field can be required although
+  some sampled records lack it: those records do not validate against the
+  schema (and Avro cannot encode them).
 - Values of different types at one place (a string here, a number there)
   are written as a union (Protobuf: `google.protobuf.Value`) and listed as
-  conflicts; `--fail-on-conflict` makes them an error.
+  conflicts; `--fail-on-conflict` makes them an error. Schema Registry
+  accepts `google.protobuf.Value` and `Struct`, but Ferrika's own Protobuf
+  decoder cannot read them yet; the report notes it.
+- Protobuf: proto3 refuses two fields with the same JSON name (`foo_bar`
+  and `fooBar`); the later one in name order gets a number (`foo_bar2`),
+  with a note, and JSON with its original key does not map to it.
 - Formats, only when every string at the place matches: `date-time`
   (RFC 3339), `date`, `uuid`, `email`, `uri`.
 - Objects whose keys are data (ids, emails, dates, more than 200 keys, or

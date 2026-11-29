@@ -810,3 +810,35 @@ fn enum_values_never_hold_json_the_masking_would_change() {
     assert!(!schema.to_string().contains("hunter"), "{schema}");
     assert_eq!(schema["properties"]["kind"]["enum"], json!(["a", "b"]));
 }
+
+#[test]
+fn protobuf_fields_with_the_same_json_name_are_renamed() {
+    // proto3 refuses `foo_bar` next to `fooBar` (both `fooBar` in JSON).
+    let values = [json!({"foo_bar": 1, "fooBar": "x", "fooBar2": true})];
+    let (proto, report) = proto(&values, &opts());
+    assert!(proto.contains("string fooBar = 1;"), "{proto}");
+    assert!(proto.contains("bool fooBar2 = 2;"), "{proto}");
+    assert!(proto.contains("int64 foo_bar3 = 3;"), "{proto}");
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.starts_with("$.foo_bar:") && n.contains("'foo_bar3'")),
+        "{:?}",
+        report.notes
+    );
+    crate::codec::proto_schema::ProtoSchema::parse(&proto).unwrap();
+    assert_eq!(super::protobuf::json_name("a_b_c"), "aBC");
+}
+
+#[test]
+fn protobuf_struct_types_carry_a_decoder_note() {
+    let (_, report) = proto(&[json!({"m": [1, "x"]})], &opts());
+    assert!(
+        report.notes.iter().any(|n| n.contains("cannot read")),
+        "{:?}",
+        report.notes
+    );
+    let (_, plain) = proto(&[json!({"a": 1})], &opts());
+    assert!(plain.notes.is_empty(), "{:?}", plain.notes);
+}
