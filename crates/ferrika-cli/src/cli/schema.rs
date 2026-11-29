@@ -17,6 +17,8 @@ use crate::model::history::{Reversibility, State};
 use crate::model::schema::SchemaReference;
 use crate::ops::history::capture;
 
+pub(crate) mod infer;
+
 /// Command line arguments for Schema Registry operations and wire format decoding.
 #[derive(Args, Debug, Clone)]
 pub struct SchemaArgs {
@@ -148,6 +150,9 @@ pub enum SchemaSubcommands {
         #[arg(short = 'S', long)]
         registry_url: Option<String>,
     },
+    /// Infer a schema (JSON Schema, Avro or Protobuf) from a topic's JSON
+    /// records, and optionally register it
+    Infer(Box<infer::InferArgs>),
     /// Compare two local schema files and analyze evolutionary compatibility
     DiffSchema {
         /// Path to base/previous schema file
@@ -175,7 +180,7 @@ fn parse_reference(spec: &str) -> Result<SchemaReference, String> {
 }
 
 /// The registry URL to use: the flag, else the profile's, else localhost.
-fn registry(flag: Option<String>, global: &GlobalOpts) -> String {
+pub(crate) fn registry(flag: Option<String>, global: &GlobalOpts) -> String {
     flag.or_else(|| global.to_kafka_config().schema_registry_url)
         .unwrap_or_else(|| "http://localhost:8081".to_string())
 }
@@ -203,30 +208,15 @@ async fn handle_register(
     let client = SchemaRegistryClient::new(registry_url).with_timeout(global.http_timeout());
     // `latest` names a fixed version before anything is sent or recorded.
     client.resolve_reference_versions(&mut references).await?;
-    let captured = capture::subject_versions(&client, subject, false)
-        .await
-        .map(|before| (vec![before], Vec::new()));
-    let pending = record::start(
+    let id = register_text(
+        subject,
+        &schema,
+        schema_type,
+        &references,
+        registry_url,
         global,
-        record::registry_scope(global, registry_url),
-        record::change_from_capture(Reversibility::Partial, captured)
-            .limit("undo soft-deletes the new version; the schema id stays known to the registry"),
-    );
-    let id = client
-        .register_with_references(subject, &schema, schema_type, &references)
-        .await;
-    if let Some(pending) = pending {
-        // The new version number is only known now.
-        let after = capture::subject_versions(&client, subject, false)
-            .await
-            .ok()
-            .map(|state| vec![state]);
-        match &id {
-            Ok(id) => pending.finish(true, &format!("Registered schema id {id}"), after),
-            Err(e) => pending.finish(false, &e.to_string(), after),
-        }
-    }
-    let id = id?;
+    )
+    .await?;
     if global.format == OutputFormat::Json {
         return output::print_json(&json!({
             "subject": subject,
@@ -245,6 +235,44 @@ async fn handle_register(
         println!("  references {}", reference_label(reference));
     }
     Ok(())
+}
+
+/// Registers `schema` (references with numbered versions) as the next
+/// version of `subject`, recorded in the change history; returns its id.
+/// `schema register` and `schema infer --register` both use it.
+pub(crate) async fn register_text(
+    subject: &str,
+    schema: &str,
+    schema_type: &str,
+    references: &[SchemaReference],
+    registry_url: &str,
+    global: &GlobalOpts,
+) -> KafkaResult<u32> {
+    let client = SchemaRegistryClient::new(registry_url).with_timeout(global.http_timeout());
+    let captured = capture::subject_versions(&client, subject, false)
+        .await
+        .map(|before| (vec![before], Vec::new()));
+    let pending = record::start(
+        global,
+        record::registry_scope(global, registry_url),
+        record::change_from_capture(Reversibility::Partial, captured)
+            .limit("undo soft-deletes the new version; the schema id stays known to the registry"),
+    );
+    let id = client
+        .register_with_references(subject, schema, schema_type, references)
+        .await;
+    if let Some(pending) = pending {
+        // The new version number is only known now.
+        let after = capture::subject_versions(&client, subject, false)
+            .await
+            .ok()
+            .map(|state| vec![state]);
+        match &id {
+            Ok(id) => pending.finish(true, &format!("Registered schema id {id}"), after),
+            Err(e) => pending.finish(false, &e.to_string(), after),
+        }
+    }
+    id
 }
 
 async fn handle_compat(
@@ -398,6 +426,7 @@ pub async fn handle_schema_command(args: SchemaArgs, global: &GlobalOpts) -> Kaf
             handle_fields(request, &registry(registry_url, global), global).await
         }
         SchemaSubcommands::Decode { hex_data } => handle_decode_hex(&hex_data, global),
+        SchemaSubcommands::Infer(args) => infer::run(*args, global).await,
         SchemaSubcommands::Check {
             subject,
             schema_file,

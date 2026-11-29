@@ -32,7 +32,7 @@ const PEEK_TEXT_MAX: usize = 2000;
 
 /// The read tools that return record data, which pass the export gate and
 /// are hidden under `export: forbidden`.
-const RECORD_TOOLS: [&str; 2] = ["peek_messages", "transform_preview"];
+const RECORD_TOOLS: [&str; 3] = ["peek_messages", "transform_preview", "infer_schema"];
 
 /// Whether `peek_messages` and `transform_preview` are offered: not under
 /// `export: forbidden`, since they hand records to an outside AI service.
@@ -187,6 +187,9 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
             "annotations": read_only
         }
     ]);
+    if let Some(list) = tools.as_array_mut() {
+        list.push(crate::schema_infer_tool::definition());
+    }
     if !with_peek {
         if let Some(list) = tools.as_array_mut() {
             list.retain(|tool| {
@@ -238,6 +241,10 @@ pub(super) async fn call_tool(
         },
         "transform_preview" => match authorize_export(policy, sink, context, name, &args, actor) {
             Ok(()) => crate::transform_tools::preview(context, policy, &args).await,
+            Err(e) => Err(e),
+        },
+        "infer_schema" => match authorize_export(policy, sink, context, name, &args, actor) {
+            Ok(()) => crate::schema_infer_tool::infer_schema(context, policy, &args).await,
             Err(e) => Err(e),
         },
         rabbit if crate::rabbit_tools::RABBIT_TOOLS.contains(&rabbit) => {

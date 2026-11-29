@@ -827,6 +827,8 @@ fn write_action(command: &Commands) -> Option<&'static str> {
         },
         Commands::Schema(args) => match &args.command {
             cli::schema::SchemaSubcommands::Register { .. } => Some("schema register"),
+            // `--register` without `--dry-run`.
+            cli::schema::SchemaSubcommands::Infer(infer) => infer.write_action(),
             cli::schema::SchemaSubcommands::Compat { set: Some(_), .. } => {
                 Some("schema compat --set")
             }
@@ -983,6 +985,25 @@ fn export_gate(command: &Commands) -> Option<ExportGate> {
             cli::mqtt::export(args).and_then(|(label, target)| gate(Stdout, label, &target))
         }
         // Metadata or counts only, records read in, or checked elsewhere.
+        // An inferred schema names the records' fields (and with `--enums`
+        // some of their values): an export like `consume`.
+        Commands::Schema(args) => match &args.command {
+            cli::schema::SchemaSubcommands::Infer(a) => gate(
+                if a.output.is_some() { File } else { Stdout },
+                "schema infer",
+                &a.topic,
+            ),
+            cli::schema::SchemaSubcommands::List { .. }
+            | cli::schema::SchemaSubcommands::Get { .. }
+            | cli::schema::SchemaSubcommands::Subject { .. }
+            | cli::schema::SchemaSubcommands::Fields { .. }
+            | cli::schema::SchemaSubcommands::Decode { .. }
+            | cli::schema::SchemaSubcommands::Check { .. }
+            | cli::schema::SchemaSubcommands::Register { .. }
+            | cli::schema::SchemaSubcommands::Compat { .. }
+            | cli::schema::SchemaSubcommands::DeleteSubject { .. }
+            | cli::schema::SchemaSubcommands::DiffSchema { .. } => None,
+        },
         Commands::Mirror(_)
         | Commands::Transform(_)
         | Commands::Mcp(_)
@@ -992,7 +1013,6 @@ fn export_gate(command: &Commands) -> Option<ExportGate> {
         | Commands::Monitor(_)
         | Commands::Profile(_)
         | Commands::Bench(_)
-        | Commands::Schema(_)
         | Commands::Generate(_)
         | Commands::Offset(_)
         | Commands::Restore(_)
@@ -1149,6 +1169,7 @@ fn write_target(command: &Commands) -> String {
                 set: Some(level),
                 ..
             } => format!("{subject} to {level}"),
+            cli::schema::SchemaSubcommands::Infer(infer) => infer.write_target(),
             _ => String::new(),
         },
         Commands::Connect(args) => match &args.command {
@@ -1524,6 +1545,11 @@ mod tests {
                 "consume --group",
                 "billing on orders",
             ),
+            (
+                &["schema", "infer", "orders", "--register", "orders-value"][..],
+                "schema register",
+                "orders-value",
+            ),
         ] {
             let cmd = command(args);
             assert!(may_write(&cmd), "{args:?}");
@@ -1703,6 +1729,15 @@ mod tests {
             &["lint", "rules"][..],
             &["schema", "fields", "orders-value"][..],
             &["schema", "fields", "--topic", "orders", "--plain"][..],
+            &["schema", "infer", "orders"][..],
+            &[
+                "schema",
+                "infer",
+                "orders",
+                "--register",
+                "o-value",
+                "--dry-run",
+            ][..],
             &["topics", "histogram", "orders"][..],
             &["topics", "timeline", "orders", "--all"][..],
         ] {
@@ -1734,13 +1769,15 @@ mod tests {
             | Commands::Mcp(_) => true,
             #[cfg(feature = "mqtt")]
             Commands::Mqtt(_) => true,
+            Commands::Schema(args) => {
+                matches!(args.command, cli::schema::SchemaSubcommands::Infer(_))
+            }
             // Counts, sizes and offsets only; or records read in.
             Commands::Topics(_)
             | Commands::Produce(_)
             | Commands::Monitor(_)
             | Commands::Profile(_)
             | Commands::Bench(_)
-            | Commands::Schema(_)
             | Commands::Generate(_)
             | Commands::Offset(_)
             | Commands::Restore(_)
@@ -1823,6 +1860,15 @@ mod tests {
             (&["topics", "analyze", "orders"][..], None),
             (&["report", "--since", "30m"][..], None),
             (&["bench", "consume", "orders"][..], None),
+            (
+                &["schema", "infer", "orders"][..],
+                Some((Stdout, "schema infer", "orders")),
+            ),
+            (
+                &["schema", "infer", "orders", "-o", "orders.avsc"][..],
+                Some((File, "schema infer", "orders")),
+            ),
+            (&["schema", "check", "s", "-f", "x.avsc"][..], None),
         ] {
             let cmd = command(args);
             let gate = export_gate(&cmd);
