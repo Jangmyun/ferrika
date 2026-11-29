@@ -28,8 +28,10 @@ Command line:
   policy invalid and are refused by `policy sign`. See docs/POLICY.md.
 - Masking stays fail-closed: `keep_last` never shows more than half of a
   value's letters and digits, `email_domain_only` keeps only a
-  domain-shaped tail, keys inside a value a rule decided still get the
-  built-in detection, and an expired `on_expiry: strictest` policy keeps
+  domain-shaped tail, what `mask`, `keep_last` and `email_domain_only`
+  leave visible (a kept tail, a domain, the members and keys of an object)
+  still gets the built-in detection, rules for `$` apply to plain-text keys
+  and values too, and an expired `on_expiry: strictest` policy keeps
   its masking rules (without `keep`), also in a process that is already
   running. An unverifiable policy brings no custom rules.
 - `ferrika policy preview <policy> (--input records.jsonl | --topic T [-n
@@ -38,7 +40,8 @@ Command line:
   the rules that never fired. Raw values are shown only where this
   machine's policy allows unmasking. `--topic` reads records, so it passes
   the export gate like `consume`; without raw values it leaves the file's
-  `keep` rules out and applies this machine's masking on top.
+  `keep` rules out and applies the file's rules to what this machine's
+  masking shows, so no rule in the file can show more than `consume`.
 - `policy show` lists the mask rules (`-f json`: `rules.mask_rules`);
   `policy example --mask-rules` prints an example with them.
 - A policy with `mask_rules` is signed as **format 3**; policies without

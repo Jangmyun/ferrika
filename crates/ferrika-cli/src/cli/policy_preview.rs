@@ -86,7 +86,7 @@ pub(crate) struct PreviewReport {
     /// Whether raw values are shown.
     pub raw_values: bool,
     /// Records from a cluster without raw values: the candidate rules ran
-    /// without their `keep` rules, and this machine's masking ran on top.
+    /// without their `keep` rules, on what this machine's masking shows.
     pub machine_masking: bool,
     pub records: Vec<PreviewRecord>,
     /// Hits per rule, in policy order.
@@ -281,9 +281,12 @@ fn as_text(bytes: &[u8]) -> String {
 
 /// Masks each record with `rules` (and the built-in detection, as
 /// `consume` does) and counts where each rule fired. With `floor` (records
-/// from a cluster the user may not see unmasked) the `keep` rules are left
-/// out and the output is masked again with this process's installed rules,
-/// so an unsigned file cannot show more than `consume` would.
+/// from a cluster the user may not see unmasked) each record is first
+/// masked with this process's installed rules, as `consume` shows it, and
+/// `rules` (without their `keep` rules) apply to that: whatever an unsigned
+/// file does (even a pattern rule that turns `kim@corp.com` into `kim at
+/// corp.com`, which the built-in detection would no longer find), it only
+/// sees what `consume` would show.
 pub(crate) fn preview(
     file: &str,
     format: u32,
@@ -300,11 +303,13 @@ pub(crate) fn preview(
     } else {
         rules
     };
-    let again = |text: String| {
+    // What `consume` shows of a key or value with floor; the raw bytes
+    // otherwise.
+    let shown = |bytes: &[u8]| -> Vec<u8> {
         if floor {
-            pii::mask_bytes(text.as_bytes(), strategy)
+            pii::mask_bytes(bytes, strategy).into_bytes()
         } else {
-            text
+            bytes.to_vec()
         }
     };
     let mut out = Vec::with_capacity(records.len());
@@ -318,26 +323,28 @@ pub(crate) fn preview(
     for record in records {
         let mut hits: Vec<(String, RuleHit)> = Vec::new();
         let key = record.key.as_deref().map(|k| {
-            let (text, found) = pii::mask_bytes_with(k, strategy, rules);
+            let (text, found) = pii::mask_bytes_with(&shown(k), strategy, rules);
             hits.extend(found.into_iter().map(|h| ("key:".to_string(), h)));
-            again(text)
+            text
         });
         let value = record.value.as_deref().map(|v| {
-            let (text, found) = pii::mask_bytes_with(v, strategy, rules);
+            let (text, found) = pii::mask_bytes_with(&shown(v), strategy, rules);
             hits.extend(found.into_iter().map(|h| (String::new(), h)));
-            again(text)
+            text
         });
         let headers = record
             .headers
             .iter()
             .map(|(name, v)| {
+                let machine;
+                let v = if floor {
+                    machine = pii::mask_header_value(name, v, strategy);
+                    machine.as_bytes()
+                } else {
+                    v.as_slice()
+                };
                 let (text, found) = pii::mask_header_value_with(name, v, strategy, rules);
                 hits.extend(found.into_iter().map(|h| (String::new(), h)));
-                let text = if floor {
-                    pii::mask_header_value(name, text.as_bytes(), strategy)
-                } else {
-                    text
-                };
                 ShownHeader {
                     name: name.clone(),
                     value: text,
@@ -641,6 +648,32 @@ Never fired: unused"#;
         );
         assert!(text.contains("keep rules not tried"), "{text}");
         assert!(!text.contains("kim@corp.com"), "{text}");
+    }
+
+    #[test]
+    fn a_cluster_preview_cannot_defeat_the_built_in_detection() {
+        // A pattern rule that rewrites what the built-in detection looks
+        // for (`@` to ` at `) would show an address `consume` masks; with
+        // floor the file's rules only see what `consume` shows.
+        let payload = policy::parse_payload(
+            r#"{"rules":{"mask_rules":[{"id":"at","pattern":"@","action":{"replace":" at "}},{"id":"one","pattern":"1","action":{"replace":"1x"}}]}}"#,
+        )
+        .unwrap();
+        let rules = MaskRules::compile(&payload.rules.mask_rules).unwrap();
+        let records = vec![SampleRecord {
+            source: "p0@1".to_string(),
+            key: Some(b"kim@corp.com".to_vec()),
+            value: Some(br#"{"mail":"kim@corp.com","card":"4111 1111 1111 1111"}"#.to_vec()),
+            headers: vec![("x-mail".to_string(), b"kim@corp.com".to_vec())],
+        }];
+        let open = preview("p.json", 3, &rules, &records, false, false);
+        let value = open.records[0].after.value.clone().unwrap();
+        assert!(value.contains("kim at corp.com"), "{value}");
+        let floored = preview("p.json", 3, &rules, &records, false, true);
+        let json = serde_json::to_string(&floored).unwrap();
+        assert!(!json.contains("kim"), "{json}");
+        assert!(!json.contains("41x"), "{json}");
+        assert!(floored.records[0].hits.iter().any(|h| h.rule == "at"));
     }
 
     #[test]

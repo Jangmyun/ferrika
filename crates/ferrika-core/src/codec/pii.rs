@@ -866,9 +866,10 @@ impl<'r, 'h> Walk<'r, 'h> {
 
     /// Applies the first field rule without a pattern, other than `keep`,
     /// that matches the current path, if any. `Some(false)` means the field
-    /// is removed; `Some(true)` that the value is final (no other rule and
-    /// no built-in detection below it; object keys inside it still get the
-    /// built-in key masking); `None` that no such rule matches.
+    /// is removed; `Some(true)` that the value is final (no other custom
+    /// rule looks at it; what the rule left visible still gets the built-in
+    /// detection, see [`builtin_after_rule`]); `None` that no such rule
+    /// matches.
     fn whole_value(&mut self, value: &mut Value, strategy: MaskStrategy) -> Option<bool> {
         let rule = self.rules.whole_value_rule(&self.path)?;
         let action = self.rules.action(rule)?.clone();
@@ -878,7 +879,7 @@ impl<'r, 'h> Walk<'r, 'h> {
         }
         rules::apply_value(&action, value);
         if self.builtin {
-            mask_keys_builtin(value, strategy);
+            builtin_after_rule(&action, value, strategy);
         }
         Some(true)
     }
@@ -951,22 +952,31 @@ fn mask_json_root(value: &mut Value, strategy: MaskStrategy, walk: &mut Walk) {
     walk.leave(saved);
 }
 
-/// The object keys inside `value` through the built-in detection (a value
-/// a custom rule decided keeps its shape, and keys can carry PII).
-fn mask_keys_builtin(value: &mut Value, strategy: MaskStrategy) {
-    match value {
-        Value::Object(map) => {
-            let entries = std::mem::take(map);
-            for (key, mut val) in entries {
-                mask_keys_builtin(&mut val, strategy);
-                let key = unique_key(mask_text_builtin(&key, strategy), &key, map);
-                map.insert(key, val);
-            }
+/// The built-in detection over what a whole-value rule left visible:
+/// `mask`, `keep_last` and `email_domain_only` keep some characters (the
+/// last ones, a domain, separators) and the shape of an object, so a card
+/// number in the kept tail, a secret posing as a domain or a `password`
+/// member of a masked object is still hidden as without the rule. The
+/// rule's own field is not judged by its key (`keep_last: 4` on
+/// `card_number` shows the last four), only by its text. `replace` text is
+/// the policy's own and stays as written; `remove` leaves nothing.
+fn builtin_after_rule(action: &MaskAction, value: &mut Value, strategy: MaskStrategy) {
+    match action {
+        MaskAction::Mask | MaskAction::KeepLast(_) | MaskAction::EmailDomainOnly => {
+            let none = MaskRules::default();
+            mask_json_at(value, strategy, 0, &mut Walk::record(&none, None));
         }
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|v| mask_keys_builtin(v, strategy)),
-        _ => {}
+        MaskAction::Replace(_) | MaskAction::Remove | MaskAction::Keep => {}
+    }
+}
+
+/// [`builtin_after_rule`] for a header value a rule decided.
+fn builtin_after_header_rule(action: &MaskAction, text: String, strategy: MaskStrategy) -> String {
+    match action {
+        MaskAction::Mask | MaskAction::KeepLast(_) | MaskAction::EmailDomainOnly => {
+            mask_text_builtin(&text, strategy)
+        }
+        MaskAction::Replace(_) | MaskAction::Remove | MaskAction::Keep => text,
     }
 }
 
@@ -1311,6 +1321,16 @@ fn mask_payload_in(payload: &str, strategy: MaskStrategy, walk: &mut Walk) -> St
                 .join("\n");
         }
     }
+    if walk.paths {
+        // Plain text is the whole document: rules for `$` (and `**`) apply
+        // to it as they do to a JSON string or number payload.
+        let mut doc = Value::String(payload.to_string());
+        mask_json_root(&mut doc, strategy, walk);
+        return match doc {
+            Value::String(text) => text,
+            other => other.to_string(),
+        };
+    }
     walk.text(payload, strategy)
 }
 
@@ -1386,7 +1406,7 @@ fn mask_header_in(name: &str, value: &[u8], strategy: MaskStrategy, walk: &mut W
                 // No built-in detection; the pattern rules still apply.
                 return walk.patterns(text);
             }
-            return rules::apply_text(&action, text);
+            return builtin_after_header_rule(&action, rules::apply_text(&action, text), strategy);
         }
     }
     // Header names are usually kebab-case: `x-api-key` should match `api_key`.
@@ -2726,6 +2746,106 @@ mod tests {
         assert_eq!(
             out,
             serde_json::json!({"*******": "x", "customer": {"[REDACTED_EMAIL]": "***"}})
+        );
+    }
+
+    #[test]
+    fn what_a_whole_value_rule_leaves_visible_still_gets_the_built_in_detection() {
+        let rules = MaskRules::compile(&[
+            rule("mail", Some("$.contact"), None, MaskAction::EmailDomainOnly),
+            rule("cust", Some("$.customer"), None, MaskAction::KeepLast(4)),
+            rule("note", Some("$.note"), None, MaskAction::KeepLast(64)),
+            rule("card", Some("$.card_number"), None, MaskAction::KeepLast(4)),
+            rule("all", Some("$.blob"), None, MaskAction::Mask),
+            rule(
+                "hdr",
+                Some("header:x-contact"),
+                None,
+                MaskAction::EmailDomainOnly,
+            ),
+        ])
+        .unwrap();
+        let mut value = serde_json::json!({
+            // A "domain" that is a card number.
+            "contact": "x@4111111111111111",
+            // `keep_last` on an object would show the end of the password.
+            "customer": {"id": "C-12345678", "password": "hunter2hunter2"},
+            // The kept half of a long text ends in an AWS key.
+            "note": format!("{} AKIAIOSFODNN7EXAMPLE", "a".repeat(80)),
+            // The rule's own field is judged by its text, not its key.
+            "card_number": "4111111111111111",
+            "blob": {"secret": "!@#$%"}
+        });
+        mask_json_value_with(&mut value, MaskStrategy::Redact, &rules);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "contact": "***@[REDACTED_CARD]",
+                "customer": {"id": "*-****5678", "password": "[REDACTED]"},
+                "note": format!("{}{} [REDACTED_SECRET]", "*".repeat(50), "a".repeat(30)),
+                "card_number": "************1111",
+                "blob": {"secret": "[REDACTED]"}
+            })
+        );
+        let (out, _) = mask_header_value_with(
+            "X-Contact",
+            b"a@4111111111111111",
+            MaskStrategy::Redact,
+            &rules,
+        );
+        assert_eq!(out, "***@[REDACTED_CARD]");
+        // `replace` text is the policy's own and is not masked again.
+        let rules = MaskRules::compile(&[rule(
+            "r",
+            Some("$.x"),
+            None,
+            MaskAction::Replace("see kim@corp.com".into()),
+        )])
+        .unwrap();
+        let (out, _) = mask_payload_with(r#"{"x":"a"}"#, MaskStrategy::Redact, &rules);
+        assert_eq!(out, r#"{"x":"see kim@corp.com"}"#);
+    }
+
+    #[test]
+    fn document_rules_apply_to_plain_text_payloads_and_keys() {
+        // `$` is the whole record key or value, JSON or not: a key `C123`
+        // is masked like a key `123` (which parses as a JSON number).
+        let rules =
+            MaskRules::compile(&[rule("all", Some("$"), None, MaskAction::KeepLast(4))]).unwrap();
+        for (text, masked) in [
+            ("C12345678", "*****5678"),
+            ("12345678", "\"****5678\""),
+            ("{\"truncated\":\"C1234", "{\"*********\":\"*1234"),
+        ] {
+            let (out, hits) = mask_payload_with(text, MaskStrategy::Redact, &rules);
+            assert_eq!(out, masked, "{text}");
+            assert_eq!(hit_list(&hits), [("all".to_string(), "$".to_string())]);
+        }
+        let record = mask_record_with(
+            Some(b"C12345678"),
+            Some(b"note for C1"),
+            [],
+            MaskStrategy::Redact,
+            &rules,
+        );
+        assert_eq!(record.key.as_deref(), Some("*****5678"));
+        assert_eq!(record.payload.as_deref(), Some("**** *or C1"));
+        // Pattern rules for `$` or `**` reach plain text as well.
+        let rules = MaskRules::compile(&[
+            rule("p", Some("$"), Some("CUST-[0-9]+"), MaskAction::Mask),
+            rule("q", Some("**"), Some("ACC-[0-9]+"), MaskAction::Mask),
+        ])
+        .unwrap();
+        let (out, _) = mask_payload_with(
+            "ticket CUST-991 ACC-12 from kim@corp.com",
+            MaskStrategy::Redact,
+            &rules,
+        );
+        assert_eq!(out, "ticket ****-*** ***-** from [REDACTED_EMAIL]");
+        let gone = MaskRules::compile(&[rule("all", Some("$"), None, MaskAction::Remove)]).unwrap();
+        assert_eq!(
+            mask_payload_with("plain", MaskStrategy::Redact, &gone).0,
+            "null"
         );
     }
 

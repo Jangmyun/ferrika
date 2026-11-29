@@ -453,24 +453,31 @@ header values stay hidden whole whatever the rule.
 
 On an object or array, `mask`, `keep_last` and `email_domain_only` change
 every string and number inside it, keeping its shape; numbers become
-strings. The keys inside it still get the built-in detection.
+strings. What these three actions leave visible still gets the built-in
+detection: a card number in the tail `keep_last` keeps, a "domain" that is
+not one, and the members and keys of an object (a `password` inside a
+masked object is hidden whole). The field the rule names is judged by its
+text only, not by its key, so `keep_last: 4` on `card_number` shows the
+last four digits. `replace` text is not masked again.
 
 `keep` needs a `field` that names at least one key or header: `$`, `**`,
 `$.*` or `header:*` alone are refused, since they would turn the built-in
 detection off for every record.
 
 **Order.** For each field, the first rule without a `pattern` and other
-than `keep` whose path matches decides the value alone: neither later rules
-nor the built-in detection look at it or anything below it (so `replace`
-text is not masked again). Such a rule wins over a `keep` rule for the same
+than `keep` whose path matches decides the value alone: no later rule looks
+at it or anything below it, and the built-in detection only at what it left
+visible (see above). Such a rule wins over a `keep` rule for the same
 field whatever their order. Fields no such rule matches get the pattern
 rules that apply there (those without a `field`, and those whose `field`
 matches the field or one of its parents), in policy order, and then the
 built-in detection as before, unless a `keep` rule matches the field or one
 of its parents: then the built-in detection is skipped, but the field rules
 below it and the pattern rules still apply (a `keep` on `$.support` does not
-cancel a `remove` on `$.support.ssn`). Plain-text payloads get the pattern
-rules without a `field`; header values get those and the pattern rules for
+cancel a `remove` on `$.support.ssn`). A plain-text key or value (not
+JSON) is the document `$`: it gets the rules for `$` (and `**`) and the
+pattern rules without a `field`; header values get the pattern rules
+without a `field` and the pattern rules for
 their header, then the built-in header rules (skipped for a header a `keep`
 rule names). Object keys get the pattern rules active there and then the
 built-in detection.
@@ -517,9 +524,10 @@ replaced are shown only when this machine's policy lets the user see
 unmasked records (no policy, `masking: optional`, or `unmask: allowed`);
 otherwise only the masked output and the rule hits. `--topic` reads
 records, so it passes the export gate (`export`) like `consume`; and when
-raw values are hidden, a topic preview leaves the file's `keep` rules out
-and masks its output again with this machine's installed policy, so an
-unsigned file cannot show more of a topic than `consume` would. Previewing
+raw values are hidden, a topic preview first masks each record with this
+machine's installed policy, as `consume` shows it, and applies the file's
+rules (without `keep`) to that, so an unsigned file cannot show more of a
+topic than `consume` would, whatever its rules rewrite. Previewing
 a file never installs it.
 
 **Compatibility.** A policy with `mask_rules` is signed as format 3;
