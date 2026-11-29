@@ -72,8 +72,14 @@ impl WireFormatMessage {
 ///
 /// Returns `Some(WireFormatMessage)` if the byte slice starts with `0x00` and has at least 5 bytes.
 /// Returns `None` if the payload does not follow the wire format standard.
+/// Schema id 0 is never assigned (registry ids start at 1), so bytes that
+/// start with five zero bytes, such as a big-endian long below 2^24 (a
+/// `LongSerializer` key), are not wire format.
 pub fn parse_confluent_wire_format(bytes: &[u8]) -> Option<WireFormatMessage> {
     if bytes.len() < 5 || bytes[0] != 0x00 {
+        return None;
+    }
+    if bytes[1..5] == [0, 0, 0, 0] {
         return None;
     }
 
@@ -365,6 +371,17 @@ mod tests {
 
         // Plain string without magic byte
         assert!(parse_confluent_wire_format(b"Hello Kafka World!").is_none());
+
+        // Schema id 0 is never assigned: a big-endian long key (5, as
+        // Kafka's LongSerializer writes it) is raw bytes.
+        assert!(parse_confluent_wire_format(&5i64.to_be_bytes()).is_none());
+        assert!(parse_confluent_wire_format(&[0, 0, 0, 0, 0]).is_none());
+        // Schema id 1 still is.
+        assert_eq!(
+            parse_confluent_wire_format(&encode_confluent_wire_format(1, b"x"))
+                .map(|w| w.schema_id),
+            Some(1)
+        );
     }
 
     #[test]

@@ -1051,6 +1051,8 @@ mod decoder_tests {
         assert_eq!(decoded.schema_ref, Some(SchemaRef::id(7)));
         assert_eq!(decoded.error, None);
         assert!(decoder.decode(b"plain text").await.is_none());
+        // A big-endian long key (5) is not schema id 0: no lookup, no failure.
+        assert!(decoder.decode(&5i64.to_be_bytes()).await.is_none());
         // Bytes that do not match the schema: the raw body and the reason.
         let broken = encode_confluent_wire_format(7, &[]);
         let decoded = decoder.decode(&broken).await.unwrap();

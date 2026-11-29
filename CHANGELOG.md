@@ -36,6 +36,15 @@ Added:
   started. `--to-timestamp` before `--from-timestamp` is refused. The audit
   entry is unchanged.
 
+Changed:
+
+- Bytes that start with a zero magic byte and schema id 0 are no longer
+  taken for the Confluent wire format (registry ids start at 1). A
+  big-endian long key such as Kafka's `LongSerializer` writes (`5` is
+  `00 00 00 00 00 00 00 05`) is shown as raw bytes instead of a failed
+  lookup of schema 0 (`consume -D`, `schema decode`, MCP
+  `peek_messages`).
+
 Library API:
 
 - **Breaking** for code that builds `DecodedPayload` or
