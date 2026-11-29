@@ -616,7 +616,8 @@ impl KafkaClientConfig {
     pub fn java_store_tls(&self) -> KafkaResult<JavaStoreTls> {
         let trusted = match &self.ssl_truststore_location {
             Some(path) => {
-                let store = JavaStore::read(path, self.ssl_truststore_password.as_deref(), None)?;
+                let store =
+                    JavaStore::read_truststore(path, self.ssl_truststore_password.as_deref())?;
                 if store.trusted.is_empty() {
                     return Err(KafkaError::config(format!(
                         "Truststore '{path}' holds no trusted certificate (import the CA with \
@@ -744,7 +745,7 @@ impl KafkaClientConfig {
             }
             if let Some(client) = &stores.client {
                 config.set("ssl.certificate.pem", client.chain_pem());
-                config.set("ssl.key.pem", client.private_key_pem());
+                config.set("ssl.key.pem", client.private_key_pem().as_str());
             }
         }
 

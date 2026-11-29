@@ -24,6 +24,7 @@ jiff.workspace = true
 ring.workspace = true
 p12-keystore.workspace = true
 x509-parser.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -157,7 +157,10 @@ Producing and consuming over TLS need the `--features ssl` build, as with
 PEM files. `profile add` and `profile show` read the stores and list each
 entry (alias, type, subject, expiry), or say why a store cannot be used
 (missing file, wrong password, no key); `profile show -f json` has them under
-`java_stores`. `profile import` takes `ssl.truststore.*` and `ssl.keystore.*`
+`java_stores`. Both also warn (`warnings` in JSON) about TLS settings that
+have no effect: TLS files or stores on a profile whose security protocol is
+`plaintext` or `sasl_plaintext`, and `--ssl-key-password` with a PKCS#12
+keystore. `profile import` takes `ssl.truststore.*` and `ssl.keystore.*`
 from a Java client `.properties` file. The ksqlDB server's TLS settings
 (`--ksql-ca-location`, ...) stay PEM files.
 

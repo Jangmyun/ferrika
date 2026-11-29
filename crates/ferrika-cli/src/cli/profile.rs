@@ -9,7 +9,7 @@ use crate::governance::policy::EffectivePolicy;
 use crate::kafka::config::{
     OAuthClientAuth, OAuthMethod, Partitioner, SaslMechanism, SecurityProtocol,
 };
-use crate::kafka::keystore::JavaStore;
+use crate::kafka::keystore::{JavaStore, StoreFormat};
 use crate::kafka::profile::{ClusterProfile, ProfileStore};
 
 /// Command line arguments for cluster profile management.
@@ -547,6 +547,12 @@ pub async fn run(args: ProfileArgs, global: &GlobalOpts) -> anyhow::Result<()> {
                 let mut value = change_json(&name, if is_new { "created" } else { "updated" });
                 value["active"] = set_active.into();
                 value["preset"] = preset_json.into();
+                if let Some(profile) = store.get(&name) {
+                    let tls = tls_setting_warnings(profile);
+                    if !tls.is_empty() {
+                        value["warnings"] = json!(tls);
+                    }
+                }
                 output::print_json(&value)?;
                 return Ok(());
             }
@@ -914,6 +920,7 @@ fn handle_show(
         || profile.ssl_keystore_password.is_some()
         || profile.oauth_client_secret.is_some();
     let stores = java_store_reports(profile);
+    let tls_warnings = tls_setting_warnings(profile);
 
     if global.format == OutputFormat::Json {
         let mut val = serde_json::to_value(profile)?;
@@ -940,6 +947,9 @@ fn handle_show(
             }
             if has_secret {
                 obj.insert("secret_store".to_string(), json!(secret_store));
+            }
+            if !tls_warnings.is_empty() {
+                obj.insert("warnings".to_string(), json!(tls_warnings));
             }
             if !stores.is_empty() {
                 let now = unix_now();
@@ -1096,6 +1106,12 @@ fn handle_show(
             } else {
                 Color::Red
             }),
+        ]);
+    }
+    if !tls_warnings.is_empty() {
+        table.add_row(vec![
+            Cell::new("Warnings").fg(Color::White),
+            Cell::new(tls_warnings.join("\n")).fg(Color::Red),
         ]);
     }
     for (label, password) in [
@@ -1492,7 +1508,7 @@ struct StoreReport {
 fn java_store_reports(profile: &ClusterProfile) -> Vec<StoreReport> {
     let mut reports = Vec::new();
     if let Some(path) = &profile.ssl_truststore_location {
-        let result = JavaStore::read(path, profile.ssl_truststore_password.as_deref(), None)
+        let result = JavaStore::read_truststore(path, profile.ssl_truststore_password.as_deref())
             .map_err(|e| e.to_string())
             .and_then(|store| {
                 if store.trusted.is_empty() {
@@ -1599,9 +1615,63 @@ impl StoreReport {
     }
 }
 
+/// TLS settings of a profile that have no effect: TLS files and stores
+/// with a protocol that does not use TLS, and a key password next to a
+/// PKCS#12 keystore (whose key the keystore password protects).
+fn tls_setting_warnings(profile: &ClusterProfile) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !profile.security_protocol.uses_tls() {
+        let set: Vec<&str> = [
+            ("ssl_ca_location", profile.ssl_ca_location.is_some()),
+            (
+                "ssl_certificate_location",
+                profile.ssl_certificate_location.is_some(),
+            ),
+            ("ssl_key_location", profile.ssl_key_location.is_some()),
+            ("ssl_key_password", profile.ssl_key_password.is_some()),
+            (
+                "ssl_truststore_location",
+                profile.ssl_truststore_location.is_some(),
+            ),
+            (
+                "ssl_keystore_location",
+                profile.ssl_keystore_location.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect();
+        if !set.is_empty() {
+            warnings.push(format!(
+                "{} {} ignored: security protocol {} does not use TLS (use SSL or SASL_SSL)",
+                set.join(", "),
+                if set.len() == 1 { "is" } else { "are" },
+                profile.security_protocol.as_str().to_uppercase()
+            ));
+        }
+    }
+    let pkcs12_keystore = profile
+        .ssl_keystore_location
+        .as_deref()
+        .and_then(StoreFormat::of_file)
+        == Some(StoreFormat::Pkcs12);
+    if pkcs12_keystore && profile.ssl_key_password.is_some() {
+        warnings.push(
+            "ssl_key_password is ignored with a PKCS#12 keystore: the keystore password \
+             protects its key"
+                .to_string(),
+        );
+    }
+    warnings
+}
+
 /// After `profile add`: what the profile's Java stores hold, or why they
-/// cannot be used yet (a warning; the profile is saved either way).
+/// cannot be used yet, and TLS settings without effect (warnings; the
+/// profile is saved either way).
 fn print_store_check(profile: &ClusterProfile) {
+    for warning in tls_setting_warnings(profile) {
+        eprintln!("  {} {warning}", "!".yellow());
+    }
     let now = unix_now();
     for report in java_store_reports(profile) {
         match &report.result {
@@ -1825,6 +1895,48 @@ mod tests {
                 "SSL keystore password"
             ]
         );
+    }
+
+    #[test]
+    fn tls_settings_without_effect_are_warned_about() {
+        let mut p = ClusterProfile::new("prod", "a:9092");
+        assert!(tls_setting_warnings(&p).is_empty());
+        p.ssl_ca_location = Some("/ca.pem".into());
+        let w = tls_setting_warnings(&p);
+        assert_eq!(w.len(), 1);
+        assert!(
+            w[0].starts_with("ssl_ca_location is ignored: security protocol PLAINTEXT"),
+            "{w:?}"
+        );
+        p.ssl_ca_location = None;
+        p.ssl_truststore_location = Some(store_fixture("truststore.jks"));
+        p.ssl_keystore_location = Some(store_fixture("keystore.p12"));
+        p.ssl_key_password = Some("hunter2-key".into());
+        p.security_protocol = SecurityProtocol::SaslPlaintext;
+        let w = tls_setting_warnings(&p);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].starts_with(
+                "ssl_key_password, ssl_truststore_location, ssl_keystore_location are ignored: \
+                 security protocol SASL_PLAINTEXT"
+            ),
+            "{w:?}"
+        );
+        assert!(w[1].contains("PKCS#12 keystore"), "{w:?}");
+        assert!(!w.join(" ").contains("hunter2"), "{w:?}");
+        // With TLS only the PKCS#12 key password remains.
+        p.security_protocol = SecurityProtocol::Ssl;
+        assert_eq!(tls_setting_warnings(&p).len(), 1);
+        // A JKS keystore uses the key password.
+        p.ssl_keystore_location = Some(store_fixture("keystore.jks"));
+        assert!(tls_setting_warnings(&p).is_empty());
+        p.security_protocol = SecurityProtocol::SaslSsl;
+        assert!(tls_setting_warnings(&p).is_empty());
+        // Truststore errors name a truststore.
+        p.ssl_truststore_password = Some("wrong".into());
+        let reports = java_store_reports(&p);
+        let err = reports[0].lines(0).join(" ");
+        assert!(err.contains("Truststore '"), "{err}");
     }
 
     #[test]

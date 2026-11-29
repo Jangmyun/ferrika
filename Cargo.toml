@@ -59,6 +59,8 @@ ring = "0.17"
 # at cyclic certificate chains, which made 0.2 loop forever.
 p12-keystore = "0.4.1"
 x509-parser = "0.18"
+# Overwrites decrypted keystore keys (already in the tree through rustls).
+zeroize = "1"
 
 # Error handling
 thiserror = "2.0"

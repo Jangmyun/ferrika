@@ -20,6 +20,7 @@
 use std::fmt;
 
 use ring::digest::{digest, Context, SHA1_FOR_LEGACY_USE_ONLY};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{KafkaError, KafkaResult};
 
@@ -33,6 +34,16 @@ pub enum StoreFormat {
 }
 
 impl StoreFormat {
+    /// The format of the store file at `path` from its first bytes; `None`
+    /// when it cannot be read or is neither format.
+    pub fn of_file(path: &str) -> Option<Self> {
+        use std::io::Read;
+        let mut head = [0u8; 4];
+        let mut file = std::fs::File::open(path).ok()?;
+        let n = file.read(&mut head).ok()?;
+        detect(&head[..n]).ok()
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Jks => "JKS",
@@ -49,7 +60,8 @@ pub struct TrustedCert {
 }
 
 /// A private key entry: the certificate chain (leaf first, DER) and the
-/// decrypted key (PKCS#8 DER). `Debug` leaves the key out.
+/// decrypted key (PKCS#8 DER). `Debug` leaves the key out; dropping the
+/// entry overwrites the key bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeyEntry {
     pub alias: String,
@@ -67,15 +79,25 @@ impl fmt::Debug for KeyEntry {
     }
 }
 
+impl Drop for KeyEntry {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 impl KeyEntry {
     /// The private key, PKCS#8 DER (unencrypted).
     pub fn private_key_der(&self) -> &[u8] {
         &self.key
     }
 
-    /// The private key as unencrypted PKCS#8 PEM (`ssl.key.pem`).
-    pub fn private_key_pem(&self) -> String {
-        pem_block("PRIVATE KEY", &self.key)
+    /// The private key as unencrypted PKCS#8 PEM (`ssl.key.pem`),
+    /// overwritten when dropped.
+    pub fn private_key_pem(&self) -> Zeroizing<String> {
+        let body = Zeroizing::new(crate::codec::base64::encode(&self.key));
+        let mut out = Zeroizing::new(String::with_capacity(pem_len("PRIVATE KEY", &body)));
+        write_pem(&mut out, "PRIVATE KEY", &body);
+        out
     }
 
     /// The certificate chain as PEM, leaf first (`ssl.certificate.pem`).
@@ -126,8 +148,8 @@ impl StoreEntry {
 }
 
 impl JavaStore {
-    /// Reads the store at `path`. `password` is the store password (a JKS
-    /// truststore can be read without one; its integrity is then not
+    /// Reads the keystore at `path`. `password` is the store password (a
+    /// JKS store can be read without one; its integrity is then not
     /// checked); `key_password` decrypts JKS private keys and defaults to
     /// the store password. Errors name the file but never a password.
     pub fn read(
@@ -135,9 +157,24 @@ impl JavaStore {
         password: Option<&str>,
         key_password: Option<&str>,
     ) -> KafkaResult<Self> {
-        let bytes = read_limited(path, MAX_STORE_SIZE)?;
+        Self::read_as("Keystore", path, password, key_password)
+    }
+
+    /// Reads the truststore at `path`, like [`Self::read`] without a key
+    /// password; errors call it a truststore.
+    pub fn read_truststore(path: &str, password: Option<&str>) -> KafkaResult<Self> {
+        Self::read_as("Truststore", path, password, None)
+    }
+
+    fn read_as(
+        role: &str,
+        path: &str,
+        password: Option<&str>,
+        key_password: Option<&str>,
+    ) -> KafkaResult<Self> {
+        let bytes = read_limited(role, path, MAX_STORE_SIZE)?;
         Self::parse(&bytes, password, key_password)
-            .map_err(|e| KafkaError::config(format!("Keystore '{path}': {}", error_text(&e))))
+            .map_err(|e| KafkaError::config(format!("{role} '{path}': {}", error_text(&e))))
     }
 
     /// Parses a store from its bytes; see [`Self::read`].
@@ -195,11 +232,13 @@ impl JavaStore {
 /// `/dev/zero`, a large unrelated file) from filling the memory.
 const MAX_STORE_SIZE: u64 = 16 * 1024 * 1024;
 
-/// Reads the file at `path`, refusing one larger than `limit` bytes.
-fn read_limited(path: &str, limit: u64) -> KafkaResult<Vec<u8>> {
+/// Reads the `role` (keystore, truststore) file at `path`, refusing one
+/// larger than `limit` bytes.
+fn read_limited(role: &str, path: &str, limit: u64) -> KafkaResult<Vec<u8>> {
     use std::io::Read;
-    let cannot =
-        |e: std::io::Error| KafkaError::config(format!("Cannot read keystore '{path}': {e}"));
+    let cannot = |e: std::io::Error| {
+        KafkaError::config(format!("Cannot read {} '{path}': {e}", role.to_lowercase()))
+    };
     let file = std::fs::File::open(path).map_err(cannot)?;
     let mut bytes = Vec::new();
     file.take(limit + 1)
@@ -207,7 +246,7 @@ fn read_limited(path: &str, limit: u64) -> KafkaResult<Vec<u8>> {
         .map_err(cannot)?;
     if bytes.len() as u64 > limit {
         return Err(KafkaError::config(format!(
-            "Keystore '{path}' is larger than {} MiB; not a key or trust store",
+            "{role} '{path}' is larger than {} MiB; not a key or trust store",
             limit / (1024 * 1024)
         )));
     }
@@ -414,7 +453,7 @@ fn parse_jks(
     // (truststores are often shared without one).
     if let Some(password) = password {
         let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
-        ctx.update(&password_bytes(password));
+        ctx.update(&Zeroizing::new(password_bytes(password)));
         ctx.update(b"Mighty Aphrodite");
         ctx.update(&bytes[..body_end]);
         if ctx.finish().as_ref() != stored_digest {
@@ -467,24 +506,28 @@ fn recover_jks_key(protected: &[u8], password: &str) -> KafkaResult<Vec<u8>> {
     }
     let (salt, rest) = data.split_at(SALT_LEN);
     let (encrypted, check) = rest.split_at(rest.len() - CHECK_LEN);
-    let password = password_bytes(password);
-    let mut key = Vec::with_capacity(encrypted.len());
-    let mut block = salt.to_vec();
+    // The password, the key stream and the key are overwritten when
+    // dropped, also on the error paths.
+    let password = Zeroizing::new(password_bytes(password));
+    let mut key = Zeroizing::new(Vec::with_capacity(encrypted.len()));
+    let mut block = Zeroizing::new(salt.to_vec());
     while key.len() < encrypted.len() {
         let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
         ctx.update(&password);
         ctx.update(&block);
-        block = ctx.finish().as_ref().to_vec();
+        block.clear();
+        block.extend_from_slice(ctx.finish().as_ref());
         for (k, e) in block.iter().zip(&encrypted[key.len()..]) {
             key.push(k ^ e);
         }
     }
-    let mut verify = password;
+    let mut verify = Zeroizing::new(Vec::with_capacity(password.len() + key.len()));
+    verify.extend_from_slice(&password);
     verify.extend_from_slice(&key);
     if digest(&SHA1_FOR_LEGACY_USE_ONLY, &verify).as_ref() != check {
         return Err(KafkaError::config("wrong key password"));
     }
-    Ok(key)
+    Ok(std::mem::take(&mut *key))
 }
 
 /// The contents of the DER element at the start of `input` when its tag is
@@ -513,13 +556,34 @@ fn der_element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
 /// A PEM block with 64-character lines.
 pub fn pem_block(label: &str, der: &[u8]) -> String {
     let body = crate::codec::base64::encode(der);
-    let mut out = format!("-----BEGIN {label}-----\n");
-    for line in body.as_bytes().chunks(64) {
-        out.push_str(&String::from_utf8_lossy(line));
-        out.push('\n');
-    }
-    out.push_str(&format!("-----END {label}-----\n"));
+    let mut out = String::with_capacity(pem_len(label, &body));
+    write_pem(&mut out, label, &body);
     out
+}
+
+/// The length of the PEM block [`write_pem`] writes, so a buffer for a
+/// key can be sized once and never leaves a copy behind when it grows.
+fn pem_len(label: &str, body: &str) -> usize {
+    let lines = body.len().div_ceil(64);
+    2 * (label.len() + 16) + body.len() + lines
+}
+
+/// Appends a PEM block of base64 `body` with 64-character lines to `out`.
+fn write_pem(out: &mut String, label: &str, body: &str) {
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    let mut rest = body;
+    while !rest.is_empty() {
+        // Base64 is ASCII, so every index is a char boundary.
+        let (line, tail) = rest.split_at(rest.len().min(64));
+        out.push_str(line);
+        out.push('\n');
+        rest = tail;
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
 }
 
 #[cfg(test)]
@@ -976,13 +1040,67 @@ mod tests {
         let path = dir.join("big.jks");
         std::fs::write(&path, vec![0u8; 4096]).unwrap();
         let path = path.display().to_string();
-        let err = read_limited(&path, 1024).unwrap_err().to_string();
+        let err = read_limited("Truststore", &path, 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("Kafka configuration error: Truststore"),
+            "{err}"
+        );
         assert!(
             err.contains("larger than") && err.contains("big.jks"),
             "{err}"
         );
-        assert_eq!(read_limited(&path, 4096).unwrap().len(), 4096);
+        assert_eq!(read_limited("Keystore", &path, 4096).unwrap().len(), 4096);
+        assert_eq!(StoreFormat::of_file(&path), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn truststore_errors_say_truststore_and_formats_come_from_the_file() {
+        let err = JavaStore::read_truststore("/no/such/trust.jks", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Cannot read truststore '/no/such/trust.jks'"),
+            "{err}"
+        );
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/keystores");
+        let path = |name: &str| dir.join(name).display().to_string();
+        let err = JavaStore::read_truststore(&path("truststore.p12"), Some("nope"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Truststore '"), "{err}");
+        assert!(!err.contains("Keystore"), "{err}");
+        assert_eq!(
+            StoreFormat::of_file(&path("keystore.p12")),
+            Some(StoreFormat::Pkcs12)
+        );
+        assert_eq!(
+            StoreFormat::of_file(&path("truststore.jks")),
+            Some(StoreFormat::Jks)
+        );
+        assert_eq!(StoreFormat::of_file(&path("ca.pem")), None);
+        assert_eq!(StoreFormat::of_file("/no/such/file"), None);
+    }
+
+    #[test]
+    fn pem_output_has_exact_capacity_and_64_column_lines() {
+        for len in [0, 1, 47, 48, 49, 96, 300] {
+            let der: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let body = crate::codec::base64::encode(&der);
+            let pem = pem_block("PRIVATE KEY", &der);
+            assert_eq!(pem.len(), pem_len("PRIVATE KEY", &body), "{len}");
+            assert!(pem.lines().all(|l| l.len() <= 64 || l.starts_with("-----")));
+        }
+        let store = JavaStore::parse(KEY_JKS, Some("store-secret"), Some("key-secret")).unwrap();
+        let key = store.single_key().unwrap();
+        let pem = key.private_key_pem();
+        assert_eq!(pem.capacity(), pem.len());
+        assert_eq!(
+            pem.as_str(),
+            pem_block("PRIVATE KEY", key.private_key_der())
+        );
     }
 
     #[test]
