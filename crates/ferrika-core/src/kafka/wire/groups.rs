@@ -376,30 +376,12 @@ fn encode_describe_groups(groups: &[String]) -> Vec<u8> {
     w.0
 }
 
-/// Kafka's limit on topic name length.
-const MAX_TOPIC_NAME_BYTES: usize = 249;
-
-/// A topic name that is copied into every partition row after it. A name
-/// longer than Kafka allows is refused: a broker could otherwise send one
-/// name of many megabytes followed by millions of partitions and make each
-/// row copy it.
-fn read_topic_name(r: &mut Reader<'_>) -> KafkaResult<String> {
-    let topic = r.compact_nullable_string()?.unwrap_or_default();
-    if topic.len() > MAX_TOPIC_NAME_BYTES {
-        return Err(KafkaError::Serialization(format!(
-            "Topic name of {} bytes in a Kafka response (the limit is {MAX_TOPIC_NAME_BYTES})",
-            topic.len()
-        )));
-    }
-    Ok(topic)
-}
-
 /// The `Assignment` struct: topic id, topic name and partitions per topic.
 fn read_assignment(r: &mut Reader<'_>) -> KafkaResult<Vec<(String, i32)>> {
     let mut assigned = Vec::new();
     for _ in 0..r.compact_array_len()? {
         let _topic_id = r.take(16)?;
-        let topic = read_topic_name(r)?;
+        let topic = r.topic_name()?;
         for _ in 0..r.compact_array_len()? {
             assigned.push((topic.clone(), r.i32()?));
         }
@@ -504,7 +486,7 @@ fn decode_describe_share_group_offsets(
         let group = r.compact_nullable_string()?.unwrap_or_default();
         let mut offsets = Vec::new();
         for _ in 0..r.compact_array_len()? {
-            let topic = read_topic_name(&mut r)?;
+            let topic = r.topic_name()?;
             let _topic_id = r.take(16)?;
             for _ in 0..r.compact_array_len()? {
                 let partition = r.i32()?;
@@ -786,7 +768,7 @@ mod tests {
     fn oversized_topic_names_are_refused() {
         // One huge name followed by many partitions would be copied into
         // every partition row.
-        let long = "t".repeat(MAX_TOPIC_NAME_BYTES + 1);
+        let long = "t".repeat(250);
         let mut w = Writer::default();
         w.compact_len(1);
         w.0.extend_from_slice(&[7u8; 16]);
@@ -805,14 +787,6 @@ mod tests {
         w.compact_len(1_000_000);
         let err = decode_describe_share_group_offsets(&w.0, 0).unwrap_err();
         assert!(err.to_string().contains("limit is 249"), "{err}");
-
-        // A name at the limit is read.
-        let mut w = Writer::default();
-        w.compact_string(&"t".repeat(MAX_TOPIC_NAME_BYTES));
-        assert_eq!(
-            read_topic_name(&mut Reader::new(&w.0)).unwrap().len(),
-            MAX_TOPIC_NAME_BYTES
-        );
     }
 
     #[test]
