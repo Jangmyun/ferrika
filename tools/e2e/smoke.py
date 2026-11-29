@@ -203,10 +203,11 @@ def scenarios():
 
     # --- poison records in --where ----------------------------------------
     t = topic("poison")
-    run(["generate", t, "-n", "1", "-r", "100", "--schema-id", "3"])
+    # Schema 4: the registry answers 404 / 40403, so the record is poison.
+    run(["generate", t, "-n", "1", "-r", "100", "--schema-id", "4"])
     run(["produce", t, "-m", "plain"])
     rc, out = run(["-f", "json", "consume", t, "-b", "-n", "2", "-t", "6000", "-D", "-S", REG, "-W", "decode_error"], timeout=40)
-    check("consume --where decode_error keeps the record whose schema lookup failed",
+    check("consume --where decode_error keeps the record whose schema the registry does not have",
           rc == 0 and out.count('"offset"') == 1 and "plain" not in out, f"rc={rc} {tail(out)}")
     rc, out = run(["consume", t, "-b", "-n", "2", "-t", "6000", "-D", "-S", REG, "-W", "not decode_error"], timeout=40)
     check("consume --where 'not decode_error' keeps the plain record",

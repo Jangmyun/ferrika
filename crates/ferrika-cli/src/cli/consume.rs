@@ -66,8 +66,10 @@ pub struct ConsumeArgs {
 
     /// Keep records matching an expression, e.g. '$.amount > 100 && $.status == "PAID"'.
     /// Fields: $.path (JSON value, decoded first with -D), key, partition,
-    /// offset, timestamp, headers.<name>, decode_error (with -D: the key or
-    /// value has a schema id but did not decode), decode_error_message;
+    /// offset, timestamp, headers.<name>, decode_error (with -D, a poison
+    /// record: the value has a schema id but its bytes do not decode, its
+    /// schema is unusable or the registry has no such schema; key failures
+    /// and timeouts do not count), decode_error_message (every failure);
     /// operators == != > >= < <= =~ contains exists && || !. =~ (regex) and
     /// contains ignore case; start a =~ pattern with (?-i) to match case,
     /// e.g. '$.status =~ "(?-i)ERROR"'
@@ -1426,7 +1428,10 @@ mod tests {
             text: "not decoded".into(),
             label: "schema 12 (lookup failed: timeout)".into(),
             schema_ref: None,
-            error: Some("lookup failed: timeout".into()),
+            error: Some(crate::codec::schema::DecodeError {
+                message: "lookup failed: timeout".into(),
+                poison: false,
+            }),
         };
         let mut record = serde_json::json!({"payload_base64": "AAAA"});
         add_decoded(&mut record, Some(&decoded), Some(&failed));

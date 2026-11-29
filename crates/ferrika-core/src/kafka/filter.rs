@@ -297,6 +297,7 @@ pub fn expression_matches(
         .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
         .collect();
     let decode_error = decode_error_message(decoded, decoded_key);
+    let poison = is_poison(decoded);
     expr.matches(&crate::model::expr::RecordView {
         key: key.as_deref(),
         value: value.as_deref(),
@@ -304,8 +305,21 @@ pub fn expression_matches(
         partition: msg.partition,
         offset: msg.offset,
         timestamp_ms: msg.timestamp_ms.unwrap_or(0),
-        decode_error: decode_error.as_deref(),
+        decode_error: decode_error
+            .as_deref()
+            .map(|message| crate::model::expr::DecodeFailure { message, poison }),
     })
+}
+
+/// What the field expressions read as `decode_error`: whether the value is
+/// a poison record (it did not decode with its schema, the schema cannot
+/// be used, or the Schema Registry has no schema with its id). A key that
+/// did not decode, often a plain key that only looks schema-encoded, and a
+/// lookup that may pass later (timeout, unreachable registry) do not count.
+pub fn is_poison(decoded: Option<&crate::codec::schema::DecodedPayload>) -> bool {
+    decoded
+        .and_then(|d| d.error.as_ref())
+        .is_some_and(|e| e.poison)
 }
 
 /// What the field expressions read as `decode_error_message`: why the value
@@ -318,8 +332,8 @@ pub fn decode_error_message(
     let parts: Vec<String> = [("value", decoded), ("key", decoded_key)]
         .into_iter()
         .filter_map(|(part, d)| {
-            d.and_then(|d| d.error.as_deref())
-                .map(|e| format!("{part}: {e}"))
+            d.and_then(|d| d.error.as_ref())
+                .map(|e| format!("{part}: {}", e.message))
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("; "))
@@ -591,24 +605,37 @@ mod tests {
 
     #[test]
     fn expressions_see_decode_failures_of_key_and_value() {
-        use crate::codec::schema::DecodedPayload;
+        use crate::codec::schema::{DecodeError, DecodedPayload};
         let msg = make_test_message(Some("k"), Some("v"), &[], Some(1));
-        let decoded = |error: Option<&str>| DecodedPayload {
+        let decoded = |error: Option<(&str, bool)>| DecodedPayload {
             text: "{}".into(),
             label: "AVRO schema 1".into(),
             schema_ref: None,
-            error: error.map(str::to_string),
+            error: error.map(|(message, poison)| DecodeError {
+                message: message.to_string(),
+                poison,
+            }),
         };
         let ok = decoded(None);
-        let bad = decoded(Some("decode failed: bad varint"));
-        let lookup = decoded(Some("lookup failed: timeout"));
+        let bad = decoded(Some(("decode failed: bad varint", true)));
+        let missing = decoded(Some(("lookup failed: Schema 9 not found", true)));
+        let lookup = decoded(Some(("lookup failed: timeout", false)));
         let failed = crate::model::expr::Expr::parse("decode_error").unwrap();
         // Plain records and records decoded without trouble.
         assert!(!expression_matches(&failed, &msg, None, None));
         assert!(!expression_matches(&failed, &msg, Some(&ok), Some(&ok)));
-        // Either part failing counts.
+        // A value that does not decode, or whose schema the registry does
+        // not have, is a poison record.
         assert!(expression_matches(&failed, &msg, Some(&bad), None));
-        assert!(expression_matches(&failed, &msg, Some(&ok), Some(&lookup)));
+        assert!(expression_matches(&failed, &msg, Some(&missing), None));
+        // A transient lookup failure is not.
+        assert!(!expression_matches(&failed, &msg, Some(&lookup), None));
+        // Nor is a key that did not decode, of any kind.
+        assert!(!expression_matches(&failed, &msg, Some(&ok), Some(&lookup)));
+        assert!(!expression_matches(&failed, &msg, Some(&ok), Some(&bad)));
+        assert!(!expression_matches(&failed, &msg, None, Some(&missing)));
+        assert!(is_poison(Some(&bad)) && !is_poison(Some(&lookup)) && !is_poison(None));
+        // The message still names every failure.
         assert_eq!(
             decode_error_message(Some(&bad), Some(&lookup)).as_deref(),
             Some("value: decode failed: bad varint; key: lookup failed: timeout")

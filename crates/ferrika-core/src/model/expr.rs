@@ -5,9 +5,13 @@
 //! - `$.a.b`, `$.items[0]`, `$["odd key"]`: a field of the JSON value (`$`
 //!   alone is the whole value, as JSON when it parses, else as text)
 //! - `key`, `partition`, `offset`, `timestamp` (ms), `headers.<name>`
-//! - `decode_error` (`true` when the key or value carries a Schema Registry
-//!   schema id but could not be decoded) and `decode_error_message` (why;
-//!   missing when nothing failed)
+//! - `decode_error` (`true` for a poison record: its value carries a Schema
+//!   Registry schema id but its bytes do not decode with it, the schema
+//!   cannot be used, or the registry has no schema with that id; key
+//!   failures and lookups that may pass later, such as timeouts, do not
+//!   count) and `decode_error_message` (why the value or key did not
+//!   decode, transient lookup failures included; missing when nothing
+//!   failed)
 //! - `== != > >= < <=`, `=~` (regex, case-insensitive; a pattern that
 //!   starts with `(?-i)` matches case), `contains` (text or array element,
 //!   case-insensitive), `exists`, `&&`/`and`, `||`/`or`, `!`/`not`
@@ -29,10 +33,23 @@ pub struct RecordView<'a> {
     pub partition: i32,
     pub offset: i64,
     pub timestamp_ms: i64,
-    /// Why the key or value could not be decoded with its schema, e.g.
-    /// `value: decode failed: …`; `None` when nothing failed. Read as
-    /// `decode_error` and `decode_error_message`.
-    pub decode_error: Option<&'a str>,
+    /// Why the key or value could not be decoded with its schema; `None`
+    /// when nothing failed. Read as `decode_error` and
+    /// `decode_error_message`.
+    pub decode_error: Option<DecodeFailure<'a>>,
+}
+
+/// A record's key or value that did not decode (see [`RecordView`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeFailure<'a> {
+    /// Why, e.g. `value: decode failed: …; key: lookup failed: …`
+    /// (`decode_error_message`).
+    pub message: &'a str,
+    /// Whether it is a poison record (`decode_error`): the value's bytes do
+    /// not decode, its schema cannot be used, or the registry has no
+    /// schema with its id. Key failures and transient lookup failures
+    /// leave it `false`.
+    pub poison: bool,
 }
 
 /// The longest expression text accepted, in bytes.
@@ -634,8 +651,10 @@ impl Ctx<'_, '_> {
             Operand::Partition => Some(Value::from(r.partition)),
             Operand::Offset => Some(Value::from(r.offset)),
             Operand::Timestamp => Some(Value::from(r.timestamp_ms)),
-            Operand::DecodeError => Some(Value::Bool(r.decode_error.is_some())),
-            Operand::DecodeErrorMessage => r.decode_error.map(|e| Value::String(e.to_string())),
+            Operand::DecodeError => Some(Value::Bool(r.decode_error.is_some_and(|e| e.poison))),
+            Operand::DecodeErrorMessage => {
+                r.decode_error.map(|e| Value::String(e.message.to_string()))
+            }
             Operand::Header(name) => r
                 .headers
                 .iter()
@@ -1040,9 +1059,25 @@ mod tests {
             timestamp_ms: 0,
             decode_error,
         };
-        let failed = view(Some("value: decode failed: bad varint"));
+        let failed = view(Some(DecodeFailure {
+            message: "value: decode failed: bad varint",
+            poison: true,
+        }));
         let fine = view(None);
         let test = |expr: &str, record: &RecordView| Expr::parse(expr).unwrap().matches(record);
+        // A key that did not decode, or a registry timeout: the message is
+        // there, but it is not a poison record.
+        let transient = view(Some(DecodeFailure {
+            message: "key: lookup failed: timed out",
+            poison: false,
+        }));
+        assert!(!test("decode_error", &transient));
+        assert!(test("not decode_error", &transient));
+        assert!(test("decode_error_message exists", &transient));
+        assert!(test(
+            r#"decode_error_message contains "timed out""#,
+            &transient
+        ));
         for (expr, on_failed, on_fine) in [
             ("decode_error", true, false),
             ("not decode_error", false, true),

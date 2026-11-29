@@ -231,12 +231,31 @@ pub struct DecodedPayload {
     /// The registry schema it was decoded with; `None` when no schema
     /// could be looked up (no Schema Registry, lookup failed).
     pub schema_ref: Option<SchemaRef>,
-    /// Why the payload could not be decoded, e.g. `decode failed: …`,
-    /// `lookup failed: …` or `unusable schema: …`; `text` is then the raw
-    /// body. `None` when it was decoded, and also when nothing was tried
-    /// (no Schema Registry in the profile, a schema type Ferrika does not
+    /// Why the payload could not be decoded; `text` is then the raw body.
+    /// `None` when it was decoded, and also when nothing was tried (no
+    /// Schema Registry in the profile, a schema type Ferrika does not
     /// decode) or a Protobuf value was read by field numbers.
-    pub error: Option<String>,
+    pub error: Option<DecodeError>,
+}
+
+/// Why a payload could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeError {
+    /// What went wrong, e.g. `decode failed: …`, `lookup failed: …` or
+    /// `unusable schema: …`.
+    pub message: String,
+    /// Whether the record itself is at fault (a poison record): its bytes
+    /// do not decode with their schema, the schema cannot be used, or the
+    /// Schema Registry answered that it has no schema with that id. `false`
+    /// for a lookup that may succeed later (a timeout, an unreachable
+    /// registry, a server error).
+    pub poison: bool,
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 impl DecodedPayload {

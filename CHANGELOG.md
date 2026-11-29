@@ -14,13 +14,16 @@ versions, and 0.2.0 made it crate-internal.
 Added:
 
 - Filter expressions (`consume -W/--where`, MCP `peek_messages` `where`)
-  read `decode_error`: `true` when the record's key or value carries a
-  Schema Registry schema id but could not be decoded (the schema lookup
-  failed, the schema is unusable, or the bytes do not match it). Records
-  read without a Schema Registry in the profile, a schema type Ferrika does
-  not decode and a Protobuf value read by field numbers are not failures.
-  `decode_error_message` says why (`value: decode failed: …`,
-  `key: lookup failed: …`) and is missing otherwise. Find or skip poison
+  read `decode_error`: `true` for a poison record, whose value carries a
+  Schema Registry schema id but whose bytes do not decode with it, whose
+  schema is unusable, or whose schema id the registry answered it does
+  not have (HTTP 404, error code 40403). A key that did not decode, a
+  lookup that may pass later (timeout, unreachable registry, server
+  error), records read without a Schema Registry in the profile, a schema
+  type Ferrika does not decode and a Protobuf value read by field numbers
+  do not count. `decode_error_message` names every failure of the value
+  and the key, transient ones included (`value: decode failed: …`,
+  `key: lookup failed: …`), and is missing when nothing failed. Find or skip poison
   records with `consume orders-v1 -b -D --where 'decode_error'` or
   `--where 'not decode_error'`. Field completion offers both names.
 - `dlq inspect --mask-pii` masks PII in the shown keys, payload previews,
@@ -49,9 +52,11 @@ Library API:
 
 - **Breaking** for code that builds `DecodedPayload` or
   `model::expr::RecordView` with every field listed: new fields
-  `DecodedPayload::error` (why decoding failed; `None` when it was decoded
-  or nothing was tried) and `RecordView::decode_error`. New:
-  `DecodedPayload::failed` and `kafka::filter::decode_error_message`.
+  `DecodedPayload::error` (a `codec::schema::DecodeError`: why decoding
+  failed and whether it makes a poison record; `None` when it was decoded
+  or nothing was tried) and `RecordView::decode_error` (a
+  `model::expr::DecodeFailure`). New: `DecodedPayload::failed`,
+  `kafka::filter::decode_error_message` and `kafka::filter::is_poison`.
   `PayloadDecoder::decode` sets `error` on the same records whose `label`
   says `decode failed`, `lookup failed` or `unusable schema`; labels are
   unchanged.
