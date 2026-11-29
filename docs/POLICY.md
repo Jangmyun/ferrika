@@ -437,8 +437,11 @@ is passed through too: `$.data.email` reaches it. `$` paths apply to record
 keys and payloads, not to JSON header values.
 
 **Headers.** `header:x-card` matches the header named `x-card`, ignoring
-case; `*` matches any run of characters (`header:x-internal-*`). Binary
-header values stay hidden whole whatever the rule.
+case, surrounding whitespace and invisible characters (zero-width spaces
+and joiners, direction marks, the byte order mark, the soft hyphen), as
+the built-in header rules do; `*` matches any run of characters
+(`header:x-internal-*`). Binary header values stay hidden whole whatever
+the rule.
 
 **Actions.**
 

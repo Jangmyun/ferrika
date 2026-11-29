@@ -31,7 +31,9 @@ Command line:
   domain-shaped tail, what `mask`, `keep_last` and `email_domain_only`
   leave visible (a kept tail, a domain, the members and keys of an object)
   still gets the built-in detection, rules for `$` apply to plain-text keys
-  and values too, and an expired `on_expiry: strictest` policy keeps
+  and values too, header names match without case, surrounding
+  whitespace or invisible characters (for the built-in header rules too),
+  and an expired `on_expiry: strictest` policy keeps
   its masking rules (without `keep`), also in a process that is already
   running. An unverifiable policy brings no custom rules.
 - `ferrika policy preview <policy> (--input records.jsonl | --topic T [-n

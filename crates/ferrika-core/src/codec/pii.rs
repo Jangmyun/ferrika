@@ -1409,6 +1409,10 @@ fn mask_header_in(name: &str, value: &[u8], strategy: MaskStrategy, walk: &mut W
             return builtin_after_header_rule(&action, rules::apply_text(&action, text), strategy);
         }
     }
+    // Judged without case, surrounding whitespace or invisible characters,
+    // as the rules match it (`" Authorization\u{200B}"` is `authorization`).
+    let name = rules::header_key(name);
+    let name = name.as_str();
     // Header names are usually kebab-case: `x-api-key` should match `api_key`.
     let snake = name.replace('-', "_");
     let lower = snake.to_ascii_lowercase();
@@ -2847,6 +2851,22 @@ mod tests {
             mask_payload_with("plain", MaskStrategy::Redact, &gone).0,
             "null"
         );
+    }
+
+    #[test]
+    fn built_in_header_rules_ignore_case_whitespace_and_invisible_characters() {
+        let none = MaskRules::default();
+        for name in [" Authorization ", "x-api\u{200B}-key", "\u{FEFF}PASSWORD"] {
+            let (out, _) = mask_header_value_with(name, b"hunter2", MaskStrategy::Redact, &none);
+            assert_eq!(out, "[REDACTED]", "{name:?}");
+        }
+        let (out, _) = mask_header_value_with(
+            "X-Customer-Name\u{200B}",
+            "Kim Minjun".as_bytes(),
+            MaskStrategy::Partial,
+            &none,
+        );
+        assert_eq!(out, "K** M*****");
     }
 
     #[test]

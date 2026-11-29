@@ -177,7 +177,7 @@ impl MaskRules {
     /// The first rule without a pattern for header `name`, a masking rule
     /// before a `keep` rule whatever their order.
     pub(super) fn whole_header_rule(&self, name: &str) -> Option<usize> {
-        let name = name.to_ascii_lowercase();
+        let name = header_key(name);
         let matches = |r: &Rule| {
             r.pattern.is_none()
                 && matches!(&r.target, Target::Header(glob) if glob_matches(glob, &name))
@@ -190,7 +190,7 @@ impl MaskRules {
 
     /// Pattern rules for header `name`.
     pub(super) fn header_pattern_rules(&self, name: &str) -> impl Iterator<Item = usize> + '_ {
-        let name = name.to_ascii_lowercase();
+        let name = header_key(name);
         self.rules.iter().enumerate().filter_map(move |(i, r)| {
             (r.pattern.is_some()
                 && matches!(&r.target, Target::Header(glob) if glob_matches(glob, &name)))
@@ -351,7 +351,7 @@ fn parse_field(field: &str) -> Result<Target, String> {
         if name.is_empty() {
             return Err("field 'header:' needs a header name".to_string());
         }
-        return Ok(Target::Header(name.to_ascii_lowercase()));
+        return Ok(Target::Header(header_key(name)));
     }
     // `$[*].email`: a document that is an array; arrays are passed through.
     let field = match field
@@ -445,6 +445,31 @@ fn path_matches(segments: &[Segment], keys: &[String]) -> bool {
         cur = next;
     }
     cur[n]
+}
+
+/// Characters that take no space and carry no meaning of their own:
+/// zero-width spaces and joiners, direction marks and overrides, the word
+/// joiner and invisible operators, the byte order mark and the soft
+/// hyphen. Masking ignores them when it matches header names and when it
+/// looks for card numbers and addresses.
+pub(crate) fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// A header name as the rules match it: invisible characters dropped,
+/// surrounding whitespace trimmed, lowercase (`" X-Card\u{200B}"` is
+/// `x-card`).
+pub(crate) fn header_key(name: &str) -> String {
+    let visible: String = name.chars().filter(|c| !is_invisible(*c)).collect();
+    visible.trim().to_lowercase()
 }
 
 /// `*` glob over lowercase text.
@@ -640,6 +665,41 @@ mod tests {
         assert!(!m("$", &["a"]));
         // Keys are matched exactly.
         assert!(!m("$.Email", &["email"]));
+    }
+
+    #[test]
+    fn header_names_ignore_case_whitespace_and_invisible_characters() {
+        let rules = MaskRules::compile(&[
+            spec("a", Some("header: X-Card\u{200B} "), None, MaskAction::Mask),
+            spec(
+                "b",
+                Some("header:x-ref-*"),
+                Some("[0-9]+"),
+                MaskAction::Mask,
+            ),
+        ])
+        .unwrap();
+        for name in [
+            "x-card",
+            "X-CARD",
+            " x-card ",
+            "x-card\t",
+            "x-\u{200B}card",
+            "\u{FEFF}X-Card\u{200D}",
+            "x\u{00AD}-card",
+            "\u{202E}x-card",
+        ] {
+            assert_eq!(rules.whole_header_rule(name), Some(0), "{name:?}");
+        }
+        assert_eq!(rules.whole_header_rule("x-cards"), None);
+        assert_eq!(rules.whole_header_rule("x card"), None);
+        assert_eq!(
+            rules
+                .header_pattern_rules(" X-Ref-\u{2060}A ")
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(header_key(" \u{200B}X-Card\u{FEFF} "), "x-card");
     }
 
     #[test]
