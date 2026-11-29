@@ -1084,4 +1084,44 @@ mod tests {
             json!({"units": 7})
         );
     }
+
+    #[test]
+    fn descriptor_set_groups_decode_as_their_message() {
+        // proto2: message M { optional group G = 1 { optional int32 x = 1; } }
+        let mut x = Vec::new();
+        bytes_field(1, b"x", &mut x);
+        varint_field(3, 1, &mut x);
+        varint_field(4, 1, &mut x);
+        varint_field(5, 5, &mut x);
+        let mut group = Vec::new();
+        bytes_field(1, b"G", &mut group);
+        bytes_field(2, &x, &mut group);
+        let mut g = Vec::new();
+        bytes_field(1, b"g", &mut g);
+        varint_field(3, 1, &mut g);
+        varint_field(4, 1, &mut g);
+        varint_field(5, 10, &mut g); // TYPE_GROUP
+        bytes_field(6, b".p.M.G", &mut g);
+        let mut m = Vec::new();
+        bytes_field(1, b"M", &mut m);
+        bytes_field(2, &g, &mut m);
+        bytes_field(3, &group, &mut m);
+        let mut file = Vec::new();
+        bytes_field(1, b"m.proto", &mut file);
+        bytes_field(2, b"p", &mut file);
+        bytes_field(4, &m, &mut file);
+        let mut set = Vec::new();
+        bytes_field(1, &file, &mut set);
+
+        let files = vec![("set.pb", set.as_slice())];
+        let config = ProtobufDecoding {
+            descriptor_sets: vec!["set.pb".into()],
+            topics: vec![rule("t", "p.M")],
+            ..Default::default()
+        };
+        let local = LocalProtobuf::load(&config, &mut reader(&files)).unwrap();
+        let (value, label) = decoded(&local, "t", RecordPart::Value, &[0x0b, 0x08, 0x2a, 0x0c]);
+        assert_eq!(value, json!({"g": {"x": 42}}));
+        assert_eq!(label, "PROTOBUF p.M (local)");
+    }
 }

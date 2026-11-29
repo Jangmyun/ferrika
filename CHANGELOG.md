@@ -53,6 +53,13 @@ Changed:
 - The Schema Registry Protobuf decoder refuses field number 0 (not valid
   Protobuf) and falls back to field numbers or text, instead of showing a
   field `"0"`.
+- Protobuf decoding (Schema Registry, local types and the field-number
+  view) reads proto2 groups (wire types 3 and 4, `group` in `.proto` files
+  and `TYPE_GROUP` in descriptor sets) instead of failing the whole record,
+  shows a map entry without a value as the value type's default (`{}`, `""`,
+  `0`, the zero enum name) instead of `null`, reads `sint32` over 32 bits,
+  writes NaN and infinities as `"NaN"`, `"Infinity"` and `"-Infinity"`, and
+  shows the first name of an aliased enum value (`allow_alias`).
 
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 

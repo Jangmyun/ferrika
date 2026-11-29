@@ -39,6 +39,7 @@ const FIELD_TYPE_NAME: u64 = 6;
 const FIELD_ONEOF_INDEX: u64 = 9;
 const FIELD_PROTO3_OPTIONAL: u64 = 17;
 const LABEL_REPEATED: u64 = 3;
+const TYPE_GROUP: u64 = 10;
 const TYPE_MESSAGE: u64 = 11;
 const TYPE_ENUM: u64 = 14;
 const ENUM_NAME: u64 = 1;
@@ -52,7 +53,7 @@ fn fields(bytes: &[u8]) -> KafkaResult<Vec<(u64, Raw<'_>)>> {
     let mut pos = 0;
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
-        let raw = read_field(bytes, &mut pos, (tag & 7) as u8)?;
+        let raw = read_field(bytes, &mut pos, tag)?;
         out.push((tag >> 3, raw));
     }
     Ok(out)
@@ -177,7 +178,7 @@ fn raw_field(bytes: &[u8]) -> KafkaResult<RawField> {
 /// qualified `.pkg.Type` of a message or enum.
 fn type_text(field: &RawField) -> String {
     match field.ty {
-        TYPE_MESSAGE | TYPE_ENUM => field.type_name.clone(),
+        TYPE_GROUP | TYPE_MESSAGE | TYPE_ENUM => field.type_name.clone(),
         ty => scalar_name(ty).unwrap_or_default().to_string(),
     }
 }
@@ -270,6 +271,7 @@ impl Builder {
                 map_types: entry.cloned(),
                 ty: FieldType::Unknown,
                 oneof,
+                group: field.ty == TYPE_GROUP,
             });
         }
         Ok(Some(index))
@@ -291,7 +293,8 @@ impl Builder {
                             _ => {}
                         }
                     }
-                    values.insert(value_number, value_name);
+                    // With `allow_alias`, the first name is the one shown.
+                    values.entry(value_number).or_insert(value_name);
                 }
                 _ => {}
             }

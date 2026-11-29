@@ -121,7 +121,7 @@ fn seconds_nanos(bytes: &[u8]) -> KafkaResult<(i64, i32)> {
     let mut pos = 0;
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
-        let raw = read_field(bytes, &mut pos, (tag & 7) as u8)?;
+        let raw = read_field(bytes, &mut pos, tag)?;
         match (tag >> 3, raw) {
             (1, Raw::Varint(v)) => seconds = v as i64,
             (2, Raw::Varint(v)) => nanos = v as i32,
@@ -189,6 +189,9 @@ struct FieldDef {
     ty: FieldType,
     /// The `oneof` the field belongs to.
     oneof: Option<String>,
+    /// A proto2 group: the message is written between start- and end-group
+    /// tags instead of length-prefixed.
+    group: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -447,7 +450,8 @@ impl Parser {
                         self.next();
                         if let Some(Token::Number(n)) = self.next() {
                             if let Some(n) = parse_int(&n) {
-                                values.insert(n, value_name);
+                                // With `allow_alias`, the first name is the one shown.
+                                values.entry(n).or_insert(value_name);
                             }
                         }
                         self.skip_options();
@@ -525,8 +529,17 @@ impl Parser {
                             field.oneof.get_or_insert_with(|| name.clone());
                         }
                     }
-                    "option" | "reserved" | "extensions" | "extend" | "group" => {
-                        self.skip_statement()
+                    "option" | "reserved" | "extensions" | "extend" => self.skip_statement(),
+                    // A group in a `oneof` has no label.
+                    "group" => {
+                        self.next();
+                        self.parse_group(index, full_name, false)?;
+                    }
+                    "repeated" | "optional" | "required" if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(w)) if w == "group") =>
+                    {
+                        self.next();
+                        self.next();
+                        self.parse_group(index, full_name, word == "repeated")?;
                     }
                     _ => {
                         let field = self.parse_field()?;
@@ -535,6 +548,47 @@ impl Parser {
                 },
                 Some(_) => self.skip_statement(),
             }
+        }
+    }
+
+    /// A proto2 group after its `group` keyword (`group Result = 1 { ... }`):
+    /// a nested message `Result` and a field `result` of that type.
+    fn parse_group(&mut self, index: usize, scope: &str, repeated: bool) -> KafkaResult<()> {
+        let name = self.ident()?;
+        self.expect_sym('=')?;
+        let number = self.field_number()?;
+        self.skip_options();
+        self.expect_sym('{')?;
+        let full_name = join(scope, &name);
+        let nested = self.schema.messages.len();
+        self.schema.messages.push(MessageDef {
+            qualified: String::new(),
+            full_name: full_name.clone(),
+            fields: Vec::new(),
+            nested: Vec::new(),
+        });
+        self.parse_message_body(nested, &full_name)?;
+        let message = &mut self.schema.messages[index];
+        message.nested.push(nested);
+        message.fields.push(FieldDef {
+            name: name.to_ascii_lowercase(),
+            number,
+            repeated,
+            type_name: name,
+            map_types: None,
+            ty: FieldType::Unknown,
+            oneof: None,
+            group: true,
+        });
+        Ok(())
+    }
+
+    fn field_number(&mut self) -> KafkaResult<u64> {
+        match self.next() {
+            Some(Token::Number(n)) => parse_int(&n)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| err(format!("bad field number {n}"))),
+            other => Err(err(format!("expected a field number, found {other:?}"))),
         }
     }
 
@@ -556,12 +610,7 @@ impl Parser {
         }
         let name = self.ident()?;
         self.expect_sym('=')?;
-        let number = match self.next() {
-            Some(Token::Number(n)) => parse_int(&n)
-                .and_then(|n| u64::try_from(n).ok())
-                .ok_or_else(|| err(format!("bad field number {n}")))?,
-            other => return Err(err(format!("expected a field number, found {other:?}"))),
-        };
+        let number = self.field_number()?;
         self.skip_options();
         self.expect_sym(';')?;
         Ok(FieldDef {
@@ -572,6 +621,7 @@ impl Parser {
             map_types,
             ty: FieldType::Unknown,
             oneof: None,
+            group: false,
         })
     }
 }
@@ -841,17 +891,17 @@ impl ProtoSchema {
         let mut pos = 0;
         while pos < bytes.len() {
             let key = read_varint(bytes, &mut pos)?;
-            let (number, wire) = (key >> 3, (key & 7) as u8);
+            let number = key >> 3;
             if number == 0 {
                 // Not valid protobuf: these bytes are not this message.
                 return Err(err("field number 0"));
             }
-            let raw = read_field(bytes, &mut pos, wire)?;
+            let raw = read_field(bytes, &mut pos, key)?;
             let Some(field) = def.fields.iter().find(|f| f.number == number) else {
                 let value = match raw {
                     Raw::Varint(v) | Raw::Fixed64(v) => Value::from(v),
                     Raw::Fixed32(v) => Value::from(v),
-                    Raw::Bytes(b) => crate::codec::protobuf::decode_raw(b)
+                    Raw::Bytes(b) | Raw::Group(b) => crate::codec::protobuf::decode_raw(b)
                         .unwrap_or_else(|_| Value::String(hex(b))),
                 };
                 // A field from a newer schema may be repeated: collect every
@@ -919,7 +969,7 @@ impl ProtoSchema {
         let mut pos = 0;
         while pos < bytes.len() {
             let tag = read_varint(bytes, &mut pos)?;
-            let raw = read_field(bytes, &mut pos, (tag & 7) as u8)?;
+            let raw = read_field(bytes, &mut pos, tag)?;
             match tag >> 3 {
                 1 => key = Some(self.typed_value(&FieldType::Scalar(key_type), raw, depth)?),
                 2 => value = Some(self.typed_value(value_type, raw, depth)?),
@@ -936,7 +986,34 @@ impl ProtoSchema {
                 _ => "0".to_string(),
             },
         };
-        Ok((key, value.unwrap_or(Value::Null)))
+        // A missing value is the value type's default.
+        let value = match value {
+            Some(value) => value,
+            None => self.default_value(value_type),
+        };
+        Ok((key, value))
+    }
+
+    /// The value a field of type `ty` has when it is not on the wire.
+    fn default_value(&self, ty: &FieldType) -> Value {
+        match ty {
+            FieldType::Scalar(Scalar::String | Scalar::Bytes) => Value::String(String::new()),
+            FieldType::Scalar(Scalar::Bool) => Value::Bool(false),
+            FieldType::Scalar(Scalar::Float | Scalar::Double) => float(0.0),
+            FieldType::Scalar(_) => Value::from(0),
+            FieldType::Enum(e) => self.enum_value(e, 0),
+            FieldType::WellKnown(WellKnown::Wrapper(s)) => {
+                self.default_value(&FieldType::Scalar(*s))
+            }
+            FieldType::WellKnown(WellKnown::Timestamp) => {
+                timestamp_text(0, 0).map_or(Value::Null, Value::String)
+            }
+            FieldType::WellKnown(WellKnown::Duration) => Value::String(duration_text(0, 0)),
+            FieldType::Message(_) | FieldType::WellKnown(WellKnown::Empty) => {
+                Value::Object(Map::new())
+            }
+            FieldType::Map(..) | FieldType::Unknown => Value::Null,
+        }
     }
 
     fn enum_value(&self, name: &str, number: i64) -> Value {
@@ -952,7 +1029,9 @@ impl ProtoSchema {
         Ok(match (ty, raw) {
             (FieldType::Scalar(s), raw) => scalar_value(*s, raw)?,
             (FieldType::Enum(e), Raw::Varint(v)) => self.enum_value(e, v as i64),
-            (FieldType::Message(m), Raw::Bytes(b)) => self.decode_message(*m, b, depth + 1)?,
+            (FieldType::Message(m), Raw::Bytes(b) | Raw::Group(b)) => {
+                self.decode_message(*m, b, depth + 1)?
+            }
             (FieldType::WellKnown(known), Raw::Bytes(b)) => match known {
                 WellKnown::Timestamp => {
                     let (s, n) = seconds_nanos(b)?;
@@ -972,7 +1051,7 @@ impl ProtoSchema {
                     let mut value = None;
                     while pos < b.len() {
                         let tag = read_varint(b, &mut pos)?;
-                        let raw = read_field(b, &mut pos, (tag & 7) as u8)?;
+                        let raw = read_field(b, &mut pos, tag)?;
                         if tag >> 3 == 1 {
                             value = Some(scalar_value(*scalar, raw)?);
                         }
@@ -984,7 +1063,7 @@ impl ProtoSchema {
                     })
                 }
             },
-            (_, Raw::Bytes(b)) => {
+            (_, Raw::Bytes(b) | Raw::Group(b)) => {
                 crate::codec::protobuf::decode_raw(b).unwrap_or_else(|_| Value::String(hex(b)))
             }
             (_, Raw::Varint(v) | Raw::Fixed64(v)) => Value::from(v),
@@ -1231,13 +1310,35 @@ impl ProtoSchema {
                 }
                 (ty, Value::Array(items)) if field.repeated => {
                     for item in items {
-                        self.write_field(out, field.number, ty, item, &field_path, depth)?;
+                        self.write_member(out, field, ty, item, &field_path, depth)?;
                     }
                 }
-                (ty, v) => self.write_field(out, field.number, ty, v, &field_path, depth)?,
+                (ty, v) => self.write_member(out, field, ty, v, &field_path, depth)?,
             }
         }
         Ok(())
+    }
+
+    /// One value of `field`: a group between its start- and end-group
+    /// tags, anything else as [`Self::write_field`] writes it.
+    fn write_member(
+        &self,
+        out: &mut Vec<u8>,
+        field: &FieldDef,
+        ty: &FieldType,
+        value: &Value,
+        path: &str,
+        depth: usize,
+    ) -> KafkaResult<()> {
+        match ty {
+            FieldType::Message(m) if field.group => {
+                write_tag(out, field.number, 3);
+                self.write_message(out, *m, value, path, depth + 1)?;
+                write_tag(out, field.number, 4);
+                Ok(())
+            }
+            _ => self.write_field(out, field.number, ty, value, path, depth),
+        }
     }
 
     fn write_field(
@@ -1434,6 +1535,8 @@ enum Raw<'a> {
     Fixed64(u64),
     Fixed32(u32),
     Bytes(&'a [u8]),
+    /// The body of a group (wire types 3 and 4).
+    Group(&'a [u8]),
 }
 
 fn read_varint(bytes: &[u8], pos: &mut usize) -> KafkaResult<u64> {
@@ -1458,8 +1561,9 @@ fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> KafkaResult<&'a [u8
     Ok(out)
 }
 
-fn read_field<'a>(bytes: &'a [u8], pos: &mut usize, wire: u8) -> KafkaResult<Raw<'a>> {
-    Ok(match wire {
+/// The value of the field whose tag (number and wire type) was just read.
+fn read_field<'a>(bytes: &'a [u8], pos: &mut usize, tag: u64) -> KafkaResult<Raw<'a>> {
+    Ok(match tag & 7 {
         0 => Raw::Varint(read_varint(bytes, pos)?),
         1 => {
             let mut a = [0u8; 8];
@@ -1476,6 +1580,9 @@ fn read_field<'a>(bytes: &'a [u8], pos: &mut usize, wire: u8) -> KafkaResult<Raw
             a.copy_from_slice(take(bytes, pos, 4)?);
             Raw::Fixed32(u32::from_le_bytes(a))
         }
+        // A proto2 group: the fields up to its end-group tag.
+        3 => Raw::Group(crate::codec::protobuf::group_body(bytes, pos, tag >> 3).map_err(err)?),
+        4 => return Err(err("end-group tag without a start")),
         other => return Err(err(format!("unsupported wire type {other}"))),
     })
 }
@@ -1487,7 +1594,10 @@ fn scalar_value(s: Scalar, raw: Raw<'_>) -> KafkaResult<Value> {
         (Scalar::Int64, Raw::Varint(v)) => Value::from(v as i64),
         (Scalar::Uint32, Raw::Varint(v)) => Value::from(v as u32),
         (Scalar::Uint64, Raw::Varint(v)) => Value::from(v),
-        (Scalar::Sint32 | Scalar::Sint64, Raw::Varint(v)) => Value::from(zigzag(v)),
+        // sint32 is zig-zag over 32 bits: the upper bits of a longer varint
+        // are dropped, as protobuf parsers do.
+        (Scalar::Sint32, Raw::Varint(v)) => Value::from(zigzag(u64::from(v as u32))),
+        (Scalar::Sint64, Raw::Varint(v)) => Value::from(zigzag(v)),
         (Scalar::Bool, Raw::Varint(v)) => Value::Bool(v != 0),
         (Scalar::Fixed32, Raw::Fixed32(v)) => Value::from(v),
         (Scalar::Sfixed32, Raw::Fixed32(v)) => Value::from(v as i32),
@@ -1502,8 +1612,23 @@ fn scalar_value(s: Scalar, raw: Raw<'_>) -> KafkaResult<Value> {
     })
 }
 
+/// A float or double; NaN and the infinities as Protobuf JSON writes them.
 fn float(v: f64) -> Value {
-    serde_json::Number::from_f64(v).map_or_else(|| Value::String(v.to_string()), Value::Number)
+    serde_json::Number::from_f64(v).map_or_else(
+        || {
+            Value::String(
+                if v.is_nan() {
+                    "NaN"
+                } else if v > 0.0 {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                }
+                .to_string(),
+            )
+        },
+        Value::Number,
+    )
 }
 
 fn unpack(s: Scalar, bytes: &[u8]) -> KafkaResult<Vec<Value>> {
@@ -1809,5 +1934,116 @@ mod tests {
         let value = schema.decode(&[0], &bytes).unwrap();
         assert_eq!(value["by_id"], json!({"0": "x"}));
         assert_eq!(value["flags"], json!({"false": 5}));
+    }
+
+    #[test]
+    fn proto2_groups_decode_and_encode_and_unknown_groups_are_kept() {
+        let schema = ProtoSchema::parse(
+            r#"syntax = "proto2";
+            message M {
+              optional int32 id = 1;
+              repeated group Item = 2 { optional string sku = 1; optional int32 qty = 2; }
+              oneof pick { group Choice = 4 { optional bool yes = 1; } }
+            }"#,
+        )
+        .unwrap();
+        let bytes = [
+            0x08, 0x07, // id: 7
+            0x13, 0x0a, 0x01, b'a', 0x10, 0x02, 0x14, // item { sku: "a", qty: 2 }
+            0x13, 0x0a, 0x01, b'b', 0x14, // item { sku: "b" }
+            0x23, 0x08, 0x01, 0x24, // choice { yes: true }
+            0x2b, 0x08, 0x09, 0x2c, // unknown group 5 { 1: 9 }
+        ];
+        let value = schema.decode(&[0], &bytes).unwrap();
+        assert_eq!(
+            value,
+            json!({"id": 7, "item": [{"sku": "a", "qty": 2}, {"sku": "b"}],
+                   "choice": {"yes": true}, "5": {"1": 9}})
+        );
+        // The group's message is the first nested type, as protoc numbers it.
+        assert_eq!(schema.message_name(&[0, 0]).as_deref(), Some("M.Item"));
+        // Encoding writes groups back with start and end tags.
+        let encoded = schema
+            .encode_first(&json!({"id": 7, "item": [{"sku": "a", "qty": 2}]}))
+            .unwrap();
+        assert_eq!(&encoded[1..], &bytes[..9]);
+        // A group that is not closed is an error, not a hang or a panic.
+        assert!(schema.decode(&[0], &[0x13, 0x0a, 0x01, b'a']).is_err());
+        assert!(schema.decode(&[0], &[0x14]).is_err());
+    }
+
+    #[test]
+    fn scalar_edge_cases_follow_the_protobuf_spec() {
+        let schema = ProtoSchema::parse(
+            r#"syntax = "proto2";
+            message M {
+              optional sint32 s32 = 1;
+              optional sint64 s64 = 2;
+              optional float f = 3;
+              optional double d = 4;
+              repeated int32 unpacked = 5;
+              repeated sint32 packed = 6 [packed = true];
+              optional sfixed32 sf32 = 7;
+              optional sfixed64 sf64 = 8;
+              optional E e = 9;
+              enum E { option allow_alias = true; A = 0; FIRST = 1; ALIAS = 1; }
+            }"#,
+        )
+        .unwrap();
+        let mut bytes = vec![0x08];
+        // sint32 -1 (zig-zag 1) written with extra upper bits set.
+        bytes.extend_from_slice(&[0x81, 0x80, 0x80, 0x80, 0x10]);
+        bytes.extend_from_slice(&[0x10, 0x03]); // s64: -2
+        bytes.push(0x1d);
+        bytes.extend_from_slice(&f32::NAN.to_le_bytes());
+        bytes.push(0x21);
+        bytes.extend_from_slice(&f64::NEG_INFINITY.to_le_bytes());
+        bytes.extend_from_slice(&[0x28, 0x01, 0x28, 0x02]); // unpacked 1, 2
+        bytes.extend_from_slice(&[0x32, 0x02, 0x01, 0x04]); // packed -1, 2
+        bytes.push(0x3d);
+        bytes.extend_from_slice(&(-5i32).to_le_bytes());
+        bytes.push(0x41);
+        bytes.extend_from_slice(&(-6i64).to_le_bytes());
+        bytes.extend_from_slice(&[0x48, 0x01]); // e: 1
+        let value = schema.decode(&[0], &bytes).unwrap();
+        assert_eq!(
+            value,
+            json!({"s32": -1, "s64": -2, "f": "NaN", "d": "-Infinity",
+                   "unpacked": [1, 2], "packed": [-1, 2], "sf32": -5, "sf64": -6,
+                   "e": "FIRST"})
+        );
+        // Packed encoding of the unpacked field, and an unknown enum number.
+        let value = schema
+            .decode(&[0], &[0x2a, 0x02, 0x03, 0x04, 0x48, 0x07])
+            .unwrap();
+        assert_eq!(value, json!({"unpacked": [3, 4], "e": 7}));
+    }
+
+    #[test]
+    fn map_entry_without_value_uses_value_type_default() {
+        let schema = ProtoSchema::parse(
+            r#"syntax = "proto3";
+            message M {
+              map<string, Inner> inner = 1;
+              map<string, string> text = 2;
+              map<string, E> e = 3;
+              map<string, int64> n = 4;
+            }
+            message Inner { int32 x = 1; }
+            enum E { ZERO = 0; ONE = 1; }"#,
+        )
+        .unwrap();
+        // Each entry has only the key "k".
+        let bytes = [
+            0x0a, 0x03, 0x0a, 0x01, b'k', //
+            0x12, 0x03, 0x0a, 0x01, b'k', //
+            0x1a, 0x03, 0x0a, 0x01, b'k', //
+            0x22, 0x03, 0x0a, 0x01, b'k',
+        ];
+        let value = schema.decode(&[0], &bytes).unwrap();
+        assert_eq!(
+            value,
+            json!({"inner": {"k": {}}, "text": {"k": ""}, "e": {"k": "ZERO"}, "n": {"k": 0}})
+        );
     }
 }
