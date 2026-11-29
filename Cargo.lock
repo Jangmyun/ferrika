@@ -1083,6 +1083,7 @@ version = "0.2.0"
 dependencies = [
  "jiff",
  "keyring",
+ "p12-keystore",
  "rdkafka",
  "regex",
  "ring",
@@ -1094,6 +1095,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]

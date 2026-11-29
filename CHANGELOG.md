@@ -9,6 +9,49 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Java keystores (JKS and PKCS#12) in cluster profiles
+
+Added:
+
+- Cluster profiles take the truststore and keystore files Java clients use,
+  in JKS or PKCS#12 format, in place of PEM files:
+  `ferrika profile add --ssl-truststore-location PATH
+  --ssl-keystore-location PATH` with `--ssl-truststore-password[-stdin]`,
+  `--ssl-keystore-password[-stdin]` and `--ssl-key-password[-stdin]` (the
+  JKS key entry's password when it differs from the keystore password; also
+  the PEM key's passphrase, which no flag set before). Ferrika reads the
+  stores itself (the format is detected from the file), checks their
+  integrity with the password and decrypts the key in memory; librdkafka
+  gets the certificates and key as `ssl.ca.pem`, `ssl.certificate.pem` and
+  `ssl.key.pem`, the native admin requests as rustls certificates. Nothing is
+  written to disk. PKCS#12 files from keytool (PBES2/AES) and older ones
+  (3DES, RC2-40) work; JCEKS does not.
+- The truststore and keystore passwords are profile secrets: kept in the OS
+  credential store, masked by `profile show`, and carried over by
+  `profile add` while the store file stays the same.
+- `profile show` (and `profile add`) read the stores and list each entry:
+  alias, private key or trusted certificate, subject, expiry (marked when
+  expired), or why the store cannot be used, without passwords. `-f json`
+  has them under `java_stores`.
+- `profile import` takes `ssl.truststore.location/password` and
+  `ssl.keystore.location/password` from a Java client `.properties` file
+  instead of noting that it skipped them (`ssl.*.type=PEM` and other types
+  are still noted and skipped).
+- Library: `ferrika_core::kafka::keystore` (`JavaStore`, `StoreEntry`,
+  `KeyEntry`, `StoreFormat`), `KafkaClientConfig::java_store_tls`,
+  `KafkaClientConfig::uses_java_stores`, `SecurityProtocol::uses_tls`.
+
+Changed:
+
+- Library (breaking for struct literals without `..`): new public fields
+  `ssl_truststore_location`, `ssl_truststore_password`,
+  `ssl_keystore_location` and `ssl_keystore_password` on `KafkaClientConfig`
+  and `ClusterProfile`. `profiles.json` stays compatible both ways: the keys
+  are written only when set.
+- A truststore together with `ssl_ca_location`, or a keystore together with
+  `ssl_certificate_location`/`ssl_key_location`, is refused as a
+  configuration error.
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:

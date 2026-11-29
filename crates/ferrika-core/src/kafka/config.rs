@@ -5,6 +5,7 @@ use rdkafka::ClientConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KafkaError, KafkaResult};
+use crate::kafka::keystore::{self, JavaStore, KeyEntry};
 
 /// Initial `reconnect.backoff.ms` of every client (librdkafka's default: 100).
 const RECONNECT_BACKOFF_MS: &str = "10";
@@ -28,6 +29,11 @@ impl SecurityProtocol {
             Self::SaslPlaintext => "sasl_plaintext",
             Self::SaslSsl => "sasl_ssl",
         }
+    }
+
+    /// Whether broker connections use TLS (`ssl`, `sasl_ssl`).
+    pub fn uses_tls(&self) -> bool {
+        matches!(self, Self::Ssl | Self::SaslSsl)
     }
 }
 
@@ -229,6 +235,24 @@ impl std::str::FromStr for Partitioner {
     }
 }
 
+/// Broker TLS material read from Java stores
+/// ([`KafkaClientConfig::java_store_tls`]).
+#[derive(Debug, Clone, Default)]
+pub struct JavaStoreTls {
+    /// The truststore's certificates (DER), when a truststore is set.
+    pub trusted: Option<Vec<Vec<u8>>>,
+    /// The keystore's client certificate chain and key, when a keystore is set.
+    pub client: Option<KeyEntry>,
+}
+
+/// The message of a config error without the variant's prefix.
+fn config_text(e: &KafkaError) -> String {
+    match e {
+        KafkaError::Config(msg) => msg.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// Comprehensive Kafka client configuration for Admin, Producer, and Consumer.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct KafkaClientConfig {
@@ -252,8 +276,24 @@ pub struct KafkaClientConfig {
     pub ssl_certificate_location: Option<String>,
     /// Path to client's private key.
     pub ssl_key_location: Option<String>,
-    /// Password for client's private key.
+    /// Password for client's private key: of the PEM key file, or of the
+    /// private key entry in a JKS keystore (the keystore password when unset).
     pub ssl_key_password: Option<String>,
+    /// Java truststore (JKS or PKCS#12) with the CA certificates that sign
+    /// the brokers' certificates; in place of `ssl_ca_location`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_truststore_location: Option<String>,
+    /// Password of the truststore (a JKS truststore can do without).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_truststore_password: Option<String>,
+    /// Java keystore (JKS or PKCS#12) with the client certificate and key
+    /// for mutual TLS; in place of `ssl_certificate_location` and
+    /// `ssl_key_location`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_keystore_location: Option<String>,
+    /// Password of the keystore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_keystore_password: Option<String>,
     /// Request timeout for broker requests.
     pub request_timeout: Duration,
     /// Refuse operations that change the cluster (from a read-only profile).
@@ -327,6 +367,16 @@ impl std::fmt::Debug for KafkaClientConfig {
             .field("ssl_certificate_location", &self.ssl_certificate_location)
             .field("ssl_key_location", &self.ssl_key_location)
             .field("ssl_key_password", &redact(&self.ssl_key_password))
+            .field("ssl_truststore_location", &self.ssl_truststore_location)
+            .field(
+                "ssl_truststore_password",
+                &redact(&self.ssl_truststore_password),
+            )
+            .field("ssl_keystore_location", &self.ssl_keystore_location)
+            .field(
+                "ssl_keystore_password",
+                &redact(&self.ssl_keystore_password),
+            )
             .field("request_timeout", &self.request_timeout)
             .field("read_only", &self.read_only)
             .field("schema_registry_url", &mask(&self.schema_registry_url))
@@ -365,6 +415,10 @@ impl KafkaClientConfig {
             ssl_certificate_location: None,
             ssl_key_location: None,
             ssl_key_password: None,
+            ssl_truststore_location: None,
+            ssl_truststore_password: None,
+            ssl_keystore_location: None,
+            ssl_keystore_password: None,
             request_timeout: Duration::from_secs(30),
             read_only: false,
             schema_registry_url: None,
@@ -503,6 +557,18 @@ impl KafkaClientConfig {
         if self.bootstrap_servers.trim().is_empty() {
             return Err(KafkaError::config("bootstrap_servers must not be empty"));
         }
+        if self.ssl_truststore_location.is_some() && self.ssl_ca_location.is_some() {
+            return Err(KafkaError::config(
+                "ssl_truststore_location and ssl_ca_location both set the trusted CA; keep one",
+            ));
+        }
+        if self.ssl_keystore_location.is_some()
+            && (self.ssl_certificate_location.is_some() || self.ssl_key_location.is_some())
+        {
+            return Err(KafkaError::config(
+                "ssl_keystore_location replaces ssl_certificate_location and ssl_key_location; keep one",
+            ));
+        }
 
         match self.security_protocol {
             SecurityProtocol::SaslPlaintext | SecurityProtocol::SaslSsl => {
@@ -537,6 +603,45 @@ impl KafkaClientConfig {
             self.security_protocol,
             SecurityProtocol::SaslPlaintext | SecurityProtocol::SaslSsl
         ) && self.sasl_mechanism == Some(SaslMechanism::Oauthbearer)
+    }
+
+    /// Whether a Java truststore or keystore is set.
+    pub fn uses_java_stores(&self) -> bool {
+        self.ssl_truststore_location.is_some() || self.ssl_keystore_location.is_some()
+    }
+
+    /// Reads the Java truststore and keystore, when set: the trusted CA
+    /// certificates and the client's certificate chain and key, decrypted
+    /// in memory. Errors name the file, never a password.
+    pub fn java_store_tls(&self) -> KafkaResult<JavaStoreTls> {
+        let trusted = match &self.ssl_truststore_location {
+            Some(path) => {
+                let store = JavaStore::read(path, self.ssl_truststore_password.as_deref(), None)?;
+                if store.trusted.is_empty() {
+                    return Err(KafkaError::config(format!(
+                        "Truststore '{path}' holds no trusted certificate (import the CA with \
+                         `keytool -importcert`)"
+                    )));
+                }
+                Some(store.trusted.into_iter().map(|c| c.der).collect())
+            }
+            None => None,
+        };
+        let client = match &self.ssl_keystore_location {
+            Some(path) => {
+                let store = JavaStore::read(
+                    path,
+                    self.ssl_keystore_password.as_deref(),
+                    self.ssl_key_password.as_deref(),
+                )?;
+                let key = store.single_key().map_err(|e| {
+                    KafkaError::config(format!("Keystore '{path}': {}", config_text(&e)))
+                })?;
+                Some(key.clone())
+            }
+            None => None,
+        };
+        Ok(JavaStoreTls { trusted, client })
     }
 
     /// The OAUTHBEARER settings each token source needs.
@@ -620,8 +725,27 @@ impl KafkaClientConfig {
             config.set("ssl.key.location", key);
         }
 
-        if let Some(ref key_pw) = self.ssl_key_password {
+        // With a keystore the key password belongs to its JKS entry; the
+        // key reaches librdkafka decrypted.
+        if let (Some(key_pw), None) = (&self.ssl_key_password, &self.ssl_keystore_location) {
             config.set("ssl.key.password", key_pw);
+        }
+
+        // librdkafka reads neither JKS files nor PKCS#12 truststores: the
+        // stores are read here and handed over as PEM text in memory.
+        if self.security_protocol.uses_tls() && self.uses_java_stores() {
+            let stores = self.java_store_tls()?;
+            if let Some(trusted) = &stores.trusted {
+                let bundle: String = trusted
+                    .iter()
+                    .map(|der| keystore::pem_block("CERTIFICATE", der))
+                    .collect();
+                config.set("ssl.ca.pem", bundle);
+            }
+            if let Some(client) = &stores.client {
+                config.set("ssl.certificate.pem", client.chain_pem());
+                config.set("ssl.key.pem", client.private_key_pem());
+            }
         }
 
         config.set(
@@ -868,6 +992,100 @@ mod tests {
             let err = result.unwrap_err().to_string();
             assert!(err.contains("--features ssl"), "{err}");
         }
+    }
+
+    /// A fixture under `testdata/keystores`, as a path string.
+    fn fixture(name: &str) -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/keystores")
+            .join(name)
+            .display()
+            .to_string()
+    }
+
+    fn java_store_config() -> KafkaClientConfig {
+        let mut c = KafkaClientConfig::new("b:9093");
+        c.security_protocol = SecurityProtocol::Ssl;
+        c.ssl_truststore_location = Some(fixture("truststore.jks"));
+        c.ssl_truststore_password = Some("trust-secret".into());
+        c.ssl_keystore_location = Some(fixture("keystore.jks"));
+        c.ssl_keystore_password = Some("store-secret".into());
+        c.ssl_key_password = Some("key-secret".into());
+        c
+    }
+
+    #[test]
+    fn java_stores_reach_librdkafka_as_pem() {
+        let c = java_store_config();
+        let rd = c.to_rdkafka_config().unwrap();
+        let ca = rd.get("ssl.ca.pem").unwrap();
+        assert!(ca.starts_with("-----BEGIN CERTIFICATE-----"), "{ca}");
+        assert_eq!(ca.matches("BEGIN CERTIFICATE").count(), 1);
+        let chain = rd.get("ssl.certificate.pem").unwrap();
+        assert_eq!(chain.matches("BEGIN CERTIFICATE").count(), 2);
+        assert!(rd
+            .get("ssl.key.pem")
+            .unwrap()
+            .starts_with("-----BEGIN PRIVATE KEY-----"));
+        // The JKS key password is used here, not passed on.
+        assert_eq!(rd.get("ssl.key.password"), None);
+        assert_eq!(rd.get("ssl.ca.location"), None);
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("-secret"), "{shown}");
+        assert!(shown.contains("keystore.jks"), "{shown}");
+
+        // Same material from the PKCS#12 stores.
+        let mut p12 = c.clone();
+        p12.ssl_truststore_location = Some(fixture("truststore.p12"));
+        p12.ssl_keystore_location = Some(fixture("keystore.p12"));
+        p12.ssl_key_password = None;
+        let rd12 = p12.to_rdkafka_config().unwrap();
+        assert_eq!(rd12.get("ssl.ca.pem"), rd.get("ssl.ca.pem"));
+        assert_eq!(
+            rd12.get("ssl.certificate.pem"),
+            rd.get("ssl.certificate.pem")
+        );
+        assert_eq!(rd12.get("ssl.key.pem"), rd.get("ssl.key.pem"));
+
+        // Plaintext connections leave the stores unread.
+        let mut plain = c.clone();
+        plain.security_protocol = SecurityProtocol::Plaintext;
+        plain.ssl_keystore_password = Some("wrong".into());
+        assert_eq!(plain.to_rdkafka_config().unwrap().get("ssl.key.pem"), None);
+    }
+
+    #[test]
+    fn java_store_errors_and_conflicts() {
+        let mut c = java_store_config();
+        c.ssl_keystore_password = Some("wrong-store-pw".into());
+        let err = c.to_rdkafka_config().unwrap_err().to_string();
+        assert!(
+            err.contains("keystore.jks") && err.contains("password"),
+            "{err}"
+        );
+        assert!(!err.contains("wrong-store-pw"), "{err}");
+
+        // A keystore without a key cannot authenticate the client.
+        let mut c = java_store_config();
+        c.ssl_keystore_location = Some(fixture("truststore.p12"));
+        c.ssl_keystore_password = Some("trust-secret".into());
+        let err = c.java_store_tls().unwrap_err().to_string();
+        assert!(err.contains("no private key"), "{err}");
+
+        let mut c = java_store_config();
+        c.ssl_ca_location = Some("ca.pem".into());
+        assert!(c.validate().unwrap_err().to_string().contains("keep one"));
+        let mut c = java_store_config();
+        c.ssl_key_location = Some("client.key".into());
+        assert!(c.validate().unwrap_err().to_string().contains("keep one"));
+
+        // A PEM key keeps its password for librdkafka.
+        let mut c = KafkaClientConfig::new("b:9093");
+        c.ssl_key_password = Some("pem-pw".into());
+        assert_eq!(
+            c.to_rdkafka_config().unwrap().get("ssl.key.password"),
+            Some("pem-pw")
+        );
     }
 
     #[test]
