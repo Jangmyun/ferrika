@@ -1,4 +1,5 @@
 use std::sync::{Arc, LazyLock, RwLock};
+use std::time::SystemTime;
 
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
@@ -688,23 +689,61 @@ pub fn mask_json_value_with(
 /// detection: the company policy's `mask_rules` once installed (none by
 /// default). Read on each call; the `*_with` functions take rules
 /// explicitly instead.
-static INSTALLED_RULES: LazyLock<RwLock<Arc<MaskRules>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(MaskRules::default())));
+static INSTALLED_RULES: LazyLock<RwLock<InstalledRules>> =
+    LazyLock::new(|| RwLock::new(InstalledRules::default()));
+
+/// What [`install_rules_until`] installed.
+#[derive(Default)]
+struct InstalledRules {
+    rules: Arc<MaskRules>,
+    /// From this time on `without_keep` applies instead of `rules`.
+    keep_until: Option<SystemTime>,
+    without_keep: Arc<MaskRules>,
+}
 
 /// Makes `rules` the custom masking rules of this process (the policy's
 /// `mask_rules`, installed where the policy is loaded).
 pub fn install_rules(rules: Arc<MaskRules>) {
+    install_rules_until(rules, None);
+}
+
+/// [`install_rules`], with the `keep` rules in force only until
+/// `keep_until`: from then on the other rules apply alone (a policy with
+/// `on_expiry: strictest` that expires while the process runs masks more,
+/// never less). Checked on every masking call, so a long-running process
+/// switches without a restart.
+pub fn install_rules_until(rules: Arc<MaskRules>, keep_until: Option<SystemTime>) {
+    let without_keep = if keep_until.is_some() && rules.has_keep() {
+        Arc::new(rules.without_keep())
+    } else {
+        Arc::clone(&rules)
+    };
+    let installed = InstalledRules {
+        rules,
+        keep_until,
+        without_keep,
+    };
+    // A poisoned lock still holds a complete value (it is only ever
+    // replaced whole), so it is used rather than dropped.
     match INSTALLED_RULES.write() {
-        Ok(mut guard) => *guard = rules,
-        Err(poisoned) => *poisoned.into_inner() = rules,
+        Ok(mut guard) => *guard = installed,
+        Err(poisoned) => *poisoned.into_inner() = installed,
     }
 }
 
-/// The custom masking rules of this process.
+/// The custom masking rules of this process now.
 pub fn installed_rules() -> Arc<MaskRules> {
+    installed_rules_at(SystemTime::now())
+}
+
+fn installed_rules_at(now: SystemTime) -> Arc<MaskRules> {
+    let pick = |installed: &InstalledRules| match installed.keep_until {
+        Some(until) if now >= until => Arc::clone(&installed.without_keep),
+        _ => Arc::clone(&installed.rules),
+    };
     match INSTALLED_RULES.read() {
-        Ok(guard) => Arc::clone(&guard),
-        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        Ok(guard) => pick(&guard),
+        Err(poisoned) => pick(&poisoned.into_inner()),
     }
 }
 
@@ -720,6 +759,9 @@ struct Walk<'r, 'h> {
     active: Vec<usize>,
     /// Set for a header value: hits are located at `header:<name>`.
     header: Option<String>,
+    /// False below a `keep` rule: the built-in detection is off there (the
+    /// other custom rules still apply).
+    builtin: bool,
     hits: Option<&'h mut Vec<RuleHit>>,
 }
 
@@ -732,6 +774,7 @@ impl<'r, 'h> Walk<'r, 'h> {
             path: Vec::new(),
             active: rules.pattern_rules_anywhere().collect(),
             header: None,
+            builtin: true,
             hits,
         }
     }
@@ -751,6 +794,7 @@ impl<'r, 'h> Walk<'r, 'h> {
             path: Vec::new(),
             active,
             header: Some(name.to_string()),
+            builtin: true,
             hits,
         }
     }
@@ -798,33 +842,68 @@ impl<'r, 'h> Walk<'r, 'h> {
         current
     }
 
-    /// Free text: the active pattern rules, then the built-in detection.
+    /// Free text: the active pattern rules, then the built-in detection
+    /// (unless a `keep` rule turned it off here).
     fn text(&mut self, text: &str, strategy: MaskStrategy) -> String {
+        if !self.builtin {
+            return self.patterns(text);
+        }
         if self.active.is_empty() {
             return mask_text_builtin(text, strategy);
         }
         mask_text_builtin(&self.patterns(text), strategy)
     }
 
-    /// Applies the first field rule without a pattern that matches the
-    /// current path, if any. `Some(false)` means the field is removed;
-    /// `Some(true)` that the value is final (no other rule and no built-in
-    /// detection below it); `None` that no such rule matches.
-    fn whole_value(&mut self, value: &mut Value) -> Option<bool> {
-        let rule = self.rules.whole_value_rule(&self.path)?;
-        let action = self.rules.action(rule)?.clone();
+    fn record_hit(&mut self, rule: usize, value: &Value) {
         if self.hits.is_some() {
-            let original = match &*value {
+            let original = match value {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
             self.hit(rule, &original);
         }
+    }
+
+    /// Applies the first field rule without a pattern, other than `keep`,
+    /// that matches the current path, if any. `Some(false)` means the field
+    /// is removed; `Some(true)` that the value is final (no other rule and
+    /// no built-in detection below it; object keys inside it still get the
+    /// built-in key masking); `None` that no such rule matches.
+    fn whole_value(&mut self, value: &mut Value, strategy: MaskStrategy) -> Option<bool> {
+        let rule = self.rules.whole_value_rule(&self.path)?;
+        let action = self.rules.action(rule)?.clone();
+        self.record_hit(rule, value);
         if matches!(action, MaskAction::Remove) && !self.path.is_empty() {
             return Some(false);
         }
         rules::apply_value(&action, value);
+        if self.builtin {
+            mask_keys_builtin(value, strategy);
+        }
         Some(true)
+    }
+
+    /// Whether a `keep` rule matches the current path: the built-in
+    /// detection is then off for the value and everything below it.
+    fn keep(&mut self, value: &Value) -> bool {
+        match self.rules.keep_rule(&self.path) {
+            Some(rule) => {
+                self.record_hit(rule, value);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// An object key: the active pattern rules, then (unless a `keep` rule
+    /// turned it off) the built-in detection.
+    fn key(&mut self, key: &str, strategy: MaskStrategy) -> String {
+        let key = self.patterns(key);
+        if self.builtin {
+            mask_text_builtin(&key, strategy)
+        } else {
+            key
+        }
     }
 
     /// Activates the pattern rules whose field matches the current path.
@@ -859,12 +938,36 @@ fn mask_json_root(value: &mut Value, strategy: MaskStrategy, walk: &mut Walk) {
         mask_json_at(value, strategy, 0, walk);
         return;
     }
-    if walk.whole_value(value).is_some() {
+    if walk.whole_value(value, strategy).is_some() {
         return;
     }
     let saved = walk.enter();
+    let builtin = walk.builtin;
+    if walk.keep(value) {
+        walk.builtin = false;
+    }
     mask_json_at(value, strategy, 0, walk);
+    walk.builtin = builtin;
     walk.leave(saved);
+}
+
+/// The object keys inside `value` through the built-in detection (a value
+/// a custom rule decided keeps its shape, and keys can carry PII).
+fn mask_keys_builtin(value: &mut Value, strategy: MaskStrategy) {
+    match value {
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut val) in entries {
+                mask_keys_builtin(&mut val, strategy);
+                let key = unique_key(mask_text_builtin(&key, strategy), &key, map);
+                map.insert(key, val);
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| mask_keys_builtin(v, strategy)),
+        _ => {}
+    }
 }
 
 /// How many times a JSON document encoded inside a JSON string is unpacked
@@ -883,10 +986,21 @@ fn embedded_json(text: &str) -> Option<Value> {
         .filter(|v| v.is_object() || v.is_array())
 }
 
-/// `key` with PII masked; a masked key that collides with one already in
-/// `map` gets a `#n` suffix so no field is dropped.
-fn masked_key(key: &str, strategy: MaskStrategy, map: &serde_json::Map<String, Value>) -> String {
-    let masked = mask_text_builtin(key, strategy);
+/// `key` with PII masked (the active pattern rules, then the built-in
+/// detection); a masked key that collides with one already in `map` gets a
+/// `#n` suffix so no field is dropped.
+fn masked_key(
+    key: &str,
+    strategy: MaskStrategy,
+    map: &serde_json::Map<String, Value>,
+    walk: &mut Walk,
+) -> String {
+    unique_key(walk.key(key, strategy), key, map)
+}
+
+/// `masked`, with a `#n` suffix when it differs from `key` and collides
+/// with a key already in `map`.
+fn unique_key(masked: String, key: &str, map: &serde_json::Map<String, Value>) -> String {
     if masked == key || !map.contains_key(&masked) {
         return masked;
     }
@@ -905,7 +1019,7 @@ fn mask_json_at(value: &mut Value, strategy: MaskStrategy, depth: usize, walk: &
                     continue;
                 }
                 // Keys can carry PII too (`{"jane@x.com": …}`).
-                let key = masked_key(&key, strategy, map);
+                let key = masked_key(&key, strategy, map, walk);
                 map.insert(key, val);
             }
         }
@@ -950,11 +1064,20 @@ fn mask_json_member(
         return true;
     }
     walk.path.push(key.to_string());
-    let keep = match walk.whole_value(val) {
+    let keep = match walk.whole_value(val, strategy) {
         Some(keep) => keep,
         None => {
             let saved = walk.enter();
-            mask_json_field(key, val, strategy, depth, walk);
+            let builtin = walk.builtin;
+            if walk.keep(val) {
+                walk.builtin = false;
+            }
+            if walk.builtin {
+                mask_json_field(key, val, strategy, depth, walk);
+            } else {
+                mask_json_at(val, strategy, depth, walk);
+            }
+            walk.builtin = builtin;
             walk.leave(saved);
             true
         }
@@ -1259,6 +1382,10 @@ fn mask_header_in(name: &str, value: &[u8], strategy: MaskStrategy, walk: &mut W
     if let Some(rule) = walk.rules.whole_header_rule(name) {
         if let Some(action) = walk.rules.action(rule).cloned() {
             walk.hit(rule, text);
+            if action == MaskAction::Keep {
+                // No built-in detection; the pattern rules still apply.
+                return walk.patterns(text);
+            }
             return rules::apply_text(&action, text);
         }
     }
@@ -1353,7 +1480,7 @@ pub fn scan_json_for_pii(
             for (key, val) in map {
                 // A key can itself be PII (an email as a map key), and the
                 // audit report prints the path: mask it.
-                let shown_key = mask_text_builtin(key, MaskStrategy::Redact);
+                let shown_key = mask_text(key, MaskStrategy::Redact);
                 let next_path = if current_path == "$" {
                     format!("$.{shown_key}")
                 } else {
@@ -2537,6 +2664,95 @@ mod tests {
                 assert!(hits.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn keep_turns_off_only_the_built_in_detection() {
+        // A `keep` before a masking rule for a field below it, or for the
+        // same field, does not cancel that rule; pattern rules still apply
+        // below a `keep`.
+        let rules = MaskRules::compile(&[
+            rule("ok", Some("$.support"), None, MaskAction::Keep),
+            rule("ssn", Some("$.support.ssn"), None, MaskAction::Remove),
+            rule("tok", None, Some("TKN-[0-9]+"), MaskAction::Mask),
+            rule("pub", Some("$.public"), None, MaskAction::Keep),
+            rule("pub2", Some("$.public"), None, MaskAction::Mask),
+        ])
+        .unwrap();
+        let payload = r#"{"support":{"email":"help@corp.com","ssn":"x","note":"TKN-12","TKN-34":1},"public":"abc","email":"kim@corp.com"}"#;
+        let (out, hits) = mask_payload_with(payload, MaskStrategy::Redact, &rules);
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({
+                "support": {"email": "help@corp.com", "note": "***-**", "***-**": 1},
+                "public": "***",
+                "email": "[REDACTED_EMAIL]"
+            })
+        );
+        let mut found = hit_list(&hits);
+        found.sort();
+        assert!(found.contains(&("ok".to_string(), "$.support".to_string())));
+        assert!(found.contains(&("ssn".to_string(), "$.support.ssn".to_string())));
+        assert!(found.contains(&("pub2".to_string(), "$.public".to_string())));
+        assert!(!found.iter().any(|(id, _)| id == "pub"));
+        // Headers: a masking rule beats `keep`; under `keep` patterns apply.
+        let rules = MaskRules::compile(&[
+            rule("hk", Some("header:x-a*"), None, MaskAction::Keep),
+            rule("hm", Some("header:x-ab"), None, MaskAction::Mask),
+            rule("tok", None, Some("TKN-[0-9]+"), MaskAction::Mask),
+        ])
+        .unwrap();
+        let h = |name: &str, value: &str| {
+            mask_header_value_with(name, value.as_bytes(), MaskStrategy::Redact, &rules).0
+        };
+        assert_eq!(h("x-ab", "secret"), "******");
+        assert_eq!(h("x-ac", "kim@corp.com TKN-1"), "kim@corp.com ***-*");
+    }
+
+    #[test]
+    fn keys_get_pattern_rules_and_decided_values_keep_key_masking() {
+        let rules = MaskRules::compile(&[
+            rule("emp", None, Some("EMP[0-9]{4}"), MaskAction::Mask),
+            rule("cust", Some("$.customer"), None, MaskAction::Mask),
+        ])
+        .unwrap();
+        let (out, _) = mask_payload_with(
+            r#"{"EMP1234":"x","customer":{"kim@corp.com":"VIP"}}"#,
+            MaskStrategy::Redact,
+            &rules,
+        );
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"*******": "x", "customer": {"[REDACTED_EMAIL]": "***"}})
+        );
+    }
+
+    #[test]
+    fn keep_rules_stop_at_their_expiry() {
+        let rules = MaskRules::compile(&[
+            rule("ok", Some("$.zqxj_support"), None, MaskAction::Keep),
+            rule("m", Some("$.zqxj_ref"), None, MaskAction::Mask),
+        ])
+        .unwrap();
+        let _guard = INSTALL_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let until = SystemTime::now() + std::time::Duration::from_secs(3600);
+        install_rules_until(Arc::new(rules), Some(until));
+        let before = installed_rules_at(until - std::time::Duration::from_secs(1));
+        let after = installed_rules_at(until);
+        install_rules(Arc::new(MaskRules::default()));
+        assert_eq!(before.ids().collect::<Vec<_>>(), ["ok", "m"]);
+        assert_eq!(after.ids().collect::<Vec<_>>(), ["m"]);
+        let payload = r#"{"zqxj_support":{"email":"help@corp.com"}}"#;
+        assert_eq!(
+            mask_payload_with(payload, MaskStrategy::Redact, &before).0,
+            payload
+        );
+        assert_eq!(
+            mask_payload_with(payload, MaskStrategy::Redact, &after).0,
+            r#"{"zqxj_support":{"email":"[REDACTED_EMAIL]"}}"#
+        );
     }
 
     /// Serialises the tests that change the installed rules. The rules they

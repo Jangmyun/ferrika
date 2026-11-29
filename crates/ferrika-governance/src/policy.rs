@@ -1299,28 +1299,75 @@ pub fn load_from(dir: &Path) -> EffectivePolicy {
     }
 }
 
-/// The custom masking rules `policy` puts in force now: its `mask_rules`,
-/// none in the strictest mode (an untrusted policy's `keep` rules must not
-/// show anything) or without a policy.
+/// The custom masking rules `policy` puts in force now: its `mask_rules`
+/// while it is verified and current (or expired with `on_expiry: warn`);
+/// those without the `keep` rules once it expired with `on_expiry:
+/// strictest` (strictly more masking than the policy itself); none without
+/// a policy or when it cannot be verified (its rules cannot be trusted).
 pub fn mask_rules_of(policy: &EffectivePolicy) -> ferrika_core::codec::pii::MaskRules {
-    let rules = policy.rules_at(Timestamp::now());
-    if rules.mask_rules.is_empty() {
+    let rules = verified_mask_rules(policy);
+    if policy.expiry_state_at(Timestamp::now()) == ExpiryState::ExpiredStrictest {
+        rules.without_keep()
+    } else {
+        rules
+    }
+}
+
+/// The verified policy's rules, `keep` included; none otherwise.
+fn verified_mask_rules(policy: &EffectivePolicy) -> ferrika_core::codec::pii::MaskRules {
+    if !matches!(policy.status, PolicyStatus::Verified { .. }) || policy.rules.mask_rules.is_empty()
+    {
         return ferrika_core::codec::pii::MaskRules::default();
     }
     // `verify` compiled them already; a failure here cannot happen, but
     // would leave the built-in detection alone in force.
-    ferrika_core::codec::pii::MaskRules::compile(&rules.mask_rules).unwrap_or_else(|reason| {
-        tracing::warn!(%reason, "Company policy mask_rules could not be compiled");
-        ferrika_core::codec::pii::MaskRules::default()
-    })
+    ferrika_core::codec::pii::MaskRules::compile(&policy.rules.mask_rules).unwrap_or_else(
+        |reason| {
+            tracing::warn!(%reason, "Company policy mask_rules could not be compiled");
+            ferrika_core::codec::pii::MaskRules::default()
+        },
+    )
+}
+
+/// When `policy`'s `keep` rules stop applying: its `expires_at` when it
+/// expires into the strictest mode.
+fn keep_rules_until(policy: &EffectivePolicy) -> Option<std::time::SystemTime> {
+    match (&policy.status, &policy.expiry) {
+        (PolicyStatus::Verified { .. }, Some(expiry))
+            if expiry.on_expiry == ExpiryRule::Strictest =>
+        {
+            Some(system_time(expiry.at))
+        }
+        _ => None,
+    }
+}
+
+/// `at` as a [`std::time::SystemTime`]; a time before 1970 is the epoch
+/// (long past either way).
+fn system_time(at: Timestamp) -> std::time::SystemTime {
+    let after_epoch = u64::try_from(at.as_second())
+        .ok()
+        .map(|secs| {
+            let nanos = u32::try_from(at.subsec_nanosecond()).unwrap_or(0);
+            std::time::Duration::new(secs, nanos)
+        })
+        .unwrap_or_default();
+    std::time::SystemTime::UNIX_EPOCH
+        .checked_add(after_epoch)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
 }
 
 /// Installs `policy`'s custom masking rules for every `mask_*` function of
-/// this process ([`ferrika_core::codec::pii::install_rules`]). Front ends
-/// call it once the policy is loaded (the CLI at startup, the MCP server
-/// when it starts serving, the desktop app when it loads the policy).
+/// this process ([`ferrika_core::codec::pii::install_rules_until`]). Front
+/// ends call it once the policy is loaded (the CLI at startup, the MCP
+/// server when it starts serving, the desktop app when it loads the
+/// policy). With `on_expiry: strictest` the `keep` rules stop applying at
+/// `expires_at`, also in a process that is already running.
 pub fn install_mask_rules(policy: &EffectivePolicy) {
-    ferrika_core::codec::pii::install_rules(std::sync::Arc::new(mask_rules_of(policy)));
+    ferrika_core::codec::pii::install_rules_until(
+        std::sync::Arc::new(verified_mask_rules(policy)),
+        keep_rules_until(policy),
+    );
 }
 
 static CURRENT: OnceLock<EffectivePolicy> = OnceLock::new();
@@ -3145,7 +3192,7 @@ mod tests {
     }
 
     #[test]
-    fn the_installed_rules_are_the_policy_ones_but_never_in_strictest_mode() {
+    fn the_installed_rules_follow_the_policy_status_and_expiry() {
         let policy = load_signed("mask-rules", &with_mask_rules(PAYLOAD, MASK_RULES));
         assert!(matches!(policy.status, PolicyStatus::Verified { .. }));
         let rules = mask_rules_of(&policy);
@@ -3158,7 +3205,54 @@ mod tests {
             ),
         );
         assert!(expired.is_strictest());
-        assert!(mask_rules_of(&expired).is_empty());
+        // Expired into the strictest mode: the rules without `keep`, so the
+        // fallback never masks less than the policy did.
+        assert_eq!(mask_rules_of(&expired).ids().collect::<Vec<_>>(), ["mail"]);
+        assert!(keep_rules_until(&expired).is_some());
+        // Expired with `warn`: the rules as they are.
+        let warned = load_signed(
+            "mask-rules-warn",
+            &with_mask_rules(
+                &payload_with(r#""expires_at":"2020-01-01T00:00:00Z","on_expiry":"warn""#),
+                MASK_RULES,
+            ),
+        );
+        assert_eq!(
+            mask_rules_of(&warned).ids().collect::<Vec<_>>(),
+            ["mail", "ok"]
+        );
+        assert!(keep_rules_until(&warned).is_none());
+        // Not yet expired: `keep` applies until `expires_at`.
+        let later = load_signed(
+            "mask-rules-later",
+            &with_mask_rules(
+                &payload_with(r#""expires_at":"2999-01-01T00:00:00Z","on_expiry":"strictest""#),
+                MASK_RULES,
+            ),
+        );
+        assert_eq!(
+            mask_rules_of(&later).ids().collect::<Vec<_>>(),
+            ["mail", "ok"]
+        );
+        assert_eq!(
+            keep_rules_until(&later),
+            Some(
+                std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(
+                        "2999-01-01T00:00:00Z"
+                            .parse::<Timestamp>()
+                            .unwrap()
+                            .as_second() as u64
+                    )
+            )
+        );
+        // Invalid (here: tampered after signing): no custom rules at all.
+        let mut tampered = later.clone();
+        tampered.status = PolicyStatus::Invalid {
+            reason: "signature".to_string(),
+        };
+        assert!(mask_rules_of(&tampered).is_empty());
+        assert!(keep_rules_until(&tampered).is_none());
         let absent = EffectivePolicy::absent(std::path::PathBuf::from("x"));
         assert!(mask_rules_of(&absent).is_empty());
     }

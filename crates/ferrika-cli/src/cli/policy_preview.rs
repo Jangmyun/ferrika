@@ -85,6 +85,9 @@ pub(crate) struct PreviewReport {
     pub format: u32,
     /// Whether raw values are shown.
     pub raw_values: bool,
+    /// Records from a cluster without raw values: the candidate rules ran
+    /// without their `keep` rules, and this machine's masking ran on top.
+    pub machine_masking: bool,
     pub records: Vec<PreviewRecord>,
     /// Hits per rule, in policy order.
     pub rule_counts: Vec<RuleCount>,
@@ -107,12 +110,16 @@ pub fn run(args: PreviewArgs, global: &GlobalOpts) -> anyhow::Result<()> {
     let local = policy::current();
     let unmask = local.unmask();
     let raw = unmask == UnmaskRule::Allowed;
+    // The candidate rules are not signed: on records read from a cluster
+    // they must not show more than this machine's masking would.
+    let floor = args.topic.is_some() && !raw;
     let report = preview(
         &args.file.display().to_string(),
         payload.format(),
         &rules,
         &records,
         raw,
+        floor,
     );
     if global.wants_json(false) {
         output::print_json(&report)?;
@@ -273,15 +280,33 @@ fn as_text(bytes: &[u8]) -> String {
 }
 
 /// Masks each record with `rules` (and the built-in detection, as
-/// `consume` does) and counts where each rule fired.
+/// `consume` does) and counts where each rule fired. With `floor` (records
+/// from a cluster the user may not see unmasked) the `keep` rules are left
+/// out and the output is masked again with this process's installed rules,
+/// so an unsigned file cannot show more than `consume` would.
 pub(crate) fn preview(
     file: &str,
     format: u32,
     rules: &MaskRules,
     records: &[SampleRecord],
     raw: bool,
+    floor: bool,
 ) -> PreviewReport {
     let strategy = MaskStrategy::Partial;
+    let stricter;
+    let rules = if floor {
+        stricter = rules.without_keep();
+        &stricter
+    } else {
+        rules
+    };
+    let again = |text: String| {
+        if floor {
+            pii::mask_bytes(text.as_bytes(), strategy)
+        } else {
+            text
+        }
+    };
     let mut out = Vec::with_capacity(records.len());
     let mut counts: Vec<RuleCount> = rules
         .ids()
@@ -295,12 +320,12 @@ pub(crate) fn preview(
         let key = record.key.as_deref().map(|k| {
             let (text, found) = pii::mask_bytes_with(k, strategy, rules);
             hits.extend(found.into_iter().map(|h| ("key:".to_string(), h)));
-            text
+            again(text)
         });
         let value = record.value.as_deref().map(|v| {
             let (text, found) = pii::mask_bytes_with(v, strategy, rules);
             hits.extend(found.into_iter().map(|h| (String::new(), h)));
-            text
+            again(text)
         });
         let headers = record
             .headers
@@ -308,6 +333,11 @@ pub(crate) fn preview(
             .map(|(name, v)| {
                 let (text, found) = pii::mask_header_value_with(name, v, strategy, rules);
                 hits.extend(found.into_iter().map(|h| (String::new(), h)));
+                let text = if floor {
+                    pii::mask_header_value(name, text.as_bytes(), strategy)
+                } else {
+                    text
+                };
                 ShownHeader {
                     name: name.clone(),
                     value: text,
@@ -358,6 +388,7 @@ pub(crate) fn preview(
         policy: file.to_string(),
         format,
         raw_values: raw,
+        machine_masking: floor,
         records: out,
         rule_counts: counts,
         never_fired,
@@ -387,6 +418,12 @@ pub(crate) fn render(report: &PreviewReport, unmask: UnmaskRule) -> Vec<String> 
         };
         format!("Raw values: hidden (this machine's policy: unmask {rule})")
     });
+    if report.machine_masking {
+        lines.push(
+            "Records from the cluster: keep rules not tried, and this machine's masking applies too"
+                .to_string(),
+        );
+    }
     for (i, record) in report.records.iter().enumerate() {
         lines.push(String::new());
         lines.push(format!("#{} {}", i + 1, record.source));
@@ -518,7 +555,7 @@ mod tests {
 
     #[test]
     fn preview_with_raw_values_matches_the_golden_output() {
-        let report = preview("policy.json", 3, &rules(), &records(), true);
+        let report = preview("policy.json", 3, &rules(), &records(), true, false);
         let text = render(&report, UnmaskRule::Allowed).join("\n");
         let expected = r#"Policy policy.json: 4 mask rules (format 3; signature not checked)
 Raw values: shown (this machine's policy allows unmasking)
@@ -548,7 +585,7 @@ Never fired: unused"#;
 
     #[test]
     fn preview_without_raw_values_shows_hits_without_values() {
-        let report = preview("policy.json", 3, &rules(), &records(), false);
+        let report = preview("policy.json", 3, &rules(), &records(), false, false);
         assert!(report.records.iter().all(|r| r.before.is_none()));
         assert!(report
             .records
@@ -569,6 +606,41 @@ Never fired: unused"#;
             serde_json::json!({"rule": "mail", "hits": 1})
         );
         assert!(!json.to_string().contains("kim@corp.com"));
+    }
+
+    #[test]
+    fn a_cluster_preview_without_raw_values_cannot_unmask() {
+        // An unsigned file that allowlists a field (or tries to) must not
+        // show more of a topic than this machine's masking does.
+        let payload = policy::parse_payload(
+            r#"{"rules":{"mask_rules":[{"id":"open","field":"$.customer","action":"keep"},{"id":"hdr","field":"header:authorization","action":"keep"}]}}"#,
+        )
+        .unwrap();
+        let rules = MaskRules::compile(&payload.rules.mask_rules).unwrap();
+        let records = vec![SampleRecord {
+            source: "p0@1".to_string(),
+            key: None,
+            value: Some(br#"{"customer":{"email":"kim@corp.com"}}"#.to_vec()),
+            headers: vec![("authorization".to_string(), b"Bearer abcdefghijk".to_vec())],
+        }];
+        let open = preview("p.json", 3, &rules, &records, false, false);
+        assert!(open.records[0]
+            .after
+            .value
+            .as_deref()
+            .unwrap()
+            .contains("kim@corp.com"));
+        let floored = preview("p.json", 3, &rules, &records, false, true);
+        let after = &floored.records[0].after;
+        assert!(!after.value.as_deref().unwrap().contains("kim@corp.com"));
+        assert_eq!(after.headers[0].value, "****");
+        assert!(floored.machine_masking);
+        let text = render(&floored, UnmaskRule::Forbidden).join(
+            "
+",
+        );
+        assert!(text.contains("keep rules not tried"), "{text}");
+        assert!(!text.contains("kim@corp.com"), "{text}");
     }
 
     #[test]

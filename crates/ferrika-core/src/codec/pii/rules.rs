@@ -114,11 +114,40 @@ impl MaskRules {
         self.rules.iter().map(|r| r.id.as_str())
     }
 
-    /// The first rule without a pattern whose path matches `path` (object
-    /// keys from the document root; arrays are passed through).
+    /// Whether any rule is a `keep` rule.
+    pub fn has_keep(&self) -> bool {
+        self.rules.iter().any(|r| r.action == MaskAction::Keep)
+    }
+
+    /// These rules without the `keep` ones: never less masking than with
+    /// them (used once a policy with `on_expiry: strictest` has expired).
+    pub fn without_keep(&self) -> Self {
+        Self {
+            rules: self
+                .rules
+                .iter()
+                .filter(|r| r.action != MaskAction::Keep)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// The first rule without a pattern, other than `keep`, whose path
+    /// matches `path` (object keys from the document root; arrays are
+    /// passed through). A masking rule wins over a `keep` rule for the same
+    /// path whatever their order, so an allowlist cannot cancel it.
     pub(super) fn whole_value_rule(&self, path: &[String]) -> Option<usize> {
         self.rules.iter().position(|r| {
             r.pattern.is_none()
+                && r.action != MaskAction::Keep
+                && matches!(&r.target, Target::Path(segments) if path_matches(segments, path))
+        })
+    }
+
+    /// The first `keep` rule whose path matches `path`.
+    pub(super) fn keep_rule(&self, path: &[String]) -> Option<usize> {
+        self.rules.iter().position(|r| {
+            r.action == MaskAction::Keep
                 && matches!(&r.target, Target::Path(segments) if path_matches(segments, path))
         })
     }
@@ -145,13 +174,18 @@ impl MaskRules {
             .filter_map(|(i, r)| (r.pattern.is_some() && r.target == Target::Anywhere).then_some(i))
     }
 
-    /// The first rule without a pattern for header `name`.
+    /// The first rule without a pattern for header `name`, a masking rule
+    /// before a `keep` rule whatever their order.
     pub(super) fn whole_header_rule(&self, name: &str) -> Option<usize> {
         let name = name.to_ascii_lowercase();
-        self.rules.iter().position(|r| {
+        let matches = |r: &Rule| {
             r.pattern.is_none()
                 && matches!(&r.target, Target::Header(glob) if glob_matches(glob, &name))
-        })
+        };
+        self.rules
+            .iter()
+            .position(|r| matches(r) && r.action != MaskAction::Keep)
+            .or_else(|| self.rules.iter().position(matches))
     }
 
     /// Pattern rules for header `name`.
@@ -243,6 +277,19 @@ fn compile_rule(spec: &MaskRuleSpec) -> Result<Rule, String> {
             }
             if pattern.is_some() {
                 return Err(bad("`keep` takes no `pattern`".to_string()));
+            }
+            // An allowlist for everything (`$`, `**`, `$.*`, `header:*`)
+            // would turn the built-in detection off for every record.
+            let names_something = match &target {
+                Target::Path(segments) => segments.iter().any(|s| matches!(s, Segment::Key(_))),
+                Target::Header(glob) => glob.chars().any(|c| c != '*'),
+                Target::Anywhere => false,
+            };
+            if !names_something {
+                return Err(bad(
+                    "`keep` needs a field that names a key or header, not only wildcards"
+                        .to_string(),
+                ));
             }
         }
         MaskAction::Replace(with) => {
@@ -421,9 +468,12 @@ fn glob_matches(glob: &str, text: &str) -> bool {
 }
 
 /// Replaces every letter and digit with `*` except the last `keep`
-/// ones; other characters (separators, `@`, spaces) stay.
+/// ones, but never more than half of them, so a short value (a PIN, a
+/// CVV) is not shown whole; other characters (separators, `@`, spaces)
+/// stay.
 fn mask_chars(text: &str, keep: usize) -> String {
     let total = text.chars().filter(|c| c.is_alphanumeric()).count();
+    let keep = keep.min(total / 2);
     let mut seen = 0;
     text.chars()
         .map(|c| {
@@ -441,6 +491,18 @@ fn mask_chars(text: &str, keep: usize) -> String {
         .collect()
 }
 
+/// Whether `text` can be the domain of an e-mail address: letters,
+/// digits, `-` and `.` only. Anything else after the `@` (`kim@corp.com
+/// pw=hunter2`) could be data, so it is masked instead of shown.
+fn looks_like_domain(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 253
+        && text.contains(|c: char| c.is_alphanumeric())
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '.')
+}
+
 /// What `action` makes of one text value or pattern match.
 pub(super) fn apply_text(action: &MaskAction, text: &str) -> String {
     match action {
@@ -449,7 +511,9 @@ pub(super) fn apply_text(action: &MaskAction, text: &str) -> String {
         MaskAction::Mask => mask_chars(text, 0),
         MaskAction::KeepLast(n) => mask_chars(text, *n as usize),
         MaskAction::EmailDomainOnly => match text.rfind('@') {
-            Some(at) if at + 1 < text.len() => format!("***@{}", &text[at + 1..]),
+            Some(at) if looks_like_domain(&text[at + 1..]) => {
+                format!("***@{}", &text[at + 1..])
+            }
             _ => mask_chars(text, 0),
         },
         MaskAction::Keep => text.to_string(),
@@ -632,6 +696,16 @@ mod tests {
         .contains("longer"));
         assert!(err(&[spec("a", None, Some("(unclosed"), MaskAction::Mask)]).contains("regular"));
         assert!(err(&[spec("a", None, Some(""), MaskAction::Mask)]).contains("empty"));
+        for everything in ["$", "**", "$.*", "$.**", "**.*", "header:*", "header:**"] {
+            assert!(
+                err(&[spec("a", Some(everything), None, MaskAction::Keep)])
+                    .contains("only wildcards"),
+                "{everything}"
+            );
+        }
+        assert!(
+            MaskRules::compile(&[spec("a", Some("$.support.**"), None, MaskAction::Keep)]).is_ok()
+        );
         let too_many: Vec<MaskRuleSpec> = (0..=MAX_MASK_RULES)
             .map(|i| spec(&format!("r{i}"), Some("$.x"), None, MaskAction::Mask))
             .collect();
@@ -664,7 +738,14 @@ mod tests {
             apply_text(&MaskAction::KeepLast(4), "4111-1111-1111-1234"),
             "****-****-****-1234"
         );
-        assert_eq!(apply_text(&MaskAction::KeepLast(9), "ab"), "ab");
+        // Never more than half of the letters and digits.
+        assert_eq!(apply_text(&MaskAction::KeepLast(9), "ab"), "*b");
+        assert_eq!(apply_text(&MaskAction::KeepLast(4), "1234"), "**34");
+        assert_eq!(apply_text(&MaskAction::KeepLast(4), "123"), "**3");
+        assert_eq!(
+            apply_text(&MaskAction::KeepLast(64), &"s".repeat(70)),
+            format!("{}{}", "*".repeat(35), "s".repeat(35))
+        );
         assert_eq!(
             apply_text(&MaskAction::EmailDomainOnly, "kim@corp.com"),
             "***@corp.com"
@@ -674,8 +755,41 @@ mod tests {
             apply_text(&MaskAction::EmailDomainOnly, "x@"),
             "x@".replace('x', "*")
         );
+        // Only a domain-shaped tail is kept.
+        assert_eq!(
+            apply_text(&MaskAction::EmailDomainOnly, "kim@corp.com pw=hunter2"),
+            "***@****.*** **=*******"
+        );
+        assert_eq!(
+            apply_text(&MaskAction::EmailDomainOnly, "a@SECRET/TOKEN+x"),
+            "*@******/*****+*"
+        );
+        assert_eq!(
+            apply_text(&MaskAction::EmailDomainOnly, "홍길동@회사.kr"),
+            "***@회사.kr"
+        );
         assert_eq!(apply_text(&MaskAction::Keep, "abc"), "abc");
         assert_eq!(apply_text(&MaskAction::Mask, "김민준"), "***");
+    }
+
+    #[test]
+    fn masking_rules_win_over_keep_and_can_be_dropped() {
+        let rules = MaskRules::compile(&[
+            spec("ok", Some("$.support"), None, MaskAction::Keep),
+            spec("hide", Some("$.support"), None, MaskAction::Mask),
+            spec("hk", Some("header:x-a"), None, MaskAction::Keep),
+            spec("hm", Some("header:x-*"), None, MaskAction::Mask),
+            spec("p", None, Some("x"), MaskAction::Mask),
+        ])
+        .unwrap();
+        let path = keys(&["support"]);
+        assert_eq!(rules.whole_value_rule(&path), Some(1));
+        assert_eq!(rules.keep_rule(&path), Some(0));
+        assert_eq!(rules.whole_header_rule("X-A"), Some(3));
+        assert!(rules.has_keep());
+        let strict = rules.without_keep();
+        assert!(!strict.has_keep());
+        assert_eq!(strict.ids().collect::<Vec<_>>(), ["hide", "hm", "p"]);
     }
 
     #[test]

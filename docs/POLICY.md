@@ -447,24 +447,33 @@ header values stay hidden whole whatever the rule.
 | `remove` | The field is dropped from its object (a header value becomes empty; at `$` the document becomes `null`). | The match is cut out. |
 | `replace` | The value becomes the text. | The match becomes the text. |
 | `mask` | Every letter and digit becomes `*`; separators stay (`AB-12` → `**-**`). | The same, on the match. |
-| `keep_last` | Like `mask`, keeping the last N letters and digits (`****-1234`). | The same, on the match. |
-| `email_domain_only` | `kim@corp.com` → `***@corp.com`; text without `@` is masked. | The same, on the match. |
-| `keep` | The value is shown as it is: no other rule and no built-in detection apply to it or below it. | Not allowed (`keep` takes no `pattern`). |
+| `keep_last` | Like `mask`, keeping the last N letters and digits (`****-1234`), but never more than half of them (`keep_last: 4` on `1234` gives `**34`). | The same, on the match. |
+| `email_domain_only` | `kim@corp.com` → `***@corp.com`; text without `@`, or whose part after the last `@` is not domain-shaped (letters, digits, `-`, `.`), is masked whole. | The same, on the match. |
+| `keep` | The built-in detection is off for the value and everything below it; the other custom rules still apply there. | Not allowed (`keep` takes no `pattern`). |
 
 On an object or array, `mask`, `keep_last` and `email_domain_only` change
 every string and number inside it, keeping its shape; numbers become
-strings.
+strings. The keys inside it still get the built-in detection.
 
-**Order.** For each field, the first rule without a `pattern` whose path
-matches decides the value alone: neither later rules nor the built-in
-detection look at it or anything below it (so `replace` text is not masked
-again, and `keep` is an allowlist for exactly that path). Fields no such
-rule matches get the pattern rules that apply there (those without a
-`field`, and those whose `field` matches the field or one of its parents),
-in policy order, and then the built-in detection as before. Plain-text
-payloads get the pattern rules without a `field`; header values get those
-and the pattern rules for their header, then the built-in header rules.
-Object keys are masked by the built-in detection only.
+`keep` needs a `field` that names at least one key or header: `$`, `**`,
+`$.*` or `header:*` alone are refused, since they would turn the built-in
+detection off for every record.
+
+**Order.** For each field, the first rule without a `pattern` and other
+than `keep` whose path matches decides the value alone: neither later rules
+nor the built-in detection look at it or anything below it (so `replace`
+text is not masked again). Such a rule wins over a `keep` rule for the same
+field whatever their order. Fields no such rule matches get the pattern
+rules that apply there (those without a `field`, and those whose `field`
+matches the field or one of its parents), in policy order, and then the
+built-in detection as before, unless a `keep` rule matches the field or one
+of its parents: then the built-in detection is skipped, but the field rules
+below it and the pattern rules still apply (a `keep` on `$.support` does not
+cancel a `remove` on `$.support.ssn`). Plain-text payloads get the pattern
+rules without a `field`; header values get those and the pattern rules for
+their header, then the built-in header rules (skipped for a header a `keep`
+rule names). Object keys get the pattern rules active there and then the
+built-in detection.
 
 **Limits.** At most 200 rules. Rust regular expressions run in linear time
 (no backtracking), and each compiled pattern is limited to 256 KiB, so a
@@ -476,9 +485,19 @@ Message Studio, `consume`, `dlq`, `diff`, `trace`, `compact`, `mirror
 --mask`, `transform --mask`, ksqlDB, RabbitMQ and MQTT views, MCP),
 whether masking is enforced or chosen with `--mask-pii`. With `masking:
 optional` and no `--mask-pii`, nothing is masked, as before. `crypto audit`
-reports the built-in detection only. In the strictest mode (an untrusted or
-expired-strictest policy) the rules are not used: only the built-in
-detection applies, so an untrusted `keep` cannot show anything.
+reports the built-in detection only.
+
+**Strictest mode.** A policy that cannot be verified (bad signature,
+tampered, unknown format, invalid rules) brings no custom rules: only the
+built-in detection applies, so an untrusted `keep` cannot show anything. A
+verified policy that expired with `on_expiry: strictest` keeps its
+masking rules except `keep`, so the fallback always masks at least as much
+as the policy did (fields only a custom rule catches stay masked). A
+process that is already running when the policy expires (the MCP server,
+a `consume` left running, the desktop app) drops the `keep` rules at
+`expires_at` without a restart; the other strictest-mode rules apply as
+described under [Expiry](#expiry-format-2). With `on_expiry: warn` the rules
+apply unchanged.
 
 **Preview before signing.** `ferrika policy preview` masks sample records
 with a policy's rules (and the built-in detection) and shows what changed:
@@ -497,7 +516,11 @@ and the rules that never fired. The raw record and the values the rules
 replaced are shown only when this machine's policy lets the user see
 unmasked records (no policy, `masking: optional`, or `unmask: allowed`);
 otherwise only the masked output and the rule hits. `--topic` reads
-records, so it passes the export gate (`export`) like `consume`.
+records, so it passes the export gate (`export`) like `consume`; and when
+raw values are hidden, a topic preview leaves the file's `keep` rules out
+and masks its output again with this machine's installed policy, so an
+unsigned file cannot show more of a topic than `consume` would. Previewing
+a file never installs it.
 
 **Compatibility.** A policy with `mask_rules` is signed as format 3;
 without them `sign` keeps writing format 1 or 2, byte for byte as before.

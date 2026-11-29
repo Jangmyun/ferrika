@@ -21,15 +21,24 @@ Command line:
   `$.items.*.sku`, `**.iban`), a header (`header:x-card`) and/or a regular
   expression, and an action: `remove`, `replace`, `mask`, `keep_last`,
   `email_domain_only` or `keep` (an allowlist that turns the built-in
-  detection off on that path). Bad rules (an invalid or oversized regex, a
-  duplicate id, a malformed path, `keep` without a field) make the policy
-  invalid and are refused by `policy sign`. See docs/POLICY.md.
+  detection off on that path; the other custom rules still apply there,
+  and a masking rule for the same field wins whatever the order). Bad
+  rules (an invalid or oversized regex, a duplicate id, a malformed path,
+  `keep` without a field or on wildcards only such as `**`) make the
+  policy invalid and are refused by `policy sign`. See docs/POLICY.md.
+- Masking stays fail-closed: `keep_last` never shows more than half of a
+  value's letters and digits, `email_domain_only` keeps only a
+  domain-shaped tail, keys inside a value a rule decided still get the
+  built-in detection, and an expired `on_expiry: strictest` policy keeps
+  its masking rules (without `keep`), also in a process that is already
+  running. An unverifiable policy brings no custom rules.
 - `ferrika policy preview <policy> (--input records.jsonl | --topic T [-n
   20])` tries a policy's `mask_rules` on sample records before it is
   signed: each record masked, the rules that fired where, hits per rule and
   the rules that never fired. Raw values are shown only where this
   machine's policy allows unmasking. `--topic` reads records, so it passes
-  the export gate like `consume`.
+  the export gate like `consume`; without raw values it leaves the file's
+  `keep` rules out and applies this machine's masking on top.
 - `policy show` lists the mask rules (`-f json`: `rules.mask_rules`);
   `policy example --mask-rules` prints an example with them.
 - A policy with `mask_rules` is signed as **format 3**; policies without
@@ -43,7 +52,8 @@ Library:
 - `ferrika_core::model::policy`: `PolicyRules::mask_rules`, `MaskRuleSpec`,
   `MaskAction`, `POLICY_FORMAT_V3`, `PolicyPayload::uses_v3`.
 - `ferrika_core::codec::pii`: `MaskRules::compile` (checks and compiles
-  rules), `RuleHit`, `install_rules` / `installed_rules` (the process-wide
+  rules), `RuleHit`, `install_rules` / `install_rules_until` /
+  `installed_rules` (the process-wide
   rules every `mask_*` function applies) and explicit-rules variants
   `mask_json_value_with`, `mask_text_with`, `mask_payload_with`,
   `mask_bytes_with`, `mask_header_value_with`, `mask_record_with`.
