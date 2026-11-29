@@ -1250,7 +1250,7 @@ pub fn mask_text_with(
 /// characters inside (`kim\u{200B}@corp.com`) is scanned in a folded
 /// form, and what is found there is masked over the original span.
 fn mask_text_builtin(input: &str, strategy: MaskStrategy) -> String {
-    if input.chars().all(|c| fold_char(c) == Some(c)) {
+    if !needs_folding(input) {
         let mut text = input.to_string();
         detect_and_mask(&mut text, strategy);
         return text;
@@ -1258,6 +1258,12 @@ fn mask_text_builtin(input: &str, strategy: MaskStrategy) -> String {
     let mut text = FoldedText::new(input);
     detect_and_mask(&mut text, strategy);
     text.shown()
+}
+
+/// Whether `input` has a character [`fold_char`] changes. ASCII text never
+/// does, and is answered without looking at each character.
+fn needs_folding(input: &str) -> bool {
+    !input.is_ascii() && input.chars().any(|c| fold_char(c) != Some(c))
 }
 
 fn detect_and_mask(text: &mut impl Scanned, strategy: MaskStrategy) {
@@ -3134,6 +3140,27 @@ mod tests {
                 MaskStrategy::Redact
             ),
             r#"{"note":"[REDACTED_EMAIL]","[REDACTED_EMAIL]":1}"#
+        );
+    }
+
+    #[test]
+    fn ascii_and_plain_unicode_text_take_the_plain_path() {
+        for text in [
+            "kim@corp.com 4111 1111 1111 1111",
+            "",
+            "a\tb\n",
+            "김민준 010-1234-5678",
+        ] {
+            assert!(!needs_folding(text), "{text:?}");
+        }
+        for text in ["４", "a\u{200B}b", "\u{FEFF}", "1\u{2013}2", "a\u{00A0}b"] {
+            assert!(needs_folding(text), "{text:?}");
+        }
+        let clean = "the quick brown fox 12345 jumps over the lazy dog";
+        assert_eq!(mask_text_builtin(clean, MaskStrategy::Redact), clean);
+        assert_eq!(
+            mask_text_builtin("mail kim@corp.com", MaskStrategy::Redact),
+            "mail [REDACTED_EMAIL]"
         );
     }
 
