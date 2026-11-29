@@ -466,3 +466,98 @@ fn source_names_and_default_locations() {
     );
     assert!(default_locations(ImportSource::Akhq, home, None).is_empty());
 }
+
+#[test]
+fn empty_yaml_properties_still_turn_off_host_name_checks() {
+    let akhq = "akhq:\n  connections:\n    a:\n      properties:\n        \
+                bootstrap.servers: b1.example.com:9093\n        security.protocol: SSL\n        \
+                ssl.endpoint.identification.algorithm: \"\"\n";
+    let report = run(ImportSource::Akhq, akhq, "application.yml");
+    assert!(warned(find(&report, "a"), "host name verification"));
+
+    // A null value, and an empty bootstrap property that does not hide
+    // the cluster's own bootstrapServers.
+    let kafbat =
+        "kafka:\n  clusters:\n    - name: k\n      bootstrapServers: k1.example.com:9092\n      \
+                  properties:\n        bootstrap.servers: \"\"\n        \
+                  ssl.endpoint.identification.algorithm:\n";
+    let report = run(ImportSource::Kafbat, kafbat, "application.yml");
+    let k = find(&report, "k");
+    assert_eq!(k.profile.bootstrap_servers, "k1.example.com:9092");
+    assert!(warned(k, "host name verification"));
+}
+
+#[test]
+fn sasl_without_a_sasl_protocol_is_reported() {
+    let text = "bootstrap.servers=b:9092\nsasl.mechanism=PLAIN\n\
+                sasl.jaas.config=x.PlainLoginModule required username=\"u\" password=\"p\";\n";
+    let report = run(ImportSource::Properties, text, "plain.properties");
+    let c = find(&report, "plain");
+    assert!(
+        warned(c, "security.protocol is PLAINTEXT"),
+        "{:?}",
+        c.warnings
+    );
+
+    let text = format!("security.protocol=SASL_SSL\n{text}");
+    let report = run(ImportSource::Properties, &text, "ok.properties");
+    assert!(!warned(find(&report, "ok"), "security.protocol is"));
+}
+
+#[test]
+fn several_login_modules_are_reported() {
+    let text = "bootstrap.servers=b:9092\nsecurity.protocol=SASL_SSL\nsasl.mechanism=PLAIN\n\
+                sasl.jaas.config=x.PlainLoginModule required username=\"one\" password=\"p1\"; \
+                y.PlainLoginModule required username=\"two\" password=\"p2\";\n";
+    let report = run(ImportSource::Properties, text, "two.properties");
+    let c = find(&report, "two");
+    assert!(warned(c, "2 login modules"), "{:?}", c.warnings);
+    assert_eq!(c.profile.sasl_username.as_deref(), Some("one"));
+}
+
+#[test]
+fn a_login_that_cannot_go_into_the_url_is_reported_without_its_password() {
+    let akhq = "akhq:\n  connections:\n    a:\n      properties:\n        \
+                bootstrap.servers: b1.example.com:9093\n      schema-registry:\n        \
+                url: ${SR_URL}\n        basic-auth-username: sr-user\n        \
+                basic-auth-password: hunter2-sr\n";
+    let report = run(ImportSource::Akhq, akhq, "application.yml");
+    let a = find(&report, "a");
+    assert!(
+        warned(a, "Schema Registry basic-auth login (user 'sr-user')"),
+        "{:?}",
+        a.warnings
+    );
+    assert!(!format!("{:?}", a.warnings).contains("hunter2"));
+}
+
+#[test]
+fn kafbat_registry_list_warning_hides_url_logins() {
+    let kafbat =
+        "kafka:\n  clusters:\n    - name: k\n      bootstrapServers: k1.example.com:9092\n      \
+                  schemaRegistry: https://u:hunter2@sr1.example.com,https://sr2.example.com\n";
+    let report = run(ImportSource::Kafbat, kafbat, "application.yml");
+    let k = find(&report, "k");
+    assert!(warned(k, "https://sr1.example.com"), "{:?}", k.warnings);
+    assert!(!format!("{:?}", k.warnings).contains("hunter2"));
+}
+
+#[test]
+fn tilde_paths_expand_to_the_home_folder() {
+    let home = Some(PathBuf::from("/home/u"));
+    assert_eq!(
+        expand_home_in("~/.kaf/config", home.clone()),
+        PathBuf::from("/home/u").join(".kaf/config")
+    );
+    assert_eq!(
+        expand_home_in(r"~\.kaf\config", home.clone()),
+        PathBuf::from("/home/u").join(r".kaf\config")
+    );
+    assert_eq!(expand_home_in("~", home.clone()), PathBuf::from("/home/u"));
+    assert_eq!(
+        expand_home_in("~other/x", home.clone()),
+        PathBuf::from("~other/x")
+    );
+    assert_eq!(expand_home_in("a/~/b", home), PathBuf::from("a/~/b"));
+    assert_eq!(expand_home_in("~/x", None), PathBuf::from("~/x"));
+}

@@ -101,12 +101,39 @@ impl ImportSource {
     /// first. Empty for sources without a per-user file (Java properties,
     /// AKHQ and Kafbat UI are configured where they are deployed).
     pub fn default_locations(self) -> Vec<PathBuf> {
-        let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
-        #[cfg(windows)]
-        let home = env("USERPROFILE").or_else(|| env("HOME"));
-        #[cfg(not(windows))]
-        let home = env("HOME");
-        default_locations(self, home.map(PathBuf::from), env("KCAT_CONFIG"))
+        let kcat_config = std::env::var_os("KCAT_CONFIG").filter(|v| !v.is_empty());
+        default_locations(self, home_dir(), kcat_config)
+    }
+}
+
+/// The user's home folder: `USERPROFILE` on Windows (then `HOME`), `HOME`
+/// elsewhere.
+fn home_dir() -> Option<PathBuf> {
+    let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+    #[cfg(windows)]
+    let home = env("USERPROFILE").or_else(|| env("HOME"));
+    #[cfg(not(windows))]
+    let home = env("HOME");
+    home.map(PathBuf::from)
+}
+
+/// A source path with a leading `~` (`~`, `~/...`, `~\...`) under the
+/// user's home folder. Unix shells expand it themselves, but PowerShell,
+/// cmd.exe and quoted arguments pass it on as it is.
+pub fn expand_home(path: &str) -> PathBuf {
+    expand_home_in(path, home_dir())
+}
+
+fn expand_home_in(path: &str, home: Option<PathBuf>) -> PathBuf {
+    let rest = if path == "~" {
+        Some("")
+    } else {
+        path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+    };
+    match (rest, home) {
+        (Some(""), Some(home)) => home,
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
     }
 }
 

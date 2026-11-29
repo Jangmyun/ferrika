@@ -24,12 +24,16 @@ Command line:
   empty, masked or `${VAR}` secrets are reported as missing, and settings a
   profile cannot hold (Kerberos, SSH tunnels, Java key stores, turned-off
   verification, extra Connect/ksqlDB/Schema Registry URLs) as warnings.
-  Input files are limited to 1 MiB. `profile import NAME -f FILE` works as
-  before.
-- `profile import NAME -f FILE` reads `sasl.jaas.config` more carefully:
-  escaped quotes (`\"`), single-quoted and bare values, whole option names
-  (`password` no longer matches `truststorepassword`), and the SASL mechanism
-  from the login module when the file names none. Its JSON output adds
+  SASL settings under a PLAINTEXT or SSL protocol, several JAAS login
+  modules and REST logins that cannot go into their URL are warned about.
+  Input files are limited to 1 MiB; a leading `~` in PATH means the home
+  folder (also on Windows). `profile import NAME -f FILE` works as before.
+- `profile import NAME -f FILE` reads `sasl.jaas.config` the way the Java
+  client does: `//` and `/* */` comments, escapes (`\"`, `\\`, `\n`, octal),
+  single-quoted and bare values, the last of a repeated option, whole option
+  names (`password` no longer matches `truststorepassword`), the
+  `KafkaClient` section of a pasted JAAS file, and the SASL mechanism from
+  the login module when the file names none. Its JSON output adds
   `missing_secrets`, and imported profiles get a description naming the
   file.
 

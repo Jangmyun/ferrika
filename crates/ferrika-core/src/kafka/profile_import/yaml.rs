@@ -163,6 +163,14 @@ fn flatten_into(value: &Value, prefix: &str, out: &mut BTreeMap<String, String>)
                 out.insert(prefix.to_string(), joined.join(","));
             }
         }
+        // Empty values stay: `ssl.endpoint.identification.algorithm: ""`
+        // turns host name verification off and has to be noticed.
+        Value::Null if !prefix.is_empty() => {
+            out.insert(prefix.to_string(), String::new());
+        }
+        Value::String(text) if !prefix.is_empty() => {
+            out.insert(prefix.to_string(), text.trim().to_string());
+        }
         other => {
             if let (false, Some(text)) = (prefix.is_empty(), scalar(other)) {
                 out.insert(prefix.to_string(), text);

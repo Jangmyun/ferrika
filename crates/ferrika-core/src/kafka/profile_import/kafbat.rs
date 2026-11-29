@@ -11,6 +11,7 @@ use super::common::{finish, rest_url, Context, Draft};
 use super::yaml::{flatten, get, list, str_at, strings, truthy};
 use super::ImportReport;
 use crate::error::{KafkaError, KafkaResult};
+use crate::kafka::profile::split_url_credentials;
 
 const ENV_PREFIX: &str = "KAFKA_CLUSTERS_";
 
@@ -52,8 +53,10 @@ pub(super) fn parse(text: &str, ctx: &Context<'_>) -> KafkaResult<ImportReport> 
         let registries = strings(get(cluster, "schemaRegistry"));
         if let Some(first) = registries.first() {
             if registries.len() > 1 {
+                // The URL without a login it may carry.
+                let (shown, _) = split_url_credentials(first);
                 draft.warn(format!(
-                    "Took the first of {} Schema Registry URLs ({first})",
+                    "Took the first of {} Schema Registry URLs ({shown})",
                     registries.len()
                 ));
             }
@@ -62,6 +65,8 @@ pub(super) fn parse(text: &str, ctx: &Context<'_>) -> KafkaResult<ImportReport> 
                 Some(first.clone()),
                 auth.and_then(|a| str_at(a, "username")),
                 auth.and_then(|a| str_at(a, "password")),
+                "Schema Registry",
+                &mut draft.warnings,
             );
         }
         if get(cluster, "schemaRegistrySsl").is_some() {
@@ -92,6 +97,8 @@ pub(super) fn parse(text: &str, ctx: &Context<'_>) -> KafkaResult<ImportReport> 
                 str_at(first, "address"),
                 str_at(first, "username"),
                 str_at(first, "password"),
+                "Kafka Connect",
+                &mut draft.warnings,
             );
         }
 
@@ -101,6 +108,8 @@ pub(super) fn parse(text: &str, ctx: &Context<'_>) -> KafkaResult<ImportReport> 
                 Some(url),
                 auth.and_then(|a| str_at(a, "username")),
                 auth.and_then(|a| str_at(a, "password")),
+                "ksqlDB",
+                &mut draft.warnings,
             );
         }
         if get(cluster, "ksqldbServerSsl").is_some() {

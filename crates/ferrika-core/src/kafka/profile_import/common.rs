@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::{EnvLookup, ImportOptions, ImportSource, ProfileCandidate, SkippedEntry};
-use crate::kafka::config::{OAuthMethod, SaslMechanism};
+use crate::kafka::config::{OAuthMethod, SaslMechanism, SecurityProtocol};
 use crate::kafka::jaas;
 use crate::kafka::profile::{
     split_url_credentials, url_credentials, url_with_basic_auth, ClusterProfile,
@@ -92,9 +92,9 @@ impl Draft {
     }
 
     /// Sets a property the source's own fields name, unless the
-    /// properties map already has it.
+    /// properties map already has a value for it.
     pub fn set_default(&mut self, key: &str, value: Option<String>) {
-        if !self.props.contains_key(key) {
+        if !has_value(&self.props, key) {
             self.set(key, value);
         }
     }
@@ -105,19 +105,30 @@ impl Draft {
 }
 
 /// `url` with HTTP basic-auth credentials in it. A user without a password
-/// keeps an empty password, which [`finish`] reports as missing.
+/// keeps an empty password, which [`finish`] reports as missing. When the
+/// credentials cannot go into the URL (no `scheme://`, such as an
+/// unexpanded `${VAR}`, or credentials already in it), the URL stays as it
+/// is and `warnings` says so (`what` names the service; never the values).
 pub(super) fn rest_url(
     url: Option<String>,
     user: Option<String>,
     password: Option<String>,
+    what: &str,
+    warnings: &mut Vec<String>,
 ) -> Option<String> {
     let url = url.filter(|u| !u.trim().is_empty())?.trim().to_string();
-    match user.filter(|u| !u.is_empty()) {
-        Some(user) => Some(
-            url_with_basic_auth(&url, &user, password.as_deref().unwrap_or_default())
-                .unwrap_or(url),
-        ),
-        None => Some(url),
+    let Some(user) = user.filter(|u| !u.is_empty()) else {
+        return Some(url);
+    };
+    match url_with_basic_auth(&url, &user, password.as_deref().unwrap_or_default()) {
+        Some(with_auth) => Some(with_auth),
+        None => {
+            warnings.push(format!(
+                "The {what} basic-auth login (user '{user}') could not be added to its URL \
+                 (it has no scheme:// or holds a login already); set it after the import"
+            ));
+            Some(url)
+        }
     }
 }
 
@@ -142,12 +153,12 @@ pub(super) fn finish(
         reason,
     };
     let props = &mut draft.props;
-    if !props.contains_key("bootstrap.servers") {
+    if !has_value(props, "bootstrap.servers") {
         if let Some(list) = props.get("metadata.broker.list").cloned() {
             props.insert("bootstrap.servers".into(), list);
         }
     }
-    if !props.contains_key("bootstrap.servers") {
+    if !has_value(props, "bootstrap.servers") {
         return Err(skipped("no bootstrap servers".into()));
     }
     let mut warnings = std::mem::take(&mut draft.warnings);
@@ -169,6 +180,7 @@ pub(super) fn finish(
     }
     profile.read_only = draft.read_only;
     profile.description = Some(ctx.description());
+    protocol_checks(&profile, &mut warnings);
 
     let missing = secret_checks(&mut profile);
     placeholder_warnings(&profile, &mut warnings);
@@ -183,6 +195,30 @@ pub(super) fn finish(
         missing_secrets: missing,
         active_in_source: draft.active,
     })
+}
+
+/// Whether `key` is set to something other than blanks.
+fn has_value(props: &BTreeMap<String, String>, key: &str) -> bool {
+    props.get(key).is_some_and(|v| !v.trim().is_empty())
+}
+
+/// SASL settings under a protocol that does not use them: Kafka clients
+/// ignore SASL unless `security.protocol` is SASL_PLAINTEXT or SASL_SSL.
+fn protocol_checks(profile: &ClusterProfile, warnings: &mut Vec<String>) {
+    let Some(mechanism) = profile.sasl_mechanism else {
+        return;
+    };
+    if matches!(
+        profile.security_protocol,
+        SecurityProtocol::Plaintext | SecurityProtocol::Ssl
+    ) {
+        warnings.push(format!(
+            "SASL ({}) is set but security.protocol is {}, so the login is not used; set the \
+             protocol to SASL_SSL or SASL_PLAINTEXT if the cluster needs it",
+            mechanism.as_str(),
+            profile.security_protocol.as_str().to_ascii_uppercase()
+        ));
+    }
 }
 
 fn draft_name(name: &str) -> String {
@@ -224,6 +260,15 @@ fn jaas_checks(props: &mut BTreeMap<String, String>, warnings: &mut Vec<String>)
                      uses another SASL mechanism"
                 .to_string(),
         });
+    }
+    let modules = props
+        .get("sasl.jaas.config")
+        .map_or(0, |j| jaas::module_count(j));
+    if modules > 1 {
+        warnings.push(format!(
+            "sasl.jaas.config names {modules} login modules; Kafka clients take one, so only \
+             the first was read"
+        ));
     }
     if mechanism.is_some() || module.is_empty() {
         return;

@@ -30,6 +30,8 @@ pub(super) fn parse(text: &str, ctx: &Context<'_>) -> KafkaResult<ImportReport> 
                     str_at(registry, "url"),
                     str_at(registry, "basic-auth-username"),
                     str_at(registry, "basic-auth-password"),
+                    "Schema Registry",
+                    &mut draft.warnings,
                 );
                 if get(registry, "properties")
                     .is_some_and(|p| p.as_object().is_some_and(|m| !m.is_empty()))
@@ -96,5 +98,7 @@ fn first_service(
         str_at(first, "url"),
         str_any(first, &["basic-auth-username", "username"]),
         str_any(first, &["basic-auth-password", "password"]),
+        what,
+        warnings,
     )
 }

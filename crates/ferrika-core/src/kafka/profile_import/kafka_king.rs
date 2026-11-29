@@ -103,7 +103,13 @@ pub(super) fn parse(text: &str, ctx: &Context<'_>) -> KafkaResult<ImportReport> 
             ));
         }
         if let Some((url, user, password)) = &registry {
-            draft.schema_registry_url = rest_url(Some(url.clone()), user.clone(), password.clone());
+            draft.schema_registry_url = rest_url(
+                Some(url.clone()),
+                user.clone(),
+                password.clone(),
+                "Schema Registry",
+                &mut draft.warnings,
+            );
             draft.warn("Kafka-King's Schema Registry setting applies to all its connections; it was added to this profile");
         }
         match finish(draft, ctx) {

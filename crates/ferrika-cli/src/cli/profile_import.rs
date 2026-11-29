@@ -203,7 +203,9 @@ fn read_source(path: &str) -> anyhow::Result<String> {
             "standard input",
         )?);
     }
-    Ok(profile_import::read_file(std::path::Path::new(path))?)
+    Ok(profile_import::read_file(&profile_import::expand_home(
+        path,
+    ))?)
 }
 
 /// The files to read: the given paths, or the tool's usual file.

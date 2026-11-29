@@ -132,11 +132,17 @@ certificate verification, fixed OAuth tokens, non-Confluent Schema
 Registries, and the second and later Connect, ksqlDB or Schema Registry
 URLs (the first is taken). Broker names that look container-internal
 (`kafka:29092`) in AKHQ and Kafbat UI files are flagged. Input files are
-limited to 1 MiB.
+limited to 1 MiB. A PATH starting with `~` is read from the home folder
+(`USERPROFILE` on Windows), also when the shell leaves `~` as it is.
 
-In `sasl.jaas.config`, values may be double-quoted (with `\"` escapes),
-single-quoted or bare, and option names must match whole (`password` does
-not match `truststorepassword`). Without `sasl.mechanism`, the login module
+`sasl.jaas.config` is read as the Java client reads it: `//` and `/* */`
+comments are skipped, values may be double-quoted or single-quoted (with
+`\"`, `\\`, `\n` and octal escapes) or bare, a repeated option keeps its
+last value, and option names must match whole (`password` does not match
+`truststorepassword`). A pasted JAAS file uses its `KafkaClient` section.
+Kafka clients take one login module; with several, the first is read and a
+warning says so. SASL settings with `security.protocol` PLAINTEXT or SSL
+(where clients ignore them) are warned about too. Without `sasl.mechanism`, the login module
 decides: `PlainLoginModule` is PLAIN, `ScramLoginModule` SCRAM-SHA-512 (with
 a warning), `OAuthBearerLoginModule` OAUTHBEARER.
 
