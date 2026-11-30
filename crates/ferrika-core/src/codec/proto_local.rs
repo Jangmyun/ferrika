@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::proto_schema::{MessageId, ProtoSchema};
-use crate::codec::schema::DecodedPayload;
+use crate::codec::schema::{DecodeError, DecodedPayload};
 use crate::error::{KafkaError, KafkaResult};
 
 /// Where Protobuf message types come from and which topics use them; the
@@ -369,6 +369,8 @@ impl LocalProtobuf {
     /// Decodes `bytes` (a key or value of `topic`) when a rule names its
     /// type; `None` when none does. A record that does not decode as that
     /// type is shown by field number, or as text, with the reason in the label.
+    /// `error` is set when nothing could be decoded: a poison record when
+    /// the bytes are at fault, not one when the files did not load.
     pub fn decode(&self, topic: &str, part: RecordPart, bytes: &[u8]) -> Option<DecodedPayload> {
         let (rule, target) = self.rule_for(topic, part)?;
         let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -379,6 +381,10 @@ impl LocalProtobuf {
                 text: lossy(bytes),
                 label: format!("PROTOBUF {} (local types not loaded: {error})", target.name),
                 schema_ref: None,
+                error: Some(DecodeError {
+                    message: error.to_string(),
+                    poison: false,
+                }),
             });
         };
         let name = self.schema.message_full_name(id);
@@ -389,6 +395,10 @@ impl LocalProtobuf {
                     text: lossy(bytes),
                     label: format!("PROTOBUF {name} (local; not decoded: {reason})"),
                     schema_ref: None,
+                    error: Some(DecodeError {
+                        message: format!("decode failed: {reason}"),
+                        poison: true,
+                    }),
                 })
             }
         };
@@ -397,17 +407,23 @@ impl LocalProtobuf {
                 text: value.to_string(),
                 label: format!("PROTOBUF {name} (local)"),
                 schema_ref: None,
+                error: None,
             },
             Err(e) => match crate::codec::protobuf::decode_raw(body) {
                 Ok(value) => DecodedPayload {
                     text: value.to_string(),
                     label: format!("PROTOBUF {name} (local; fields by number: {e})"),
                     schema_ref: None,
+                    error: None,
                 },
                 Err(_) => DecodedPayload {
                     text: lossy(body),
                     label: format!("PROTOBUF {name} (local; decode failed: {e})"),
                     schema_ref: None,
+                    error: Some(DecodeError {
+                        message: format!("decode failed: {e}"),
+                        poison: true,
+                    }),
                 },
             },
         })
@@ -1250,5 +1266,50 @@ mod tests {
             &mut reader(&files()),
         );
         assert!(error.is_none() && local.load_error().is_none());
+    }
+
+    #[test]
+    fn a_load_failure_is_a_decode_error_but_not_poison() {
+        let broken = ProtobufDecoding {
+            proto_files: vec!["gone.proto".into()],
+            topics: vec![rule("orders", "shop.v1.Order")],
+            ..Default::default()
+        };
+        let (local, error) = LocalProtobuf::load_or_unavailable(&broken, &mut reader(&[]));
+        let error = error.expect("the file is missing").to_string();
+        let d = local
+            .decode(
+                "orders",
+                RecordPart::Value,
+                b"
+x",
+            )
+            .expect("the rule still matches");
+        // The record could not be decoded, but the bytes are not at fault.
+        assert!(d.failed());
+        assert_eq!(
+            d.error,
+            Some(DecodeError {
+                message: error,
+                poison: false,
+            })
+        );
+
+        // Files that load: a record decodes without an error, and bytes the
+        // rule cannot take (no wire-format header where one is required)
+        // make a poison record.
+        let local = LocalProtobuf::load(&config(rule("orders", "Order")), &mut reader(&files()))
+            .expect("the files load");
+        let d = local
+            .decode("orders", RecordPart::Value, &[])
+            .expect("the rule matches");
+        assert_eq!(d.error, None);
+        let mut strict = config(rule("orders", "Order"));
+        strict.topics[0].wire_header = WireHeader::Confluent;
+        let local = LocalProtobuf::load(&strict, &mut reader(&files())).expect("the files load");
+        let d = local
+            .decode("orders", RecordPart::Value, &[0x08, 1])
+            .expect("the rule matches");
+        assert!(d.error.as_ref().is_some_and(|e| e.poison), "{:?}", d.error);
     }
 }
