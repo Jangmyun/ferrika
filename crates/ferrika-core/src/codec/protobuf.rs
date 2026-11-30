@@ -30,6 +30,53 @@ pub fn skip_message_indexes(bytes: &[u8]) -> KafkaResult<&[u8]> {
     Ok(&bytes[pos..])
 }
 
+/// The body of a group whose start tag (field `number`, wire type 3) was
+/// just read at `pos`: the bytes up to its matching end-group tag, which
+/// `pos` is moved past. Nested groups are matched without recursion.
+pub(crate) fn group_body<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    number: u64,
+) -> KafkaResult<&'a [u8]> {
+    let start = *pos;
+    let mut open = vec![number];
+    loop {
+        let tag_at = *pos;
+        let tag = read_varint(bytes, pos).map_err(|_| err("group is not closed"))?;
+        let (inner, wire) = (tag >> 3, tag & 7);
+        match wire {
+            0 => {
+                read_varint(bytes, pos)?;
+            }
+            1 | 5 => {
+                let size = if wire == 1 { 8 } else { 4 };
+                *pos = pos
+                    .checked_add(size)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| err("field ends early"))?;
+            }
+            2 => {
+                let len = usize::try_from(read_varint(bytes, pos)?)
+                    .map_err(|_| err("length too large"))?;
+                *pos = pos
+                    .checked_add(len)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| err("length-delimited field ends early"))?;
+            }
+            3 => open.push(inner),
+            4 => {
+                if open.pop() != Some(inner) {
+                    return Err(err("end-group tag does not match its start"));
+                }
+                if open.is_empty() {
+                    return Ok(&bytes[start..tag_at]);
+                }
+            }
+            other => return Err(err(&format!("unsupported wire type {other}"))),
+        }
+    }
+}
+
 fn zigzag(v: u64) -> i64 {
     (v >> 1) as i64 ^ -((v & 1) as i64)
 }
@@ -86,6 +133,14 @@ fn decode_message(bytes: &[u8], depth: usize) -> KafkaResult<Value> {
                 pos += 4;
                 Value::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
             }
+            // A group (proto2, deprecated): its fields up to the matching
+            // end-group tag.
+            3 => {
+                let body = group_body(bytes, &mut pos, number)?;
+                decode_message(body, depth + 1)
+                    .unwrap_or_else(|_| Value::String(crate::model::format::to_hex(body)))
+            }
+            4 => return Err(err("end-group tag without a start")),
             other => return Err(err(&format!("unsupported wire type {other}"))),
         };
         let key = number.to_string();
@@ -143,5 +198,30 @@ mod tests {
             skip_message_indexes(&[0x00, 0x08, 0x01]).unwrap(),
             &[0x08, 0x01]
         );
+    }
+
+    #[test]
+    fn groups_decode_as_nested_messages_and_bad_ones_fail() {
+        // 1: 7, then group 2 { 1: 1, group 3 { 1: 2 } }, then 4: 9
+        let bytes = [
+            0x08, 0x07, // 1: 7
+            0x13, // start group 2
+            0x08, 0x01, // 1: 1
+            0x1b, 0x08, 0x02, 0x1c, // group 3 { 1: 2 }
+            0x14, // end group 2
+            0x20, 0x09, // 4: 9
+        ];
+        assert_eq!(
+            decode_raw(&bytes).unwrap(),
+            serde_json::json!({"1": 7, "2": {"1": 1, "3": {"1": 2}}, "4": 9})
+        );
+        // Not closed, closed by the wrong number, or an end without a start.
+        assert!(decode_raw(&[0x13, 0x08, 0x01]).is_err());
+        assert!(decode_raw(&[0x13, 0x08, 0x01, 0x1c]).is_err());
+        assert!(decode_raw(&[0x14]).is_err());
+        // Deeply nested groups do not recurse while they are matched.
+        let mut deep = vec![0x0b; 100_000];
+        deep.extend(vec![0x0c; 100_000]);
+        assert!(decode_raw(&deep).is_ok());
     }
 }

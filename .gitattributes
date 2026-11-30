@@ -1,3 +1,6 @@
 # Shell scripts keep LF so bash runs them from a Windows checkout too
 # (Git Bash and WSL choke on CRLF).
 *.sh text eol=lf
+
+# Compiled protobuf descriptor sets (test fixtures) are bytes, never text.
+*.binpb binary

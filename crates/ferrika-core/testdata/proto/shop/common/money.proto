@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package shop.common;
+
+enum Currency {
+  CURRENCY_UNSPECIFIED = 0;
+  KRW = 1;
+  USD = 2;
+}
+
+message Money {
+  int64 units = 1;
+  Currency currency = 2;
+}

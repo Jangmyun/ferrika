@@ -4,7 +4,7 @@ use tokio::sync::RwLock;
 
 use crate::codec::schema::{
     encode_with_schema, parse_avro_with_references, parse_confluent_wire_format, parse_definition,
-    DecodedPayload, SchemaDefinition,
+    DecodeError, DecodedPayload, SchemaDefinition,
 };
 use crate::error::{KafkaError, KafkaResult};
 use crate::model::schema::{SchemaRef, SchemaReference};
@@ -53,17 +53,36 @@ impl SchemaRegistryClient {
 
     /// Fetches schema definition by its global ID, checking memory cache first.
     pub async fn get_schema_by_id(&self, id: u32) -> KafkaResult<SchemaDefinition> {
+        match self.lookup_schema_by_id(id).await? {
+            IdLookup::Found(def) => Ok(def),
+            IdLookup::NotFound(e) => Err(e),
+        }
+    }
+
+    /// [`Self::get_schema_by_id`], telling apart the registry answering that
+    /// it has no schema with this id (`IdLookup::NotFound`) from a lookup
+    /// that failed otherwise (`Err`).
+    async fn lookup_schema_by_id(&self, id: u32) -> KafkaResult<IdLookup> {
         // 1. Check local cache
         {
             let cache = self.cache.read().await;
             if let Some(def) = cache.get(&id) {
-                return Ok(def.clone());
+                return Ok(IdLookup::Found(def.clone()));
             }
         }
 
         // 2. Fetch over HTTP
         let path = format!("/schemas/ids/{}", id);
-        let body = self.http_get(&path).await?;
+        let response = self.http_response("GET", &path, None).await?;
+        if !response.is_success() {
+            let error = registry_error(&response);
+            return if is_schema_not_found(&response) {
+                Ok(IdLookup::NotFound(error))
+            } else {
+                Err(error)
+            };
+        }
+        let body = response.body;
 
         let mut def = parse_definition(&body, false).map_err(|e| {
             KafkaError::schema(format!("Schema Registry response for ID {id}: {e}"))
@@ -77,7 +96,7 @@ impl SchemaRegistryClient {
             cache.insert(id, def.clone());
         }
 
-        Ok(def)
+        Ok(IdLookup::Found(def))
     }
 
     /// Fills `resolved_references` with the text of every schema `def`
@@ -508,6 +527,24 @@ impl SchemaRegistryClient {
     }
 }
 
+/// What a lookup of a schema id found.
+enum IdLookup {
+    Found(SchemaDefinition),
+    /// The registry has no schema with this id (the error says so).
+    NotFound(KafkaError),
+}
+
+/// Whether a response says the schema id does not exist: HTTP 404 with the
+/// registry error code 40403 ("Schema not found"). A 404 without it (a
+/// wrong registry URL path, a proxy) is not taken as an answer about the id.
+fn is_schema_not_found(response: &crate::kafka::http::Response) -> bool {
+    response.status == 404
+        && serde_json::from_str::<serde_json::Value>(&response.body)
+            .ok()
+            .and_then(|v| v.get("error_code").and_then(serde_json::Value::as_i64))
+            == Some(40403)
+}
+
 /// The error for a non-2xx registry response.
 fn registry_error(response: &crate::kafka::http::Response) -> KafkaError {
     KafkaError::schema(format!(
@@ -614,10 +651,38 @@ pub struct PayloadDecoder {
     avro: HashMap<u32, AvroWithReferences>,
     /// Parsed Protobuf schemas (or why one could not be used), by schema id.
     proto: HashMap<u32, KafkaResult<crate::codec::proto_schema::ProtoSchema>>,
-    /// Schema ids whose lookup failed, with the error and when: asked again
-    /// only after [`LOOKUP_RETRY_AFTER`], so an unreachable registry does
-    /// not cost a timeout on every record.
-    failed: HashMap<u32, (String, std::time::Instant)>,
+    /// Schema ids whose lookup failed, with the error, whether the registry
+    /// answered that the id does not exist, and when: asked again only
+    /// after [`LOOKUP_RETRY_AFTER`], so an unreachable registry does not
+    /// cost a timeout on every record.
+    failed: HashMap<u32, (String, bool, std::time::Instant)>,
+    /// Protobuf message types from local files, by topic
+    /// ([`Self::decode_record`]); they win over the registry.
+    local: Option<crate::codec::proto_local::LocalProtobuf>,
+}
+
+/// Loads the `.proto` files and descriptor sets `config` names from disk
+/// and checks its topic rules.
+pub fn load_local_protobuf(
+    config: &crate::codec::proto_local::ProtobufDecoding,
+) -> KafkaResult<crate::codec::proto_local::LocalProtobuf> {
+    crate::codec::proto_local::LocalProtobuf::load(
+        config,
+        &mut crate::files::read_with_canonical_path,
+    )
+}
+
+/// [`load_local_protobuf`], but files that do not load leave the topics
+/// their rules match undecoded with the error in the label instead of
+/// failing ([`crate::codec::proto_local::LocalProtobuf::load_or_unavailable`]);
+/// the error is returned to warn about once.
+pub fn load_local_protobuf_or_unavailable(
+    config: &crate::codec::proto_local::ProtobufDecoding,
+) -> (crate::codec::proto_local::LocalProtobuf, Option<KafkaError>) {
+    crate::codec::proto_local::LocalProtobuf::load_or_unavailable(
+        config,
+        &mut crate::files::read_with_canonical_path,
+    )
 }
 
 /// How long a failed schema lookup is remembered.
@@ -632,7 +697,40 @@ impl PayloadDecoder {
             avro: HashMap::new(),
             proto: HashMap::new(),
             failed: HashMap::new(),
+            local: None,
         }
+    }
+
+    /// Decodes the topics `local` has rules for with its message types
+    /// (see [`Self::decode_record`]).
+    pub fn with_local_protobuf(mut self, local: crate::codec::proto_local::LocalProtobuf) -> Self {
+        self.local = Some(local);
+        self
+    }
+
+    /// Whether this decoder can decode anything: it has a Schema Registry
+    /// or local Protobuf types.
+    pub fn is_active(&self) -> bool {
+        self.registry.is_some() || self.local.is_some()
+    }
+
+    /// Decodes a key or value of `topic`: with the local Protobuf type a
+    /// rule names for it, else like [`Self::decode`] (wire format through
+    /// the registry). `None` when neither applies.
+    pub async fn decode_record(
+        &mut self,
+        topic: &str,
+        part: crate::codec::proto_local::RecordPart,
+        bytes: &[u8],
+    ) -> Option<DecodedPayload> {
+        if let Some(decoded) = self
+            .local
+            .as_ref()
+            .and_then(|local| local.decode(topic, part, bytes))
+        {
+            return Some(decoded);
+        }
+        self.decode(bytes).await
     }
 
     /// Gives every Schema Registry request at most `timeout` (`--timeout`).
@@ -651,27 +749,40 @@ impl PayloadDecoder {
                 text: text_body(),
                 label: format!("schema {id} (no Schema Registry in this profile)"),
                 schema_ref: None,
+                error: None,
             });
         };
-        let failed = |error: &str| DecodedPayload {
+        // Only a registry that answered "no such schema" makes it a poison
+        // record; a timeout or an outage may pass.
+        let failed = |error: &str, not_found: bool| DecodedPayload {
             text: text_body(),
             label: format!("schema {id} (lookup failed: {error})"),
             schema_ref: None,
+            error: Some(DecodeError {
+                message: format!("lookup failed: {error}"),
+                poison: not_found,
+            }),
         };
-        if let Some((error, at)) = self.failed.get(&id) {
+        if let Some((error, not_found, at)) = self.failed.get(&id) {
             if at.elapsed() < LOOKUP_RETRY_AFTER {
-                return Some(failed(error));
+                return Some(failed(error, *not_found));
             }
         }
-        let def = match registry.get_schema_by_id(id).await {
+        let lookup = match registry.lookup_schema_by_id(id).await {
+            Ok(IdLookup::Found(def)) => Ok(def),
+            Ok(IdLookup::NotFound(e)) => Err((e, true)),
+            Err(e) => Err((e, false)),
+        };
+        let def = match lookup {
             Ok(def) => {
                 self.failed.remove(&id);
                 def
             }
-            Err(e) => {
+            Err((e, not_found)) => {
                 let error = e.to_string();
-                let payload = failed(&error);
-                self.failed.insert(id, (error, std::time::Instant::now()));
+                let payload = failed(&error, not_found);
+                self.failed
+                    .insert(id, (error, not_found, std::time::Instant::now()));
                 return Some(payload);
             }
         };
@@ -688,11 +799,16 @@ impl PayloadDecoder {
                                 text: value.to_string(),
                                 label: format!("AVRO schema {id}"),
                                 schema_ref: Some(SchemaRef::id(id)),
+                                error: None,
                             },
                             Err(e) => DecodedPayload {
                                 text: text_body(),
                                 label: format!("AVRO schema {id} (decode failed: {e})"),
                                 schema_ref: Some(SchemaRef::id(id)),
+                                error: Some(DecodeError {
+                                    message: format!("decode failed: {e}"),
+                                    poison: true,
+                                }),
                             },
                         }
                     }
@@ -700,6 +816,10 @@ impl PayloadDecoder {
                         text: text_body(),
                         label: format!("AVRO schema {id} (unusable schema: {e})"),
                         schema_ref: Some(SchemaRef::id(id)),
+                        error: Some(DecodeError {
+                            message: format!("unusable schema: {e}"),
+                            poison: true,
+                        }),
                     },
                 })
             }
@@ -707,6 +827,7 @@ impl PayloadDecoder {
                 text: text_body(),
                 label: format!("JSON schema {id}"),
                 schema_ref: Some(SchemaRef::id(id)),
+                error: None,
             }),
             "PROTOBUF" => {
                 let parsed = self.proto.entry(id).or_insert_with(|| {
@@ -733,6 +854,7 @@ impl PayloadDecoder {
                             id,
                             message: Some(name).filter(|n| !n.is_empty()),
                         }),
+                        error: None,
                     },
                     // Fall back to field numbers.
                     Err(reason) => {
@@ -743,11 +865,16 @@ impl PayloadDecoder {
                                 text: value.to_string(),
                                 label: format!("PROTOBUF schema {id} (fields by number: {reason})"),
                                 schema_ref: Some(SchemaRef::id(id)),
+                                error: None,
                             },
                             Err(e) => DecodedPayload {
                                 text: text_body(),
                                 label: format!("PROTOBUF schema {id} (decode failed: {e})"),
                                 schema_ref: Some(SchemaRef::id(id)),
+                                error: Some(DecodeError {
+                                    message: format!("decode failed: {e}"),
+                                    poison: true,
+                                }),
                             },
                         }
                     }
@@ -757,6 +884,7 @@ impl PayloadDecoder {
                 text: text_body(),
                 label: format!("{other} schema {id} (not decoded)"),
                 schema_ref: Some(SchemaRef::id(id)),
+                error: None,
             }),
         }
     }
@@ -1002,11 +1130,91 @@ mod decoder_tests {
         let bytes = encode_confluent_wire_format(9, b"{}");
         let first = decoder.decode(&bytes).await.unwrap();
         assert!(first.label.contains("lookup failed"), "{}", first.label);
-        let (_, at) = decoder.failed[&9].clone();
+        assert!(first.failed());
+        let error = first.error.clone().unwrap();
+        assert!(error.message.starts_with("lookup failed: "), "{error}");
+        // An unreachable registry says nothing about the record.
+        assert!(!error.poison);
+        let (_, _, at) = decoder.failed[&9].clone();
         let second = decoder.decode(&bytes).await.unwrap();
         assert_eq!(second.label, first.label);
+        assert_eq!(second.error, first.error);
         // Answered from the remembered failure, not a new request.
-        assert_eq!(decoder.failed[&9].1, at);
+        assert_eq!(decoder.failed[&9].2, at);
+    }
+
+    /// A registry answering every request with `status` and `body`.
+    async fn registry_answering(status: &'static str, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn only_a_schema_the_registry_does_not_have_makes_a_poison_record() {
+        let bytes = encode_confluent_wire_format(9, b"{}");
+        for (status, body, poison) in [
+            (
+                "404 Not Found",
+                r#"{"error_code":40403,"message":"Schema 9 not found"}"#,
+                true,
+            ),
+            // A 404 that is not about the id (wrong path, a proxy).
+            (
+                "404 Not Found",
+                r#"{"error_code":40401,"message":"Subject not found"}"#,
+                false,
+            ),
+            ("404 Not Found", "<html>nothing here</html>", false),
+            (
+                "500 Internal Server Error",
+                r#"{"error_code":50001,"message":"store error"}"#,
+                false,
+            ),
+        ] {
+            let url = registry_answering(status, body).await;
+            let mut decoder = PayloadDecoder::new(Some(&url));
+            let decoded = decoder.decode(&bytes).await.unwrap();
+            let error = decoded.error.unwrap();
+            assert!(error.message.starts_with("lookup failed: "), "{error}");
+            assert_eq!(error.poison, poison, "{status} {body}: {error}");
+            // The remembered failure keeps the answer.
+            let again = decoder.decode(&bytes).await.unwrap();
+            assert_eq!(again.error.unwrap().poison, poison);
+        }
+        // `get_schema_by_id` still reports a missing id as an error.
+        let url = registry_answering(
+            "404 Not Found",
+            r#"{"error_code":40403,"message":"Schema 9 not found"}"#,
+        )
+        .await;
+        let err = SchemaRegistryClient::new(&url)
+            .get_schema_by_id(9)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("404") && err.contains("Schema 9 not found"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -1026,6 +1234,7 @@ mod decoder_tests {
             avro: HashMap::new(),
             proto: HashMap::new(),
             failed: HashMap::new(),
+            local: None,
         };
         // zig-zag 21 = 42
         let bytes = encode_confluent_wire_format(7, &[84]);
@@ -1033,7 +1242,27 @@ mod decoder_tests {
         assert_eq!(decoded.text, r#"{"n":42}"#);
         assert_eq!(decoded.label, "AVRO schema 7");
         assert_eq!(decoded.schema_ref, Some(SchemaRef::id(7)));
+        assert_eq!(decoded.error, None);
         assert!(decoder.decode(b"plain text").await.is_none());
+        // A big-endian long key (5) is not schema id 0: no lookup, no failure.
+        assert!(decoder.decode(&5i64.to_be_bytes()).await.is_none());
+        // Bytes that do not match the schema: the raw body and the reason.
+        let broken = encode_confluent_wire_format(7, &[]);
+        let decoded = decoder.decode(&broken).await.unwrap();
+        assert!(decoded.failed());
+        assert!(
+            decoded
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message.starts_with("decode failed: ") && e.poison),
+            "{:?}",
+            decoded.error
+        );
+        assert!(
+            decoded.label.contains("(decode failed: "),
+            "{}",
+            decoded.label
+        );
 
         let proto = SchemaDefinition {
             id: 8,
@@ -1050,12 +1279,14 @@ mod decoder_tests {
             avro: HashMap::new(),
             proto: HashMap::new(),
             failed: HashMap::new(),
+            local: None,
         };
         // Message index list [0], then field 1 = 42.
         let bytes = encode_confluent_wire_format(8, &[0x00, 0x08, 42]);
         let decoded = decoder.decode(&bytes).await.unwrap();
         assert_eq!(decoded.text, r#"{"n":42}"#);
         assert_eq!(decoded.label, "PROTOBUF schema 8 (M)");
+        assert!(!decoded.failed());
         assert_eq!(
             decoded.schema_ref,
             Some(SchemaRef {
@@ -1070,5 +1301,56 @@ mod decoder_tests {
         assert_eq!(decoded.text, r#"{"a":1}"#);
         assert!(decoded.label.contains("no Schema Registry"));
         assert_eq!(decoded.schema_ref, None);
+        // Nothing was tried, so nothing failed.
+        assert!(!decoded.failed());
+    }
+
+    #[tokio::test]
+    async fn local_protobuf_rules_win_and_other_topics_fall_back() {
+        use crate::codec::proto_local::{
+            LocalProtobuf, ProtoTopicRule, ProtobufDecoding, RecordPart,
+        };
+        let config = ProtobufDecoding {
+            proto_files: vec!["m.proto".into()],
+            topics: vec![ProtoTopicRule {
+                topic: "events.*".into(),
+                value_type: Some("M".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut read = |_: &std::path::Path| {
+            Ok((
+                std::path::PathBuf::from("m.proto"),
+                b"message M { int32 n = 1; }".to_vec(),
+            ))
+        };
+        let local = LocalProtobuf::load(&config, &mut read).unwrap();
+        let mut decoder = PayloadDecoder::new(None).with_local_protobuf(local);
+        assert!(decoder.is_active());
+        // Raw protobuf, and the same behind a wire-format header.
+        for bytes in [
+            vec![0x08, 42],
+            encode_confluent_wire_format(8, &[0x00, 0x08, 42]),
+        ] {
+            let decoded = decoder
+                .decode_record("events.a", RecordPart::Value, &bytes)
+                .await
+                .unwrap();
+            assert_eq!(decoded.text, r#"{"n":42}"#);
+            assert_eq!(decoded.label, "PROTOBUF M (local)");
+        }
+        // Keys, and other topics, go the registry way.
+        assert!(decoder
+            .decode_record("events.a", RecordPart::Key, &[0x08, 42])
+            .await
+            .is_none());
+        let wire = encode_confluent_wire_format(3, br#"{"a":1}"#);
+        let decoded = decoder
+            .decode_record("other", RecordPart::Value, &wire)
+            .await
+            .unwrap();
+        assert!(decoded.label.contains("no Schema Registry"));
+        assert!(!PayloadDecoder::new(None).is_active());
     }
 }

@@ -111,12 +111,12 @@ still starting can answer.
 
 | Task | Commands |
 | --- | --- |
-| Clusters and profiles | `profile` (add, use, show, import a client `.properties` file, read-only guard), `cluster`, `topology` |
+| Clusters and profiles | `profile` (add, use, show, import a client `.properties` file, read-only guard; TLS from PEM files or Java JKS/PKCS#12 keystores), `cluster`, `topology` |
 | Topics | `topics` (list, describe, create, clone, config, purge, delete, histogram, analyze, ...), `compact`, `reassign` |
 | Records | `produce`, `consume` (regex, key, header and `--where` expression filters), `generate`, `mirror`, `transform` (filter, reshape and mask while copying), `dump`, `restore`, `diff`, `dlq`, `trace`, `probe` |
 | Consumer groups | `monitor`, `top`, `offset` (inspect and reset); classic, KIP-848 consumer-protocol and share groups on Kafka 4 |
 | Checks | `health` (exit code for CI), `lint` (config rules with fixes), `report`, `crypto audit` (PII scan), `bench` |
-| Schemas and integrations | `schema`, `connect`, `acl`, `quota`, `user` |
+| Schemas and integrations | `schema`, `connect`, `acl`, `quota`, `user`; Protobuf from local `.proto` files or descriptor sets without a registry (`consume --proto-file`, `profile protobuf`) |
 | Change safety | `audit`, `history`, `undo`, `policy` |
 | AI assistants | `mcp` |
 | RabbitMQ (preview) | `rabbit` (queues, exchanges, bindings, peek, publish, DLQ inspect and redrive; queue, exchange and binding changes with history and undo; separate RabbitMQ profiles) |
@@ -209,6 +209,17 @@ processor: no joins, windows or exactly-once delivery. See
 claude mcp add ferrika-prod -- ferrika -p prod mcp
 ```
 
+## Agent Skills
+
+[skills/](skills/README.md) holds workflows for coding agents (Claude Code
+and other Agent Skills readers) that drive the CLI: consumer lag triage,
+"why is there no data", safe offset resets, Kafka DLQ redrive, incident
+reports, config lint, topic replay and RabbitMQ DLQ redrive. Each runs
+read-only commands first, previews every change, waits for the user's
+approval and stops on a policy refusal. Copy a skill's directory into
+`~/.claude/skills/` or a project's `.claude/skills/`. A test parses every
+command in them against the CLI, so they follow its changes.
+
 ## Building
 
 The repository is a Cargo workspace. The root manifest is virtual, so select
@@ -253,7 +264,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-An end-to-end smoke test (Python 3, standard library only) runs 35 checks of
+An end-to-end smoke test (Python 3, standard library only) runs 52 checks of
 the built binary against a throw-away Kafka:
 
 ```bash
