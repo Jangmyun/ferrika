@@ -1,0 +1,57 @@
+width: 1248
+height: 768
+language: en-US
+theme: dark
+connects:
+- id: 1
+  name: dev
+  bootstrapservers:
+  - kafka.dev.example.com:9092
+  tls: disable
+  skiptlsverify: "false"
+  tlscertfile: ""
+  tlskeyfile: ""
+  tlscafile: ""
+  sasl: enable
+  saslmechanism: SCRAM-SHA-256
+  sasluser: dev-user
+  saslpwd: dev-pwd
+  kerberosuserkeytab: ""
+  kerberoskrb5conf: ""
+  kerberosuser: ""
+  kerberosrealm: ""
+  kerberosservicename: ""
+  usessh: "false"
+  sshhost: ""
+  sshport: 0
+  sshuser: ""
+  sshpassword: ""
+  sshkeyfile: ""
+- id: 2
+  name: secure
+  bootstrapservers:
+  - b1.example.com:9093
+  - b2.example.com:9093
+  tls: enable
+  skiptlsverify: "true"
+  tlscafile: /certs/ca.pem
+  tlscertfile: /certs/client.pem
+  tlskeyfile: /certs/client.key
+  sasl: disable
+  usessh: "true"
+  sshhost: bastion.example.com
+  sshport: 22
+  sshuser: ops
+- id: 3
+  name: kerberized
+  bootstrapservers: [kdc-kafka.example.com:9092]
+  tls: disable
+  sasl: enable
+  saslmechanism: GSSAPI
+  kerberosuserkeytab: /etc/app.keytab
+  kerberosuser: app
+  kerberosrealm: EXAMPLE.COM
+schema_registry:
+  url: https://sr.example.com
+  user: sr-user
+  pass: sr-pass

@@ -68,8 +68,9 @@ Ferrika looks in a machine-wide directory that normal users cannot write:
   `on_expiry`, `read_only_brokers`, `audit_forward`, `audit_anchor`,
   `anchor_required`, `export`, `export_clusters`, `watermark`,
   `watermark_text`, `environments`, `default_environment`, `copy_down`;
-  below). Rules left at their defaults are not written
-  out, so they do not make a policy format 2.
+  below), or 3 when it has `mask_rules` (see
+  [Custom masking rules](#custom-masking-rules-format-3)). Rules left at
+  their defaults are not written out, so they do not make a policy format 2.
 - `key_id`: first 16 hex digits of SHA-256 of the public key.
 - `signature`: Ed25519 over the exact bytes of the `payload` string, so no
   JSON canonicalisation is involved.
@@ -95,7 +96,7 @@ Ferrika looks in a machine-wide directory that normal users cannot write:
 |---|---|
 | `read_only` | Globs (`*`, `?`, case-insensitive) matched against the profile name and each bootstrap address (`prod-*`, `*.prod.corp:*`). `*` = everything. Every change to a match is refused. The profile name is chosen by the user, so a name glob alone can be avoided by renaming a profile; use `read_only_brokers` for clusters that must stay read-only. |
 | `read_only_brokers` | v2, optional: globs matched against broker addresses only, never the profile name (see [Read-only brokers](#read-only-brokers-format-2)). |
-| `forbid` | Categories refused everywhere: `topics.create`, `topics.delete`, `topics.purge`, `topics.alter` (partitions, replication, leader election, reassignment), `config.change`, `produce` (also generate, mirror, restore, probe, bench produce, DLQ redrive), `offsets.reset`, `offsets.commit` (`consume --group`, which commits the group's offsets), `groups.delete`, `acl.change`, `users.change`, `quota.change`, `schema.change`, `connect.change`, `messages.peek` (RabbitMQ: `rabbit peek`, `rabbit dlq inspect` and the `rabbit dlq redrive` preview, which take messages and requeue them; MCP `rabbit_peek` and `rabbit_dlq_inspect`; the MCP `rabbit_dlq_redrive` plan reads no message), `messages.move` (RabbitMQ: `rabbit dlq redrive --execute` and MCP `rabbit_dlq_redrive`, which also need `produce` allowed since they republish), `messages.delete` (MQTT: `mqtt retained clear`, which deletes a topic's retained message by publishing an empty one, and so also needs `produce` allowed), RabbitMQ topology: `queues.create` (`rabbit queue declare`), `queues.delete` (`rabbit queue delete`), `queues.purge` (`rabbit queue purge`), `exchanges.create` (`rabbit exchange declare`), `exchanges.delete` (`rabbit exchange delete`), `bindings.change` (`rabbit bind`, `rabbit unbind`), and ksqlDB: `ksql.create`, `ksql.drop`, `ksql.insert` (also needs `produce`), `ksql.terminate` (also `PAUSE`/`RESUME`) and `ksql.alter` (ksqlDB statements run with `ksql exec`; `DELETE TOPIC` also needs `topics.delete`, `CREATE ... AS SELECT` `topics.create`, connectors `connect.change`, and an unrecognised statement every one of these; see the ksqlDB section of docs/CLI.md); `*` = every change. `rabbit publish`, MCP `rabbit_publish` and `mqtt pub` are `produce`; `mqtt sub` and `mqtt retained` are reads (clean sessions, no shared subscriptions) that pass the export gate. `rabbit undo` is checked under the categories of what it does (undoing a queue declaration is `queues.delete`, undoing a deletion `queues.create` plus `bindings.change`). `messages.peek` and `messages.move` are new in 0.2.0: builds before 0.2.0 do not know them and treat a policy that names them as invalid (strictest mode). `messages.delete`, the six topology categories and the five `ksql.*` categories are new after 0.2.0: builds up to 0.2.0 do not know them and treat a policy that names them as invalid (strictest mode), so roll such a policy out only once every client runs a newer build. |
+| `forbid` | Categories refused everywhere: `topics.create`, `topics.delete`, `topics.purge`, `topics.alter` (partitions, replication, leader election, reassignment), `config.change`, `produce` (also generate, mirror, restore, probe, bench produce, DLQ redrive), `offsets.reset`, `offsets.commit` (`consume --group`, which commits the group's offsets), `groups.delete`, `acl.change`, `users.change`, `quota.change`, `schema.change`, `connect.change` (connector configs, pause, resume, restart, stop, delete, and resetting or setting connector offsets: a connector's offsets are its own state, changed through the Connect REST API like its config), `messages.peek` (RabbitMQ: `rabbit peek`, `rabbit dlq inspect` and the `rabbit dlq redrive` preview, which take messages and requeue them; MCP `rabbit_peek` and `rabbit_dlq_inspect`; the MCP `rabbit_dlq_redrive` plan reads no message), `messages.move` (RabbitMQ: `rabbit dlq redrive --execute` and MCP `rabbit_dlq_redrive`, which also need `produce` allowed since they republish), `messages.delete` (MQTT: `mqtt retained clear`, which deletes a topic's retained message by publishing an empty one, and so also needs `produce` allowed), RabbitMQ topology: `queues.create` (`rabbit queue declare`), `queues.delete` (`rabbit queue delete`), `queues.purge` (`rabbit queue purge`), `exchanges.create` (`rabbit exchange declare`), `exchanges.delete` (`rabbit exchange delete`), `bindings.change` (`rabbit bind`, `rabbit unbind`), and ksqlDB: `ksql.create`, `ksql.drop`, `ksql.insert` (also needs `produce`), `ksql.terminate` (also `PAUSE`/`RESUME`) and `ksql.alter` (ksqlDB statements run with `ksql exec`; `DELETE TOPIC` also needs `topics.delete`, `CREATE ... AS SELECT` `topics.create`, connectors `connect.change`, and an unrecognised statement every one of these; see the ksqlDB section of docs/CLI.md); `*` = every change. `rabbit publish`, MCP `rabbit_publish` and `mqtt pub` are `produce`; `mqtt sub` and `mqtt retained` are reads (clean sessions, no shared subscriptions) that pass the export gate. `rabbit undo` is checked under the categories of what it does (undoing a queue declaration is `queues.delete`, undoing a deletion `queues.create` plus `bindings.change`). `messages.peek` and `messages.move` are new in 0.2.0: builds before 0.2.0 do not know them and treat a policy that names them as invalid (strictest mode). `messages.delete`, the six topology categories and the five `ksql.*` categories are new after 0.2.0: builds up to 0.2.0 do not know them and treat a policy that names them as invalid (strictest mode), so roll such a policy out only once every client runs a newer build. |
 | `masking` | `optional` (default) or `enforced`: PII stays masked in the desktop app's Message Studio, `consume`, `dlq`, `diff`, `trace`, `compact` and MCP; `dump` is refused, and so are `mirror` without `--mask` and `transform` without `--mask` as its first step. |
 | `unmask` | With enforced masking: `allowed`, `with_reason` (the desktop app asks for a reason and records `record.unmask`), `forbidden` (the toggle is disabled). |
 | `audit` | `optional` or `required`: a CLI change whose audit entry cannot be written is refused, and so is a desktop app unmask. The desktop app checks that the audit log can be written before it runs a change and refuses it otherwise ("Refused by company policy: the audit log cannot be written (audit: required)"). |
@@ -112,6 +113,7 @@ Ferrika looks in a machine-wide directory that normal users cannot write:
 | `environments` | v2, optional: environment tiers by name, each with the clusters it covers (`profiles`, `brokers` globs) and its own `read_only` and `forbid` (see [Environments](#environments-format-2)). |
 | `default_environment` | v2, optional: the environment of a cluster no environment matches. |
 | `copy_down` | v2, optional: `allow` (default), `masked` or `forbid`: what a record copy from a higher tier to a lower one needs. |
+| `mask_rules` | v3, optional: the company's own masking rules, applied before the built-in PII detection (see [Custom masking rules](#custom-masking-rules-format-3)). |
 
 Unknown rule names or categories make the policy invalid (fail closed), so a
 typo cannot silently weaken it.
@@ -392,6 +394,153 @@ unmasked" and give production stricter rules than the global ones.
   machine before installing a policy that uses environments.
 
 
+### Custom masking rules (format 3)
+
+The built-in detection finds card numbers, e-mail addresses, resident and
+phone numbers, secrets and names by their keys. `mask_rules` adds what only
+the company knows: an internal customer number, a field that must vanish,
+a header that carries a card number, or a field the detection should leave
+alone.
+
+```json
+"mask_rules": [
+  { "id": "customer-email", "field": "$.customer.email", "action": "email_domain_only",
+    "note": "support needs the domain" },
+  { "id": "iban", "field": "**.iban", "action": { "keep_last": 4 } },
+  { "id": "card-header", "field": "header:x-card-number", "action": { "replace": "[CARD]" } },
+  { "id": "order-ref", "pattern": "ORD-[0-9]{6}", "action": "mask" },
+  { "id": "internal-notes", "field": "$.internal_notes", "action": "remove" },
+  { "id": "public-contact", "field": "$.support.email", "action": "keep" }
+]
+```
+
+`ferrika policy example --mask-rules` prints a policy with these rules.
+
+| Field | Meaning |
+|---|---|
+| `id` | 1–64 letters, digits, `-`, `_` or `.`; unique. Shown by `policy preview`. |
+| `field` | Where the rule applies: a JSON path in a record key or payload, or `header:<name>`. |
+| `pattern` | A regular expression ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax), up to 1000 bytes); the action applies to each match inside text values. |
+| `action` | `"remove"`, `{"replace": "TEXT"}` (up to 256 characters), `"mask"`, `{"keep_last": N}` (1–64), `"email_domain_only"` or `"keep"`. |
+| `note` | Free text for readers of the policy (up to 500 characters). |
+
+A rule needs `field`, `pattern` or both.
+
+**Paths.** `$` is the whole document, `$.a.b` the field `b` inside `a`.
+Arrays are passed through: `$.items.sku` (also written `$.items[*].sku`)
+is the `sku` of every item, and `$[*].email` the `email` of every element
+of a top-level array. `*` is any one key, `**` any number of keys
+(`**.iban` is an `iban` field at any depth). Keys are matched exactly
+(case-sensitive); array indexes (`[0]`) and keys with a `.` are not
+supported. A JSON document inside a string field (`"data": "{\"email\": …}"`)
+is passed through too: `$.data.email` reaches it. `$` paths apply to record
+keys and payloads, not to JSON header values.
+
+**Headers.** `header:x-card` matches the header named `x-card`, ignoring
+case, surrounding whitespace and invisible characters (zero-width spaces
+and joiners, direction marks, the byte order mark, the soft hyphen), as
+the built-in header rules do; `*` matches any run of characters
+(`header:x-internal-*`). Binary header values stay hidden whole whatever
+the rule.
+
+**Actions.**
+
+| Action | On a whole value (`field` without `pattern`) | On each `pattern` match |
+|---|---|---|
+| `remove` | The field is dropped from its object (a header value becomes empty; at `$` the document becomes `null`). | The match is cut out. |
+| `replace` | The value becomes the text. | The match becomes the text. |
+| `mask` | Every letter and digit becomes `*`; separators stay (`AB-12` → `**-**`). | The same, on the match. |
+| `keep_last` | Like `mask`, keeping the last N letters and digits (`****-1234`), but never more than half of them (`keep_last: 4` on `1234` gives `**34`). | The same, on the match. |
+| `email_domain_only` | `kim@corp.com` → `***@corp.com`; text without `@`, or whose part after the last `@` is not domain-shaped (letters, digits, `-`, `.`), is masked whole. | The same, on the match. |
+| `keep` | The built-in detection is off for the value and everything below it; the other custom rules still apply there. | Not allowed (`keep` takes no `pattern`). |
+
+On an object or array, `mask`, `keep_last` and `email_domain_only` change
+every string and number inside it, keeping its shape; numbers become
+strings. What these three actions leave visible still gets the built-in
+detection: a card number in the tail `keep_last` keeps, a "domain" that is
+not one, and the members and keys of an object (a `password` inside a
+masked object is hidden whole). The field the rule names is judged by its
+text only, not by its key, so `keep_last: 4` on `card_number` shows the
+last four digits. `replace` text is not masked again.
+
+`keep` needs a `field` that names at least one key or header: `$`, `**`,
+`$.*` or `header:*` alone are refused, since they would turn the built-in
+detection off for every record.
+
+**Order.** For each field, the first rule without a `pattern` and other
+than `keep` whose path matches decides the value alone: no later rule looks
+at it or anything below it, and the built-in detection only at what it left
+visible (see above). Such a rule wins over a `keep` rule for the same
+field whatever their order. Fields no such rule matches get the pattern
+rules that apply there (those without a `field`, and those whose `field`
+matches the field or one of its parents), in policy order, and then the
+built-in detection as before, unless a `keep` rule matches the field or one
+of its parents: then the built-in detection is skipped, but the field rules
+below it and the pattern rules still apply (a `keep` on `$.support` does not
+cancel a `remove` on `$.support.ssn`). A plain-text key or value (not
+JSON) is the document `$`: it gets the rules for `$` (and `**`) and the
+pattern rules without a `field`; header values get the pattern rules
+without a `field` and the pattern rules for
+their header, then the built-in header rules (skipped for a header a `keep`
+rule names). Object keys get the pattern rules active there and then the
+built-in detection.
+
+**Limits.** At most 200 rules. Rust regular expressions run in linear time
+(no backtracking), and each compiled pattern is limited to 256 KiB, so a
+rule cannot make masking hang. Rules apply to every topic and cluster; a
+per-topic scope is planned.
+
+**Where they apply.** Everywhere a record is masked (the desktop app's
+Message Studio, `consume`, `dlq`, `diff`, `trace`, `compact`, `mirror
+--mask`, `transform --mask`, ksqlDB, RabbitMQ and MQTT views, MCP),
+whether masking is enforced or chosen with `--mask-pii`. With `masking:
+optional` and no `--mask-pii`, nothing is masked, as before. `crypto audit`
+reports the built-in detection only.
+
+**Strictest mode.** A policy that cannot be verified (bad signature,
+tampered, unknown format, invalid rules) brings no custom rules: only the
+built-in detection applies, so an untrusted `keep` cannot show anything. A
+verified policy that expired with `on_expiry: strictest` keeps its
+masking rules except `keep`, so the fallback always masks at least as much
+as the policy did (fields only a custom rule catches stay masked). A
+process that is already running when the policy expires (the MCP server,
+a `consume` left running, the desktop app) drops the `keep` rules at
+`expires_at` without a restart; the other strictest-mode rules apply as
+described under [Expiry](#expiry-format-2). With `on_expiry: warn` the rules
+apply unchanged.
+
+**Preview before signing.** `ferrika policy preview` masks sample records
+with a policy's rules (and the built-in detection) and shows what changed:
+
+```bash
+ferrika policy preview policy.json --input records.jsonl   # JSON Lines from consume -f json / --save, or one value per line
+ferrika policy preview policy.json --topic orders -n 20     # the first 20 records of a topic
+ferrika -f json policy preview company.policy --input records.jsonl
+```
+
+The file is a policy JSON or a signed `company.policy` (its signature is
+not checked; the rules are, as `policy sign` checks them). For each record
+it prints the masked key, value and headers and the rules that fired with
+where (`$.customer.email`, `key:$`, `header:x-card`), then the hits per rule
+and the rules that never fired. The raw record and the values the rules
+replaced are shown only when this machine's policy lets the user see
+unmasked records (no policy, `masking: optional`, or `unmask: allowed`);
+otherwise only the masked output and the rule hits. `--topic` reads
+records, so it passes the export gate (`export`) like `consume`; and when
+raw values are hidden, a topic preview first masks each record with this
+machine's installed policy, as `consume` shows it, and applies the file's
+rules (without `keep`) to that, so an unsigned file cannot show more of a
+topic than `consume` would, whatever its rules rewrite. Previewing
+a file never installs it.
+
+**Compatibility.** A policy with `mask_rules` is signed as format 3;
+without them `sign` keeps writing format 1 or 2, byte for byte as before.
+Builds without mask rules refuse format 3 (`unsupported policy format 3`)
+and run in the strictest mode until Ferrika is updated, so update every
+machine first. A file marked format 1 or 2 that carries `mask_rules` is
+refused (the format field is not signed, so this keeps the older builds'
+reading of those files exact).
+
 ## Forwarding audit entries (SIEM)
 
 `rules.audit_forward` sends each audit entry, **after** it has been appended
@@ -544,6 +693,8 @@ ferrika policy sign --key keys/policy-signing.pk8 --in policy.json --out company
 ferrika policy verify [company.policy] [--pub policy.pub]  # defaults: the installed files
 ferrika policy show                                        # effective policy, source, key id, valid/invalid
 ferrika -f json policy show
+ferrika policy example --mask-rules                        # an example with custom masking rules (format 3)
+ferrika policy preview policy.json --input records.jsonl   # try mask_rules on sample records (or --topic T -n 20)
 ```
 
 `policy verify` without `--pub` checks against every trusted key of the

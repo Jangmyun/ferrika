@@ -1,7 +1,7 @@
 //! Operations built on `ferrika-core` clients and `ferrika-governance`
 //! policy: backups and restores, mirroring, dead-letter queues, topic diffs,
-//! configuration lint, health checks, incident reports and the change history
-//! behind `ferrika undo`.
+//! configuration lint, health checks, incident reports, numeric field series
+//! and the change history behind `ferrika undo`.
 
 pub mod backup;
 pub mod bench;
@@ -10,6 +10,7 @@ pub mod compact;
 pub mod diff;
 pub mod dlq;
 pub mod exporter;
+pub mod field_series;
 pub mod generator;
 pub mod group_lag;
 pub mod health;

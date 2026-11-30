@@ -6,7 +6,8 @@ Unit tests check each rule on its own; this script checks that a real
 generation and signing, `policy show`/`verify`, forbidden categories,
 read-only brokers, environments with `copy_down` across two clusters
 (mirror and transform --execute), the export gate, enforced masking,
-`mcp_write` over stdio JSON-RPC, a tampered policy (strictest mode),
+custom `mask_rules` with `policy preview`, `mcp_write` over stdio
+JSON-RPC, a tampered policy (strictest mode),
 history/undo with an edited journal entry and an edited audit line.
 
 It needs two throw-away clusters: --broker is the "prod" environment and
@@ -330,6 +331,39 @@ def scenarios():
           rc == 0 and f"Consumed {N + 1}" in out and not any(e in out for e in EMAILS), f"rc={rc} {tail(out)}")
     rc, out = run(["dump", SRC, "-b", "-o", str(tmp / "dump.jsonl")])
     check("masking enforced: dump is refused", refused(rc, out), f"rc={rc} {tail(out)}")
+
+    # --- mask_rules (format 3) -----------------------------------------------
+    mask_rules = [{"id": "mail-domain", "field": "$.email", "action": "email_domain_only"},
+                  {"id": "id-hide", "field": "$.id", "action": {"replace": "[ID]"}},
+                  {"id": "unused", "pattern": "NO-SUCH-[0-9]+", "action": "mask"}]
+    install("mask-rules", {"masking": "enforced", "unmask": "forbidden", "mask_rules": mask_rules})
+    signed = json.loads((POLDIR / "company.policy").read_text(encoding="utf-8"))
+    check("mask_rules: policy sign writes format 3", signed.get("format") == 3, f"{signed.get('format')}")
+    rc, out = run(["-f", "json", "policy", "show"], broker=None)
+    show = parse_json(out) or {}
+    check("mask_rules: policy show lists the rules",
+          [r.get("id") for r in show.get("rules", {}).get("mask_rules", [])] == ["mail-domain", "id-hide", "unused"],
+          tail(out))
+    rc, out = consume(SRC)
+    check("mask_rules: consume applies the policy's rules",
+          rc == 0 and "***@example.com" in out and "[ID]" in out and not any(e in out for e in EMAILS),
+          f"rc={rc} {tail(out)}")
+    rc, out = run(["-f", "json", "policy", "preview", str(tmp / "mask-rules.json"), "--topic", SRC, "-n", str(N)])
+    preview = parse_json(out) or {}
+    counts = {c.get("rule"): c.get("hits") for c in preview.get("rule_counts", [])}
+    check("mask_rules: policy preview --topic counts hits and hides raw values under unmask: forbidden",
+          rc == 0 and preview.get("raw_values") is False and counts.get("mail-domain") == N
+          and preview.get("never_fired") == ["unused"] and not any(e in out for e in EMAILS),
+          f"rc={rc} {tail(out)}")
+    sample = tmp / "sample.jsonl"
+    sample.write_text(json.dumps({"key": "k", "payload": json.dumps({"email": EMAILS[0]})}) + "\n",
+                      encoding="utf-8")
+    rc, out = run(["-f", "json", "policy", "preview", str(POLDIR / "company.policy"), "--input", str(sample)],
+                  broker=None, policy=False)
+    preview = parse_json(out) or {}
+    check("mask_rules: policy preview --input shows raw values where unmasking is allowed",
+          rc == 0 and preview.get("raw_values") is True and preview.get("format") == 3
+          and EMAILS[0] in out and "***@example.com" in out, f"rc={rc} {tail(out)}")
 
     # --- mcp_write ------------------------------------------------------------
     for rule, confirm in (("forbidden", "auto"), ("confirm_human", "token")):

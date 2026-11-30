@@ -1,7 +1,8 @@
 //! Minimal Kafka wire-protocol client for admin APIs that librdkafka does not
 //! expose (`AlterPartitionReassignments`, `DescribeQuorum`,
-//! `IncrementalAlterConfigs`, and batched committed-offset lookups for many
-//! groups).
+//! `IncrementalAlterConfigs`, batched committed-offset lookups for many
+//! groups, and the Kafka 4 group APIs: group types, consumer-protocol and
+//! share group descriptions, share group start offsets).
 //!
 //! Supports `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` and `SASL_SSL` with the
 //! `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` and `OAUTHBEARER` (OIDC or AWS
@@ -21,6 +22,12 @@ use crate::model::acl::{
     AclBinding, AclFilter, AclOperation, AclPermissionType, AclResourcePatternType, AclResourceType,
 };
 use crate::model::quota::{quota_entity_label, QuotaEntity};
+
+mod groups;
+pub use groups::{
+    describe_consumer_groups, describe_share_group_offsets, describe_share_groups, group_type,
+    list_groups, GroupDescribeResult, GroupList, ListedGroup, ShareGroupOffset,
+};
 
 const API_OFFSET_FETCH: i16 = 9;
 const API_FIND_COORDINATOR: i16 = 10;
@@ -250,7 +257,7 @@ fn decode_list_partition_reassignments(
     }
     let mut out = Vec::new();
     for _ in 0..r.compact_array_len()? {
-        let topic = r.compact_nullable_string()?.unwrap_or_default();
+        let topic = r.topic_name()?;
         for _ in 0..r.compact_array_len()? {
             let partition = r.i32()?;
             let replicas = ids(&mut r)?;
@@ -906,7 +913,7 @@ fn decode_describe_log_dirs(body: &[u8]) -> KafkaResult<BrokerLogDirs> {
             tracing::debug!(log_dir, reason, "Log dir error");
         }
         for _ in 0..r.compact_array_len()? {
-            let topic = r.compact_nullable_string()?.unwrap_or_default();
+            let topic = r.topic_name()?;
             for _ in 0..r.compact_array_len()? {
                 let partition = r.i32()?;
                 let size = r.i64()?;
@@ -1436,7 +1443,7 @@ fn decode_elect_leaders_with_seen(
     }
     let mut outcome = ElectionOutcome::default();
     for _ in 0..r.array_len()? {
-        let topic = r.nullable_string()?.unwrap_or_default();
+        let topic = r.classic_topic_name()?;
         for _ in 0..r.array_len()? {
             let partition = r.i32()?;
             let code = r.i16()?;
@@ -1513,7 +1520,7 @@ fn decode_offset_fetch(body: &[u8]) -> KafkaResult<GroupOffsets> {
         let group = r.compact_nullable_string()?.unwrap_or_default();
         let mut committed = HashMap::new();
         for _ in 0..r.compact_array_len()? {
-            let topic = r.compact_nullable_string()?.unwrap_or_default();
+            let topic = r.topic_name()?;
             for _ in 0..r.compact_array_len()? {
                 let partition = r.i32()?;
                 let offset = r.i64()?;
@@ -1945,7 +1952,7 @@ fn decode_alter_partition_reassignments(
 
     let mut results = Vec::new();
     for _ in 0..r.compact_array_len()? {
-        let topic = r.compact_nullable_string()?.unwrap_or_default();
+        let topic = r.topic_name()?;
         for _ in 0..r.compact_array_len()? {
             let partition = r.i32()?;
             let code = r.i16()?;
@@ -2069,8 +2076,10 @@ fn describe_error(code: i16, message: Option<&str>) -> String {
     let name = match code {
         3 => "UNKNOWN_TOPIC_OR_PARTITION",
         7 => "REQUEST_TIMED_OUT",
+        14 => "COORDINATOR_LOAD_IN_PROGRESS",
         15 => "COORDINATOR_NOT_AVAILABLE",
         16 => "NOT_COORDINATOR",
+        24 => "INVALID_GROUP_ID",
         29 => "TOPIC_AUTHORIZATION_FAILED",
         30 => "GROUP_AUTHORIZATION_FAILED",
         31 => "CLUSTER_AUTHORIZATION_FAILED",
@@ -2168,6 +2177,23 @@ impl Writer {
     }
 }
 
+/// Kafka's limit on topic name length.
+const MAX_TOPIC_NAME_BYTES: usize = 249;
+
+/// Refuses a topic name longer than Kafka allows. Decoders copy the name
+/// into every partition row after it, so a broker could otherwise send one
+/// name of many megabytes followed by millions of partitions and make the
+/// copies exhaust memory.
+fn check_topic_name_len(topic: String) -> KafkaResult<String> {
+    if topic.len() > MAX_TOPIC_NAME_BYTES {
+        return Err(KafkaError::Serialization(format!(
+            "Topic name of {} bytes in a Kafka response (the limit is {MAX_TOPIC_NAME_BYTES})",
+            topic.len()
+        )));
+    }
+    Ok(topic)
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -2254,6 +2280,17 @@ impl<'a> Reader<'a> {
                 Self::utf8(bytes).map(Some)
             }
         }
+    }
+
+    /// A compact topic name, refused when longer than Kafka allows (see
+    /// [`check_topic_name_len`]).
+    fn topic_name(&mut self) -> KafkaResult<String> {
+        check_topic_name_len(self.compact_nullable_string()?.unwrap_or_default())
+    }
+
+    /// A classic (i16 length) topic name, with the same limit.
+    fn classic_topic_name(&mut self) -> KafkaResult<String> {
+        check_topic_name_len(self.nullable_string()?.unwrap_or_default())
     }
 
     fn compact_array_len(&mut self) -> KafkaResult<usize> {
@@ -3332,5 +3369,124 @@ mod tests {
         let dirs = decode_describe_log_dirs(&w.0).unwrap();
         assert_eq!(dirs.dirs[0].bytes, u64::MAX);
         assert_eq!(dirs.total_bytes(), u64::MAX);
+    }
+
+    /// Responses of the decoders that copy a topic name into each partition
+    /// row, with one partition of `topic`; each holds exactly what its
+    /// decoder reads.
+    fn per_partition_responses(topic: &str) -> Vec<(&'static str, Vec<u8>)> {
+        let i64 = |w: &mut Writer, v: i64| w.0.extend_from_slice(&v.to_be_bytes());
+        let mut out = Vec::new();
+
+        let mut w = Writer::default();
+        w.i32(0);
+        w.i16(0);
+        w.uvarint(0); // error message: null
+        w.compact_len(1);
+        w.compact_string(topic);
+        w.compact_len(1);
+        w.i32(0);
+        for _ in 0..3 {
+            w.compact_len(1);
+            w.i32(1);
+        }
+        w.uvarint(0);
+        w.uvarint(0);
+        out.push(("ListPartitionReassignments", w.0));
+
+        let mut w = Writer::default();
+        w.i32(0);
+        w.compact_len(1);
+        w.i16(0);
+        w.compact_string("/data");
+        w.compact_len(1);
+        w.compact_string(topic);
+        w.compact_len(1);
+        w.i32(0);
+        i64(&mut w, 10);
+        i64(&mut w, 0);
+        w.0.push(0);
+        w.uvarint(0);
+        w.uvarint(0);
+        w.uvarint(0);
+        out.push(("DescribeLogDirs", w.0));
+
+        let mut w = Writer::default();
+        w.i32(0);
+        w.i16(0);
+        w.i32(1);
+        w.string(topic);
+        w.i32(1);
+        w.i32(0);
+        w.i16(0);
+        w.nullable_string(None);
+        out.push(("ElectLeaders", w.0));
+
+        let mut w = Writer::default();
+        w.i32(0);
+        w.compact_len(1);
+        w.compact_string("g");
+        w.compact_len(1);
+        w.compact_string(topic);
+        w.compact_len(1);
+        w.i32(0);
+        i64(&mut w, 5);
+        w.i32(0);
+        w.uvarint(0); // metadata: null
+        w.i16(0);
+        w.uvarint(0);
+        w.uvarint(0);
+        w.i16(0);
+        w.uvarint(0);
+        out.push(("OffsetFetch", w.0));
+
+        let mut w = Writer::default();
+        w.i32(0);
+        w.i16(0);
+        w.uvarint(0);
+        w.compact_len(1);
+        w.compact_string(topic);
+        w.compact_len(1);
+        w.i32(0);
+        w.i16(0);
+        w.uvarint(0);
+        w.uvarint(0);
+        w.uvarint(0);
+        out.push(("AlterPartitionReassignments", w.0));
+        out
+    }
+
+    fn decode_per_partition(api: &str, body: &[u8]) -> KafkaResult<()> {
+        match api {
+            "ListPartitionReassignments" => decode_list_partition_reassignments(body).map(drop),
+            "DescribeLogDirs" => decode_describe_log_dirs(body).map(drop),
+            "ElectLeaders" => decode_elect_leaders(body).map(drop),
+            "OffsetFetch" => decode_offset_fetch(body).map(drop),
+            "AlterPartitionReassignments" => decode_alter_partition_reassignments(body).map(drop),
+            other => panic!("unknown API {other}"),
+        }
+    }
+
+    #[test]
+    fn per_partition_decoders_refuse_oversized_topic_names() {
+        for (api, body) in per_partition_responses(&"t".repeat(MAX_TOPIC_NAME_BYTES)) {
+            assert!(decode_per_partition(api, &body).is_ok(), "{api}");
+        }
+        for (api, body) in per_partition_responses(&"t".repeat(MAX_TOPIC_NAME_BYTES + 1)) {
+            let err = decode_per_partition(api, &body).unwrap_err().to_string();
+            assert!(err.contains("limit is 249"), "{api}: {err}");
+        }
+    }
+
+    #[test]
+    fn per_partition_decoders_fail_on_truncation() {
+        for (api, body) in per_partition_responses("orders") {
+            for end in 0..body.len() {
+                assert!(
+                    decode_per_partition(api, &body[..end]).is_err(),
+                    "{api} cut at {end}"
+                );
+            }
+        }
     }
 }

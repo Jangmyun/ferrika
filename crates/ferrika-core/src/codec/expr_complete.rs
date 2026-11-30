@@ -1,7 +1,7 @@
 //! Autocomplete for filter expressions: what may come at the cursor (a
-//! field path, header name, operator, value or `&&`), ranked against the
-//! fields a topic's schema and records give. No IO; runs on every key press,
-//! so it stays within the expression language's own limits.
+//! field path, header name, function, operator, value or `&&`), ranked
+//! against the fields a topic's schema and records give. No IO; runs on
+//! every key press, so it stays within the expression language's own limits.
 
 use std::ops::Range;
 
@@ -9,7 +9,10 @@ use crate::codec::field_infer::SampleCatalog;
 use crate::codec::schema_fields::{
     quote, render_path, render_step, FieldCatalog, FieldKind, PathStep,
 };
-use crate::model::expr::{lex, LexMode, Spanned, Token};
+use crate::model::expr::{
+    function_named, lex, record_field, LexMode, Spanned, Token, ValueKind, ARITHMETIC,
+    DURATION_UNITS, FUNCTIONS, RECORD_FIELDS,
+};
 
 /// Text longer than this (the expression limit) gets no suggestions.
 const MAX_TEXT: usize = 16 * 1024;
@@ -175,13 +178,16 @@ impl MergedCatalog {
 pub enum SuggestKind {
     /// A field path (or record field) of the payload.
     Field,
-    /// `key`, `partition`, `offset`, `timestamp`, `headers.`.
+    /// `key`, `partition`, `offset`, `timestamp`, `decode_error`,
+    /// `decode_error_message`, `headers.`.
     RecordField,
     Header,
     Operator,
     Value,
-    /// `(`, `!`, `&&`, `||`, `)`.
+    /// `(`, `!`, `&&`, `||`, `)`, `,`.
     Keyword,
+    /// A function call such as `lower(`; the detail is its signature.
+    Function,
 }
 
 impl SuggestKind {
@@ -194,6 +200,7 @@ impl SuggestKind {
             Self::Operator => "op",
             Self::Value => "value",
             Self::Keyword => "kw",
+            Self::Function => "fn",
         }
     }
 }
@@ -321,11 +328,16 @@ enum Typed {
 /// What the expression holds just before the cursor.
 #[derive(Debug, Clone, PartialEq)]
 enum State {
-    /// An operand may start here.
-    Operand,
+    /// An operand may start here; `start` when a comparison starts here
+    /// (so `!` and a group `(` fit).
+    Operand {
+        start: bool,
+    },
     /// Words that are not a known name (`cust.na`), matched against whole
     /// paths; the byte offset where they start.
     Loose(usize),
+    /// After a function name, waiting for `(`; its byte offset.
+    Func(&'static str, usize),
     /// After `$` or a path step: more steps, an operator, ...
     Path(Vec<Typed>),
     /// After `<path>.`
@@ -337,33 +349,45 @@ enum State {
     Headers,
     HeadersDot,
     /// After a complete operand other than a path.
-    Operand2(Left),
-    /// After an operator, waiting for its right side.
+    After(Left),
+    /// After a comparison operator, waiting for its right side.
     Value(Left, &'static str),
-    /// After a whole comparison.
+    /// After a whole comparison (`exists`, a closed group).
     Done,
     /// Text that does not parse; nothing to suggest.
     Lost,
 }
 
-/// The left side of a comparison.
+/// An open `(` (or the whole text) around the cursor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Frame {
+    /// The whole text or a `(` around conditions; `rhs` once its current
+    /// comparison has its operator.
+    Group { rhs: bool },
+    /// A `(` inside a value: `2 * (`.
+    Paren,
+    /// A function's arguments; `commas` so far.
+    Call { name: &'static str, commas: usize },
+}
+
+/// A complete operand.
 #[derive(Debug, Clone, PartialEq)]
 enum Left {
     Path(Vec<Typed>),
     Builtin(&'static str),
     Header,
     Literal,
+    Func(&'static str),
+    Duration,
 }
 
 fn builtin(word: &str) -> Option<&'static str> {
-    ["key", "partition", "offset", "timestamp"]
-        .into_iter()
-        .find(|b| word.eq_ignore_ascii_case(b))
+    record_field(word).map(|f| f.name)
 }
 
 fn comparison(token: &Token) -> Option<&'static str> {
     match token {
-        Token::Op(op) if !matches!(*op, "&&" | "||" | "!") => Some(op),
+        Token::Op(op) if !matches!(*op, "&&" | "||" | "!") && !ARITHMETIC.contains(op) => Some(op),
         Token::Ident(w) if w.eq_ignore_ascii_case("contains") => Some("contains"),
         _ => None,
     }
@@ -377,45 +401,43 @@ fn joins(token: &Token) -> bool {
     matches!(token, Token::Op("&&" | "||")) || is_word(token, "and") || is_word(token, "or")
 }
 
+fn is_literal_word(word: &str) -> bool {
+    ["true", "false", "null"]
+        .iter()
+        .any(|l| word.eq_ignore_ascii_case(l))
+}
+
 /// Runs the tokens before the cursor through the grammar; returns the state
-/// and how many `(` are open.
-fn read_state(tokens: &[Spanned]) -> (State, usize) {
-    let mut state = State::Operand;
-    let mut depth = 0usize;
+/// and the open frames (the outermost first).
+fn read_state(tokens: &[Spanned]) -> (State, Vec<Frame>) {
+    let mut state = State::Operand { start: true };
+    let mut frames = vec![Frame::Group { rhs: false }];
     for t in tokens {
         let tok = &t.token;
         state = match state {
-            State::Lost => return (State::Lost, depth),
-            State::Operand => match tok {
-                Token::LParen => {
-                    depth += 1;
-                    State::Operand
+            State::Lost => return (State::Lost, frames),
+            State::Operand { start } => operand_token(tok, t.span.start, start, &mut frames),
+            State::Value(_, _) => operand_token(tok, t.span.start, false, &mut frames),
+            State::Loose(start) => match tok {
+                Token::Dot | Token::Ident(_) | Token::Num(_) | Token::Op("-") => {
+                    State::Loose(start)
                 }
-                Token::Op("!") => State::Operand,
-                _ if is_word(tok, "not") => State::Operand,
-                Token::Dollar => State::Path(Vec::new()),
-                Token::Ident(w) if w.eq_ignore_ascii_case("headers") => State::Headers,
-                Token::Ident(w) => match builtin(w) {
-                    Some(b) => State::Operand2(Left::Builtin(b)),
-                    None if ["true", "false", "null"]
-                        .iter()
-                        .any(|l| w.eq_ignore_ascii_case(l)) =>
-                    {
-                        State::Operand2(Left::Literal)
-                    }
-                    None => State::Loose(t.span.start),
-                },
-                Token::Str(_) | Token::Num(_) => State::Operand2(Left::Literal),
                 _ => State::Lost,
             },
-            State::Loose(start) => match tok {
-                Token::Dot | Token::Ident(_) | Token::Num(_) => State::Loose(start),
+            State::Func(name, start) => match tok {
+                Token::LParen => {
+                    frames.push(Frame::Call { name, commas: 0 });
+                    State::Operand { start: false }
+                }
+                Token::Dot | Token::Ident(_) | Token::Num(_) | Token::Op("-") => {
+                    State::Loose(start)
+                }
                 _ => State::Lost,
             },
             State::Path(steps) => match tok {
                 Token::Dot => State::PathDot(steps),
                 Token::LBracket => State::PathBracket(steps),
-                _ => after_operand(Left::Path(steps), tok, &mut depth),
+                _ => after_value(Left::Path(steps), tok, &mut frames),
             },
             State::PathDot(mut steps) => match tok {
                 Token::Ident(n) | Token::Str(n) => {
@@ -445,53 +467,120 @@ fn read_state(tokens: &[Spanned]) -> (State, usize) {
                 _ => State::Lost,
             },
             State::HeadersDot => match tok {
-                Token::Ident(_) | Token::Str(_) => State::Operand2(Left::Header),
+                Token::Ident(_) | Token::Str(_) => State::After(Left::Header),
                 _ => State::Lost,
             },
-            State::Operand2(left) => after_operand(left, tok, &mut depth),
-            State::Value(_, _) => match tok {
-                Token::Str(_) | Token::Num(_) => State::Done,
-                Token::Ident(w)
-                    if ["true", "false", "null"]
-                        .iter()
-                        .any(|l| w.eq_ignore_ascii_case(l))
-                        || builtin(w).is_some() =>
-                {
-                    State::Done
+            State::After(left) => after_value(left, tok, &mut frames),
+            State::Done => {
+                let in_group = matches!(frames.last(), Some(Frame::Group { .. }));
+                match tok {
+                    _ if joins(tok) && in_group => {
+                        frames.pop();
+                        frames.push(Frame::Group { rhs: false });
+                        State::Operand { start: true }
+                    }
+                    Token::RParen if frames.len() > 1 && in_group => {
+                        frames.pop();
+                        State::Done
+                    }
+                    // `($.a + 1) * 2`: the group was a value.
+                    _ => after_value(Left::Literal, tok, &mut frames),
                 }
-                // A path on the right side: read it, then it ends the comparison.
-                Token::Dollar => State::Path(Vec::new()),
-                _ => State::Lost,
-            },
-            State::Done => match tok {
-                _ if joins(tok) => State::Operand,
-                Token::RParen if depth > 0 => {
-                    depth -= 1;
-                    State::Done
-                }
-                _ => State::Lost,
-            },
+            }
         };
     }
-    (state, depth)
+    (state, frames)
 }
 
-fn after_operand(left: Left, tok: &Token, depth: &mut usize) -> State {
-    if let Some(op) = comparison(tok) {
-        return State::Value(left, op);
-    }
-    if is_word(tok, "exists") {
-        return State::Done;
-    }
-    if joins(tok) {
-        return State::Operand;
-    }
+/// The state after `tok` where an operand may start.
+fn operand_token(tok: &Token, at: usize, start: bool, frames: &mut Vec<Frame>) -> State {
     match tok {
-        Token::RParen if *depth > 0 => {
-            *depth -= 1;
-            State::Done
+        Token::LParen => {
+            frames.push(if start {
+                Frame::Group { rhs: false }
+            } else {
+                Frame::Paren
+            });
+            State::Operand { start }
         }
+        Token::Op("!") if start => State::Operand { start },
+        _ if start && is_word(tok, "not") => State::Operand { start },
+        Token::Op("-") => State::Operand { start: false },
+        // `now()`: a call without arguments.
+        Token::RParen => match frames.last() {
+            Some(Frame::Call { name, commas: 0 })
+                if function_named(name).is_some_and(|f| f.arity().0 == 0) =>
+            {
+                let name = *name;
+                frames.pop();
+                State::After(Left::Func(name))
+            }
+            _ => State::Lost,
+        },
+        Token::Dollar => State::Path(Vec::new()),
+        Token::Ident(w) if w.eq_ignore_ascii_case("headers") => State::Headers,
+        Token::Ident(w) => match (builtin(w), function_named(w)) {
+            (Some(b), _) => State::After(Left::Builtin(b)),
+            _ if is_literal_word(w) => State::After(Left::Literal),
+            (None, Some(f)) => State::Func(f.name, at),
+            (None, None) => State::Loose(at),
+        },
+        Token::Str(_) | Token::Num(_) => State::After(Left::Literal),
+        Token::Duration(_) => State::After(Left::Duration),
         _ => State::Lost,
+    }
+}
+
+/// The state after `tok` that follows a complete value.
+fn after_value(left: Left, tok: &Token, frames: &mut Vec<Frame>) -> State {
+    if matches!(tok, Token::Op(op) if ARITHMETIC.contains(op)) {
+        return State::Operand { start: false };
+    }
+    let can_close = frames.len() > 1;
+    match frames.last_mut() {
+        Some(Frame::Call { name, commas }) => match tok {
+            Token::Comma => {
+                *commas += 1;
+                State::Operand { start: false }
+            }
+            Token::RParen => {
+                let name = *name;
+                frames.pop();
+                State::After(Left::Func(name))
+            }
+            _ => State::Lost,
+        },
+        Some(Frame::Paren) => match tok {
+            Token::RParen => {
+                frames.pop();
+                State::After(Left::Literal)
+            }
+            _ => State::Lost,
+        },
+        Some(Frame::Group { rhs }) => {
+            if !*rhs {
+                if let Some(op) = comparison(tok) {
+                    *rhs = true;
+                    return State::Value(left, op);
+                }
+                if is_word(tok, "exists") {
+                    *rhs = true;
+                    return State::Done;
+                }
+            }
+            if joins(tok) {
+                *rhs = false;
+                return State::Operand { start: true };
+            }
+            match tok {
+                Token::RParen if can_close => {
+                    frames.pop();
+                    State::Done
+                }
+                _ => State::Lost,
+            }
+        }
+        None => State::Lost,
     }
 }
 
@@ -614,7 +703,7 @@ pub fn complete(
     let current = tokens.iter().position(|t| {
         let typing = matches!(
             t.token,
-            Token::Ident(_) | Token::Num(_) | Token::PartialStr { .. }
+            Token::Ident(_) | Token::Num(_) | Token::Duration(_) | Token::PartialStr { .. }
         ) && t.span.start < cursor
             && cursor <= t.span.end;
         let in_string =
@@ -623,7 +712,7 @@ pub fn complete(
     });
     let before_end =
         current.unwrap_or_else(|| tokens.iter().take_while(|t| t.span.end <= cursor).count());
-    let (state, depth) = read_state(&tokens[..before_end]);
+    let (state, frames) = read_state(&tokens[..before_end]);
     let current_token = current.map(|i| &tokens[i]);
     let replace = current_token.map_or(cursor..cursor, |t| t.span.clone());
     let typed: String = current_token.map_or(String::new(), |t| match &t.token {
@@ -656,7 +745,10 @@ pub fn complete(
 
     match state {
         State::Lost => {}
-        State::Operand | State::Loose(_) => {
+        State::Operand { .. } | State::Loose(_) => {
+            let start = state == State::Operand { start: true };
+            let number_typed = current_token
+                .is_some_and(|t| matches!(t.token, Token::Num(_) | Token::Duration(_)));
             // Words that are not a name yet match whole paths (`cust.na`).
             let (typed, replace) = match state {
                 State::Loose(start) => (
@@ -695,31 +787,49 @@ pub fn complete(
                     );
                 }
             }
-            let mut fixed: Vec<(&str, &str, SuggestKind, bool)> = vec![
-                ("$.", "$.", SuggestKind::Field, true),
-                ("key", "key ", SuggestKind::RecordField, true),
-                ("partition", "partition ", SuggestKind::RecordField, true),
-                ("offset", "offset ", SuggestKind::RecordField, true),
-                ("timestamp", "timestamp ", SuggestKind::RecordField, true),
-                ("headers.", "headers.", SuggestKind::RecordField, true),
+            let mut fixed: Vec<(&str, String, SuggestKind)> = vec![
+                ("$.", "$.".into(), SuggestKind::Field),
+                ("headers.", "headers.".into(), SuggestKind::RecordField),
             ];
-            if typed.is_empty() {
-                fixed.push(("(", "(", SuggestKind::Keyword, true));
-                fixed.push(("!", "!", SuggestKind::Keyword, true));
+            for f in RECORD_FIELDS {
+                fixed.push((f.name, format!("{} ", f.name), SuggestKind::RecordField));
             }
-            for (label, insert, kind, reopen) in fixed {
+            if typed.is_empty() {
+                fixed.push(("(", "(".into(), SuggestKind::Keyword));
+                if start {
+                    fixed.push(("!", "!".into(), SuggestKind::Keyword));
+                }
+            }
+            for (label, insert, kind) in fixed {
                 if let Some(score) = match_score(label, &typed) {
                     push(
                         label.into(),
-                        insert.into(),
+                        insert,
                         replace.clone(),
                         kind,
                         None,
                         score - 20,
-                        reopen,
+                        true,
                     );
                 }
             }
+            if !typed.contains('.') {
+                function_suggestions(&mut push, &typed, replace.clone(), "");
+            }
+            if number_typed && !start {
+                duration_suggestions(&mut push, &typed, replace.clone());
+            }
+        }
+        State::Func(_, _) => {
+            push(
+                "(".into(),
+                "(".into(),
+                cursor..cursor,
+                SuggestKind::Keyword,
+                None,
+                0,
+                true,
+            );
         }
         State::Path(typed_steps) if glued => {
             // Right after a path: more steps, or an operator after a space.
@@ -742,10 +852,10 @@ pub fn complete(
                 }
                 let kind = catalog.get(&steps).map(|e| &e.kind);
                 if !steps.is_empty() {
-                    operator_suggestions(&mut push, kind, "", cursor..cursor, " ");
+                    follow_suggestions(&mut push, kind, &frames, "", cursor..cursor, " ");
                 }
             } else if !typed_steps.is_empty() {
-                operator_suggestions(&mut push, None, "", cursor..cursor, " ");
+                follow_suggestions(&mut push, None, &frames, "", cursor..cursor, " ");
             }
         }
         State::Path(typed_steps) => {
@@ -754,7 +864,7 @@ pub fn complete(
                 .as_deref()
                 .and_then(|s| catalog.get(s))
                 .map(|e| &e.kind);
-            operator_suggestions(&mut push, kind, &typed, replace, space);
+            follow_suggestions(&mut push, kind, &frames, &typed, replace, space);
         }
         State::PathDot(typed_steps) => {
             let Some(steps) = resolve(catalog, &typed_steps) else {
@@ -877,13 +987,15 @@ pub fn complete(
                 );
             }
         }
-        State::Operand2(left) => {
+        State::After(left) => {
             let kind = match left {
-                Left::Builtin("key") | Left::Header => Some(FieldKind::String),
-                Left::Builtin(_) => Some(FieldKind::Integer),
+                Left::Builtin(name) => record_field(name).and_then(|f| field_kind(f.kind)),
+                Left::Func(name) => function_named(name).and_then(|f| field_kind(f.returns)),
+                Left::Header => Some(FieldKind::String),
+                Left::Duration => Some(FieldKind::Integer),
                 Left::Literal | Left::Path(_) => None,
             };
-            operator_suggestions(&mut push, kind.as_ref(), &typed, replace, space);
+            follow_suggestions(&mut push, kind.as_ref(), &frames, &typed, replace, space);
         }
         State::Value(left, op) => {
             let entry = match &left {
@@ -899,6 +1011,23 @@ pub fn complete(
                 Some(t) if matches!(t.token, Token::Str(_)) => t.span.clone(),
                 _ => replace,
             };
+            // `timestamp > no|`: a function or record field on the right.
+            if !in_string && !typed.is_empty() {
+                function_suggestions(&mut push, &typed, replace.clone(), space);
+                for f in RECORD_FIELDS {
+                    if let Some(score) = match_score(f.name, &typed) {
+                        push(
+                            f.name.into(),
+                            format!("{space}{} ", f.name),
+                            replace.clone(),
+                            SuggestKind::RecordField,
+                            None,
+                            score - 20,
+                            true,
+                        );
+                    }
+                }
+            }
             if op == "=~" {
                 if !in_string || typed.is_empty() {
                     push(
@@ -921,7 +1050,9 @@ pub fn complete(
                 values.extend(e.enum_values.iter().map(|v| (v.clone(), "enum")));
                 values.extend(e.sample_values.iter().map(|v| (v.clone(), "sample")));
             }
-            if kind == FieldKind::Boolean || matches!(left, Left::Literal) {
+            if kind == FieldKind::Boolean
+                || matches!(left, Left::Literal | Left::Builtin("decode_error"))
+            {
                 values.push(("true".into(), "boolean"));
                 values.push(("false".into(), "boolean"));
             }
@@ -951,25 +1082,7 @@ pub fn complete(
                 );
             }
         }
-        State::Done => {
-            let mut words = vec![("&&", "&& ", 2), ("||", "|| ", 1)];
-            if depth > 0 {
-                words.push((")", ") ", 0));
-            }
-            for (label, insert, score) in words {
-                if typed.is_empty() || match_score(label, &typed).is_some() {
-                    push(
-                        label.into(),
-                        format!("{space}{insert}"),
-                        replace.clone(),
-                        SuggestKind::Keyword,
-                        None,
-                        score,
-                        label != ")",
-                    );
-                }
-            }
-        }
+        State::Done => join_suggestions(&mut push, &frames, &typed, replace, space),
     }
     finish(out)
 }
@@ -1005,6 +1118,162 @@ fn field_inserts(catalog: &MergedCatalog, entry: &MergedEntry) -> Vec<(String, S
 
 type Push<'a> =
     dyn FnMut(String, String, Range<usize>, SuggestKind, Option<String>, i32, bool) + 'a;
+
+/// The completion kind of a record field's or function's value.
+fn field_kind(kind: ValueKind) -> Option<FieldKind> {
+    match kind {
+        ValueKind::Text => Some(FieldKind::String),
+        ValueKind::Integer | ValueKind::Time => Some(FieldKind::Integer),
+        ValueKind::Number => Some(FieldKind::Number),
+        ValueKind::Boolean => Some(FieldKind::Boolean),
+        ValueKind::Any => None,
+    }
+}
+
+/// What may follow a complete value of `kind` where the innermost open
+/// frame is: comparison operators before a comparison's operator, `&&`/`||`
+/// after it, `,`/`)` in a call, `)` in parentheses; arithmetic after a
+/// number or time.
+fn follow_suggestions(
+    push: &mut Push<'_>,
+    kind: Option<&FieldKind>,
+    frames: &[Frame],
+    typed: &str,
+    replace: Range<usize>,
+    space: &str,
+) {
+    match frames.last() {
+        Some(Frame::Group { rhs: false }) => {
+            operator_suggestions(push, kind, typed, replace.clone(), space)
+        }
+        Some(Frame::Group { rhs: true }) => {
+            join_suggestions(push, frames, typed, replace.clone(), space)
+        }
+        Some(Frame::Paren) if typed.is_empty() => push(
+            ")".into(),
+            ")".into(),
+            replace.clone(),
+            SuggestKind::Keyword,
+            None,
+            2,
+            true,
+        ),
+        Some(Frame::Call { name, commas }) if typed.is_empty() => {
+            let (min, max) = function_named(name).map_or((0, 0), |f| f.arity());
+            let args = commas + 1;
+            if args < max {
+                push(
+                    ",".into(),
+                    ", ".into(),
+                    replace.clone(),
+                    SuggestKind::Keyword,
+                    None,
+                    2,
+                    true,
+                );
+            }
+            if args >= min {
+                push(
+                    ")".into(),
+                    ")".into(),
+                    replace.clone(),
+                    SuggestKind::Keyword,
+                    None,
+                    1,
+                    true,
+                );
+            }
+        }
+        _ => {}
+    }
+    if typed.is_empty() && matches!(kind, Some(FieldKind::Integer | FieldKind::Number)) {
+        for (rank, op) in ARITHMETIC.iter().enumerate() {
+            push(
+                (*op).into(),
+                format!("{space}{op} "),
+                replace.clone(),
+                SuggestKind::Operator,
+                Some("arithmetic".into()),
+                -20 - rank as i32,
+                true,
+            );
+        }
+    }
+}
+
+/// `&&`, `||` and, inside a group, `)`.
+fn join_suggestions(
+    push: &mut Push<'_>,
+    frames: &[Frame],
+    typed: &str,
+    replace: Range<usize>,
+    space: &str,
+) {
+    let mut words = vec![("&&", "&& ", 2), ("||", "|| ", 1)];
+    if frames.len() > 1 && matches!(frames.last(), Some(Frame::Group { .. })) {
+        words.push((")", ") ", 0));
+    }
+    for (label, insert, score) in words {
+        if typed.is_empty() || match_score(label, typed).is_some() {
+            push(
+                label.into(),
+                format!("{space}{insert}"),
+                replace.clone(),
+                SuggestKind::Keyword,
+                None,
+                score,
+                label != ")",
+            );
+        }
+    }
+}
+
+/// Functions whose name matches `typed`, below fields and record fields.
+fn function_suggestions(push: &mut Push<'_>, typed: &str, replace: Range<usize>, space: &str) {
+    for f in FUNCTIONS {
+        let Some(score) = match_score(f.name, typed) else {
+            continue;
+        };
+        let insert = if f.arity().1 == 0 {
+            format!("{space}{}() ", f.name)
+        } else {
+            format!("{space}{}(", f.name)
+        };
+        push(
+            f.name.into(),
+            insert,
+            replace.clone(),
+            SuggestKind::Function,
+            Some(f.signature.into()),
+            score - 30,
+            true,
+        );
+    }
+}
+
+/// `5ms`, `5s`, `5m`, `5h`, `5d` for a typed whole number.
+fn duration_suggestions(push: &mut Push<'_>, typed: &str, replace: Range<usize>) {
+    let digits: String = typed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return;
+    }
+    let names = ["milliseconds", "seconds", "minutes", "hours", "days"];
+    for (rank, ((unit, _), name)) in DURATION_UNITS.iter().zip(names).enumerate() {
+        let label = format!("{digits}{unit}");
+        let Some(score) = match_score(&label, typed) else {
+            continue;
+        };
+        push(
+            label.clone(),
+            format!("{label} "),
+            replace.clone(),
+            SuggestKind::Value,
+            Some(format!("duration, {name}")),
+            score + 10 - rank as i32 + if label == typed { 20 } else { 0 },
+            true,
+        );
+    }
+}
 
 fn operator_suggestions(
     push: &mut Push<'_>,
@@ -1206,6 +1475,15 @@ mod tests {
         assert!(labels(&found).contains(&"=~"));
         let (_, found) = at("partition |");
         assert_eq!(labels(&found)[0], ">");
+        let (_, found) = at("decode_error |");
+        assert_eq!(labels(&found), ["==", "!=", "exists"]);
+        let (_, found) = at("decode_error_message |");
+        assert!(labels(&found).contains(&"contains"));
+        let (_, found) = at("decode_error == |");
+        assert_eq!(labels(&found), ["true", "false"]);
+        let (_, found) = at("decode_e|");
+        assert_eq!(found[0].label, "decode_error");
+        assert_eq!(found[0].insert, "decode_error ");
         let (_, found) = at("$.customer.tier con|");
         assert_eq!(found[0].label, "contains");
         assert_eq!(found[0].insert, "contains ");
@@ -1402,5 +1680,201 @@ mod tests {
         }
         // Generous for debug builds and busy machines.
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn functions_are_offered_with_their_signature() {
+        let (text, found) = at("low|");
+        assert_eq!(found[0].label, "lower");
+        assert_eq!(found[0].kind, SuggestKind::Function);
+        assert_eq!(found[0].kind.tag(), "fn");
+        assert_eq!(found[0].detail.as_deref(), Some("lower(text) → text"));
+        assert_eq!(found[0].apply(&text).0, "lower(");
+        assert!(found[0].reopen);
+        let (text, found) = at("timestamp > now() - 1h && no|");
+        assert_eq!(found[0].apply(&text).0, "timestamp > now() - 1h && now() ");
+        // On the right of a comparison once something is typed.
+        let (text, found) = at("timestamp > no|");
+        assert_eq!(found[0].label, "now");
+        assert_eq!(found[0].apply(&text).0, "timestamp > now() ");
+        let (_, found) = at("lower |");
+        assert_eq!(labels(&found), ["("]);
+        // Not while matching whole paths.
+        let (_, found) = at("cust.em|");
+        assert!(found.iter().all(|s| s.kind != SuggestKind::Function));
+    }
+
+    #[test]
+    fn operands_inside_calls_and_arithmetic() {
+        let (_, found) = at("lower(|");
+        let l = labels(&found);
+        assert!(l.contains(&"key") && l.contains(&"$.status") && l.contains(&"trim"));
+        assert!(!l.contains(&"!"), "no `!` inside a call: {l:?}");
+        let (_, found) = at("lower(ke|");
+        assert_eq!(found[0].label, "key");
+        let (_, found) = at("lower(key |");
+        assert_eq!(labels(&found), [")"]);
+        let (_, found) = at("starts_with(key |");
+        assert_eq!(labels(&found), [","]);
+        let (_, found) = at("starts_with(key, \"a\" |");
+        assert_eq!(labels(&found), [")"]);
+        let (_, found) = at("coalesce($.amount |");
+        assert_eq!(labels(&found)[..2], [",", ")"]);
+        let (_, found) = at("now(|");
+        assert!(labels(&found).contains(&"$.amount"));
+        let (_, found) = at("$.amount - |");
+        let l = labels(&found);
+        assert!(l.contains(&"$.amount") && l.contains(&"("), "{l:?}");
+        assert!(!l.contains(&"!"), "{l:?}");
+        let (_, found) = at("$.amount * ($.amount |");
+        assert_eq!(labels(&found)[0], ")");
+        assert!(labels(&found).contains(&"+"));
+        let (_, found) = at("($.amount + 1) |");
+        assert_eq!(labels(&found)[..2], ["&&", "||"]);
+    }
+
+    #[test]
+    fn arithmetic_after_numbers_and_times() {
+        let (_, found) = at("timestamp |");
+        let l = labels(&found);
+        assert_eq!(l[0], ">");
+        assert!(l.contains(&"-") && l.contains(&"+"), "{l:?}");
+        let ops = found.iter().find(|s| s.label == "-").unwrap();
+        assert_eq!(ops.detail.as_deref(), Some("arithmetic"));
+        let (_, found) = at("len($.items) |");
+        assert_eq!(labels(&found)[0], ">");
+        assert!(labels(&found).contains(&"%"));
+        let (_, found) = at("lower(key) |");
+        assert_eq!(labels(&found)[0], "==");
+        assert!(!labels(&found).contains(&"+"));
+        let (_, found) = at("timestamp > now() |");
+        assert_eq!(labels(&found)[..2], ["&&", "||"]);
+        assert!(labels(&found).contains(&"-"));
+        let (_, found) = at("timestamp > now() - 5m |");
+        assert_eq!(labels(&found)[..2], ["&&", "||"]);
+        // Text and plain numbers on the right keep only the joins.
+        let (_, found) = at("$.amount > 100 |");
+        assert_eq!(labels(&found), ["&&", "||"]);
+        let (_, found) = at("$.amount|");
+        assert_eq!(found[0].label, ".amount");
+        let (text, found) = at("$.amount |");
+        let minus = found.iter().find(|s| s.label == "-").unwrap();
+        assert_eq!(minus.apply(&text).0, "$.amount - ");
+    }
+
+    #[test]
+    fn durations_get_units() {
+        let (text, found) = at("timestamp > now() - 5|");
+        let l = labels(&found);
+        for unit in ["5ms", "5s", "5m", "5h", "5d"] {
+            assert!(l.contains(&unit), "{unit} in {l:?}");
+        }
+        let five_m = found.iter().find(|s| s.label == "5m").unwrap();
+        assert_eq!(five_m.detail.as_deref(), Some("duration, minutes"));
+        assert_eq!(five_m.apply(&text).0, "timestamp > now() - 5m ");
+        let (_, found) = at("now() - 5m|");
+        assert_eq!(found[0].label, "5m");
+        // Not where a comparison starts.
+        let (_, found) = at("5|");
+        assert!(!labels(&found).contains(&"5m"));
+    }
+
+    #[test]
+    fn built_texts_parse() {
+        for text in [
+            "lower(key) == \"a\"",
+            "timestamp > now() - 5m",
+            "len($.items) > 2 && starts_with(key, \"o\")",
+            "($.amount + 1) * 2 > 10",
+        ] {
+            assert!(Expr::parse(text).is_ok(), "{text}");
+            // Every cursor position gives an answer without panicking.
+            for cursor in 0..=text.len() {
+                if text.is_char_boundary(cursor) {
+                    let _ = complete(text, cursor, &catalog(), &CompleteOptions::default());
+                }
+            }
+        }
+    }
+
+    /// Random token soup at every cursor must not panic, and every
+    /// suggestion's range must lie on the text's character boundaries.
+    #[test]
+    fn random_input_never_panics() {
+        const PARTS: &[&str] = &[
+            "$",
+            ".",
+            "amount",
+            "customer",
+            "[",
+            "]",
+            "0",
+            "-1",
+            "(",
+            ")",
+            ",",
+            " ",
+            "-",
+            "+",
+            "*",
+            "/",
+            "%",
+            "==",
+            ">",
+            "=~",
+            "!",
+            "&&",
+            "||",
+            "and",
+            "not",
+            "contains",
+            "exists",
+            "\"PA",
+            "\"x\"",
+            "'",
+            "5m",
+            "5",
+            "1e999",
+            "key",
+            "timestamp",
+            "headers.",
+            "x-trace",
+            "lower(",
+            "len",
+            "now()",
+            "coalesce(",
+            "주문",
+            "#",
+            "?",
+        ];
+        let catalog = catalog();
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..600 {
+            let len = (next() % 10) as usize;
+            let text: String = (0..len)
+                .map(|_| PARTS[(next() % PARTS.len() as u64) as usize])
+                .collect();
+            for cursor in 0..=text.len() {
+                if !text.is_char_boundary(cursor) {
+                    continue;
+                }
+                for s in complete(&text, cursor, &catalog, &CompleteOptions::default()) {
+                    assert!(
+                        s.replace.start <= s.replace.end
+                            && s.replace.end <= text.len()
+                            && text.is_char_boundary(s.replace.start)
+                            && text.is_char_boundary(s.replace.end),
+                        "{text:?} at {cursor}: {s:?}"
+                    );
+                    let _ = s.apply(&text);
+                }
+            }
+        }
     }
 }
