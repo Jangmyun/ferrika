@@ -214,6 +214,63 @@ Changed:
   `ssl_certificate_location`/`ssl_key_location`, is refused as a
   configuration error.
 
+### Protobuf decoding from local .proto files and descriptor sets
+
+Added:
+
+- Protobuf records are decoded without a Schema Registry, with message types
+  from local `.proto` files (their `import`s are looked up in include paths,
+  like `protoc -I`, then next to the importing file) or from compiled
+  descriptor sets (`protoc --include_imports --descriptor_set_out=FILE`,
+  `buf build -o FILE`). Nested messages, enums, `oneof`, maps, repeated and
+  packed fields, imports across packages and the JSON forms of `Timestamp`,
+  `Duration` and the wrapper types are supported. No new dependency: the
+  existing `.proto` parser reads both.
+- `consume` options: `--proto-file PATH`, `--proto-include DIR`,
+  `--proto-descriptor PATH` (all repeatable), `--value-proto-type TYPE` and
+  `--key-proto-type TYPE` (a full name such as `shop.v1.Order`, or a unique
+  short name; they turn decoding on like `-D`), `--proto-skip-bytes N`
+  (drop a fixed prefix first) and `--proto-wire-header auto|confluent|none`
+  (a Confluent wire-format header is stripped when present by default; a
+  Protobuf message never starts with a 0 byte, so this cannot misfire).
+  Records that do not decode as the type are shown by field number or as
+  text, with the reason in the label.
+- Profile setting `protobuf` (`ferrika profile protobuf <profile>`): files,
+  include paths, descriptor sets and topic rules (`--topic` takes a name, a
+  glob such as `orders.*` or a `/regex/`; `--remove-topic`, `--clear`). The
+  files are checked and the message types looked up before the profile is
+  saved. `consume -D` and MCP `peek_messages` use it; command-line options
+  add to it, and a command-line type comes before the profile's rules. A
+  topic rule wins over the Schema Registry for its topics. `profile add` on
+  an existing profile keeps the section. When the profile's files do not
+  load, `consume -D` warns once and MCP `peek_messages` adds a `note`;
+  other topics still decode through the registry, and records of the mapped
+  topics show the error in their label. Types and files given on the
+  command line must load. With a local rule the Confluent message-index
+  list is ignored: the rule's type is used.
+- Library: `ferrika_core::codec::proto_local` (`ProtobufDecoding`,
+  `ProtoTopicRule`, `WireHeader`, `LocalProtobuf`, `RecordPart`),
+  `ProtoSchema::message_id`, `message_full_name` and `decode_message_id`,
+  `kafka::schema::load_local_protobuf`, `PayloadDecoder::with_local_protobuf`,
+  `decode_record` and `is_active`, `files::read_with_canonical_path`.
+
+Changed:
+
+- Library (breaking for code that builds it with a struct literal): new
+  public field `ClusterProfile::protobuf` (`Option<ProtobufDecoding>`).
+  `profiles.json` stays compatible both ways: the key is written only when
+  set, and older versions ignore it.
+- The Schema Registry Protobuf decoder refuses field number 0 (not valid
+  Protobuf) and falls back to field numbers or text, instead of showing a
+  field `"0"`.
+- Protobuf decoding (Schema Registry, local types and the field-number
+  view) reads proto2 groups (wire types 3 and 4, `group` in `.proto` files
+  and `TYPE_GROUP` in descriptor sets) instead of failing the whole record,
+  shows a map entry without a value as the value type's default (`{}`, `""`,
+  `0`, the zero enum name) instead of `null`, reads `sint32` over 32 bits,
+  writes NaN and infinities as `"NaN"`, `"Infinity"` and `"-Infinity"`, and
+  shows the first name of an aliased enum value (`allow_alias`).
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:

@@ -656,6 +656,33 @@ pub struct PayloadDecoder {
     /// after [`LOOKUP_RETRY_AFTER`], so an unreachable registry does not
     /// cost a timeout on every record.
     failed: HashMap<u32, (String, bool, std::time::Instant)>,
+    /// Protobuf message types from local files, by topic
+    /// ([`Self::decode_record`]); they win over the registry.
+    local: Option<crate::codec::proto_local::LocalProtobuf>,
+}
+
+/// Loads the `.proto` files and descriptor sets `config` names from disk
+/// and checks its topic rules.
+pub fn load_local_protobuf(
+    config: &crate::codec::proto_local::ProtobufDecoding,
+) -> KafkaResult<crate::codec::proto_local::LocalProtobuf> {
+    crate::codec::proto_local::LocalProtobuf::load(
+        config,
+        &mut crate::files::read_with_canonical_path,
+    )
+}
+
+/// [`load_local_protobuf`], but files that do not load leave the topics
+/// their rules match undecoded with the error in the label instead of
+/// failing ([`crate::codec::proto_local::LocalProtobuf::load_or_unavailable`]);
+/// the error is returned to warn about once.
+pub fn load_local_protobuf_or_unavailable(
+    config: &crate::codec::proto_local::ProtobufDecoding,
+) -> (crate::codec::proto_local::LocalProtobuf, Option<KafkaError>) {
+    crate::codec::proto_local::LocalProtobuf::load_or_unavailable(
+        config,
+        &mut crate::files::read_with_canonical_path,
+    )
 }
 
 /// How long a failed schema lookup is remembered.
@@ -670,7 +697,40 @@ impl PayloadDecoder {
             avro: HashMap::new(),
             proto: HashMap::new(),
             failed: HashMap::new(),
+            local: None,
         }
+    }
+
+    /// Decodes the topics `local` has rules for with its message types
+    /// (see [`Self::decode_record`]).
+    pub fn with_local_protobuf(mut self, local: crate::codec::proto_local::LocalProtobuf) -> Self {
+        self.local = Some(local);
+        self
+    }
+
+    /// Whether this decoder can decode anything: it has a Schema Registry
+    /// or local Protobuf types.
+    pub fn is_active(&self) -> bool {
+        self.registry.is_some() || self.local.is_some()
+    }
+
+    /// Decodes a key or value of `topic`: with the local Protobuf type a
+    /// rule names for it, else like [`Self::decode`] (wire format through
+    /// the registry). `None` when neither applies.
+    pub async fn decode_record(
+        &mut self,
+        topic: &str,
+        part: crate::codec::proto_local::RecordPart,
+        bytes: &[u8],
+    ) -> Option<DecodedPayload> {
+        if let Some(decoded) = self
+            .local
+            .as_ref()
+            .and_then(|local| local.decode(topic, part, bytes))
+        {
+            return Some(decoded);
+        }
+        self.decode(bytes).await
     }
 
     /// Gives every Schema Registry request at most `timeout` (`--timeout`).
@@ -1174,6 +1234,7 @@ mod decoder_tests {
             avro: HashMap::new(),
             proto: HashMap::new(),
             failed: HashMap::new(),
+            local: None,
         };
         // zig-zag 21 = 42
         let bytes = encode_confluent_wire_format(7, &[84]);
@@ -1218,6 +1279,7 @@ mod decoder_tests {
             avro: HashMap::new(),
             proto: HashMap::new(),
             failed: HashMap::new(),
+            local: None,
         };
         // Message index list [0], then field 1 = 42.
         let bytes = encode_confluent_wire_format(8, &[0x00, 0x08, 42]);
@@ -1241,5 +1303,54 @@ mod decoder_tests {
         assert_eq!(decoded.schema_ref, None);
         // Nothing was tried, so nothing failed.
         assert!(!decoded.failed());
+    }
+
+    #[tokio::test]
+    async fn local_protobuf_rules_win_and_other_topics_fall_back() {
+        use crate::codec::proto_local::{
+            LocalProtobuf, ProtoTopicRule, ProtobufDecoding, RecordPart,
+        };
+        let config = ProtobufDecoding {
+            proto_files: vec!["m.proto".into()],
+            topics: vec![ProtoTopicRule {
+                topic: "events.*".into(),
+                value_type: Some("M".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut read = |_: &std::path::Path| {
+            Ok((
+                std::path::PathBuf::from("m.proto"),
+                b"message M { int32 n = 1; }".to_vec(),
+            ))
+        };
+        let local = LocalProtobuf::load(&config, &mut read).unwrap();
+        let mut decoder = PayloadDecoder::new(None).with_local_protobuf(local);
+        assert!(decoder.is_active());
+        // Raw protobuf, and the same behind a wire-format header.
+        for bytes in [
+            vec![0x08, 42],
+            encode_confluent_wire_format(8, &[0x00, 0x08, 42]),
+        ] {
+            let decoded = decoder
+                .decode_record("events.a", RecordPart::Value, &bytes)
+                .await
+                .unwrap();
+            assert_eq!(decoded.text, r#"{"n":42}"#);
+            assert_eq!(decoded.label, "PROTOBUF M (local)");
+        }
+        // Keys, and other topics, go the registry way.
+        assert!(decoder
+            .decode_record("events.a", RecordPart::Key, &[0x08, 42])
+            .await
+            .is_none());
+        let wire = encode_confluent_wire_format(3, br#"{"a":1}"#);
+        let decoded = decoder
+            .decode_record("other", RecordPart::Value, &wire)
+            .await
+            .unwrap();
+        assert!(decoded.label.contains("no Schema Registry"));
+        assert!(!PayloadDecoder::new(None).is_active());
     }
 }

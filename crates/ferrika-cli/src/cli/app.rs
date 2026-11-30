@@ -1263,6 +1263,7 @@ mod tests {
         "profile import",
         "profile list",
         "profile partitioner",
+        "profile protobuf",
         "profile read-only",
         "profile remove",
         "profile secure",

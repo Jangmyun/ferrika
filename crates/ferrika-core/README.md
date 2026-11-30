@@ -6,8 +6,9 @@ formats and the domain model.
 
 - `model`, `error`: plain domain data (ACL bindings, cluster snapshots, filter
   expressions) and the error type. No I/O.
-- `codec`: Base64, Avro, Protobuf, JSON Schema, the Confluent wire format and
-  PII masking. No I/O.
+- `codec`: Base64, Avro, Protobuf (with a Schema Registry, or from local
+  `.proto` files and descriptor sets mapped to topics in `proto_local`),
+  JSON Schema, the Confluent wire format and PII masking. No I/O.
 - `files`, `notice`: owner-only file writes and user-facing warnings.
 - `kafka`: everything that talks to a cluster, a Schema Registry or Kafka
   Connect.
