@@ -134,7 +134,11 @@ fn imports_kaf_and_akhq_profiles() {
     assert_eq!(names, ["akhq-prod", "akhq-glue"]);
     assert_eq!(
         report["profiles"][0]["missing_secrets"],
-        serde_json::json!(["SASL password", "Schema Registry password (user 'sr-user')"])
+        serde_json::json!([
+            "SASL password",
+            "SSL truststore password",
+            "Schema Registry password (user 'sr-user')"
+        ])
     );
 
     let list = sandbox.json(&["-f", "json", "profile", "list"]);

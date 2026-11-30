@@ -326,6 +326,11 @@ fn secret_checks(profile: &mut ClusterProfile) -> Vec<String> {
     };
     check(&mut profile.sasl_password, "SASL password");
     check(&mut profile.ssl_key_password, "SSL key password");
+    check(
+        &mut profile.ssl_truststore_password,
+        "SSL truststore password",
+    );
+    check(&mut profile.ssl_keystore_password, "SSL keystore password");
     check(&mut profile.oauth_client_secret, "OAuth client secret");
     let password_mechanism = matches!(
         profile.sasl_mechanism,

@@ -51,7 +51,13 @@ fn java_properties_file() {
     assert_eq!(p.sasl_username.as_deref(), Some("app"));
     // Escaped quote kept; `truststorepassword` not mistaken for it.
     assert_eq!(p.sasl_password.as_deref(), Some("pa\"ss"));
-    assert!(warned(c, "ssl.truststore.location"));
+    // The Java truststore is taken over.
+    assert_eq!(
+        p.ssl_truststore_location.as_deref(),
+        Some("/etc/kafka/truststore.jks")
+    );
+    assert_eq!(p.ssl_truststore_password.as_deref(), Some("changeit"));
+    assert!(!warned(c, "ssl.truststore.location"));
     assert!(warned(c, "host name verification"));
     assert_eq!(
         p.schema_registry_url.as_deref(),
@@ -237,8 +243,17 @@ fn akhq_application_yml() {
     // ${KAFKA_PASSWORD} is not expanded: missing, not stored.
     assert_eq!(p.sasl_password, None);
     assert_eq!(
+        p.ssl_truststore_location.as_deref(),
+        Some("/app/truststore.jks")
+    );
+    assert_eq!(p.ssl_truststore_password, None);
+    assert_eq!(
         prod.missing_secrets,
-        ["SASL password", "Schema Registry password (user 'sr-user')"]
+        [
+            "SASL password",
+            "SSL truststore password",
+            "Schema Registry password (user 'sr-user')"
+        ]
     );
     assert_eq!(
         p.schema_registry_url.as_deref(),
@@ -250,7 +265,7 @@ fn akhq_application_yml() {
     );
     assert!(warned(prod, "took 'connect-a', left out connect-b"));
     assert_eq!(p.ksql_url.as_deref(), Some("https://ksql.prod.example.com"));
-    assert!(warned(prod, "ssl.truststore.location"));
+    assert!(!warned(prod, "ssl.truststore.location"));
     assert!(!warned(prod, "container-internal"));
     assert!(!format!("{:?}", prod.warnings).contains("connect-pass"));
 
@@ -268,12 +283,17 @@ fn akhq_placeholders_expand_when_asked() {
     let env = |name: &str| match name {
         "KAFKA_PASSWORD" => Some("from-env".to_string()),
         "SR_PASSWORD" => Some("sr/env".to_string()),
+        "TRUSTSTORE_PASSWORD" => Some("store-env".to_string()),
         _ => None,
     };
     let options = ImportOptions { env: Some(&env) };
     let report = parse(ImportSource::Akhq, AKHQ, "application.yml", &options).unwrap();
     let prod = find(&report, "prod");
     assert_eq!(prod.profile.sasl_password.as_deref(), Some("from-env"));
+    assert_eq!(
+        prod.profile.ssl_truststore_password.as_deref(),
+        Some("store-env")
+    );
     assert!(
         prod.missing_secrets.is_empty(),
         "{:?}",
@@ -306,8 +326,13 @@ fn kafbat_application_yml() {
     assert_eq!(p.security_protocol, SecurityProtocol::SaslSsl);
     assert_eq!(p.sasl_username.as_deref(), Some("ui"));
     assert_eq!(p.sasl_password.as_deref(), Some("ui-secret"));
-    // The ssl block goes through the properties (store warning today).
-    assert!(warned(prod, "ssl.truststore.location"));
+    // The ssl block goes through the properties, which take Java stores.
+    assert_eq!(
+        p.ssl_truststore_location.as_deref(),
+        Some("/etc/kafkaui/truststore.jks")
+    );
+    assert_eq!(p.ssl_truststore_password.as_deref(), Some("changeit"));
+    assert!(!warned(prod, "ssl.truststore.location"));
     assert!(warned(prod, "first of 2 Schema Registry URLs"));
     // Masked password: missing.
     assert_eq!(

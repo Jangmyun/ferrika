@@ -43,8 +43,7 @@ pub(super) fn parse(text: &str, ctx: &Context<'_>) -> KafkaResult<ImportReport> 
         draft.set_default("bootstrap.servers", str_at(cluster, "bootstrapServers"));
         draft.read_only = truthy(get(cluster, "readOnly"));
 
-        // Mapped as client properties so a profile that can hold Java
-        // stores picks them up; until then the property mapping notes them.
+        // Mapped as client properties, which take Java stores.
         if let Some(ssl) = get(cluster, "ssl") {
             draft.set_default("ssl.truststore.location", str_at(ssl, "truststoreLocation"));
             draft.set_default("ssl.truststore.password", str_at(ssl, "truststorePassword"));

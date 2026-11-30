@@ -133,7 +133,9 @@ configurations often take them from the environment) is listed as missing;
 `--expand-env` resolves `${VAR}` and `${VAR:default}` from Ferrika's own
 environment instead. Settings a profile cannot hold become warnings and
 the profile is still created: Kerberos (GSSAPI), SSH tunnels, Java key and
-trust stores (JKS/PKCS12; export them to PEM), turned-off host name or
+trust stores of Schema Registry, Connect or ksqlDB servers (JKS/PKCS12;
+export them to PEM; the cluster's own stores are taken over, see Java
+keystores below), turned-off host name or
 certificate verification, fixed OAuth tokens, non-Confluent Schema
 Registries, and the second and later Connect, ksqlDB or Schema Registry
 URLs (the first is taken). Broker names that look container-internal

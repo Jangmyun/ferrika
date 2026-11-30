@@ -423,8 +423,10 @@ Command line:
   `--overwrite` / `--skip-existing`, `--expand-env`, `--use`, `--json`.
   Secrets are shown as `(set)` and saved through the credential store;
   empty, masked or `${VAR}` secrets are reported as missing, and settings a
-  profile cannot hold (Kerberos, SSH tunnels, Java key stores, turned-off
-  verification, extra Connect/ksqlDB/Schema Registry URLs) as warnings.
+  profile cannot hold (Kerberos, SSH tunnels, Java key stores of REST
+  servers, turned-off verification, extra Connect/ksqlDB/Schema Registry
+  URLs) as warnings. The cluster's Java truststore and keystore are taken
+  over (see Java keystores above).
   SASL settings under a PLAINTEXT or SSL protocol, several JAAS login
   modules and REST logins that cannot go into their URL are warned about.
   Input files are limited to 1 MiB; a leading `~` in PATH means the home
