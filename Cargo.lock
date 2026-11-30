@@ -1261,6 +1261,7 @@ dependencies = [
  "p12-keystore 0.4.1",
  "rdkafka",
  "regex",
+ "regex-automata",
  "ring",
  "rustls",
  "rustls-native-certs",

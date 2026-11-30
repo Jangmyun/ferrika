@@ -17,6 +17,7 @@ rdkafka.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+regex-automata.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 tokio-rustls.workspace = true

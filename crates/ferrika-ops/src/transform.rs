@@ -494,6 +494,7 @@ impl Working {
             partition: msg.partition,
             offset: msg.offset,
             timestamp_ms: msg.timestamp_ms.unwrap_or(0),
+            decode_error: None,
         };
         expr.matches_parsed(&view, json)
     }

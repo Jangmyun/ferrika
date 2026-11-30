@@ -9,6 +9,168 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Agent Skills for coding agents
+
+- New `skills/` directory with eight Agent Skills (a `SKILL.md` each) that
+  teach coding agents such as Claude Code to drive the CLI:
+  `kafka-lag-triage`, `kafka-why-no-data`, `kafka-safe-offset-reset`,
+  `kafka-dlq-redrive`, `kafka-incident-report`, `kafka-config-lint`,
+  `kafka-topic-replay` and `rabbitmq-dlq`. They use `-f json`, read before
+  they change anything, preview every change, wait for the user's approval
+  before `--execute`, mask record data and stop on a policy refusal.
+  Install by copying a skill's directory into `~/.claude/skills/` or a
+  project's `.claude/skills/`; see `skills/README.md`.
+- A test (`crates/ferrika-cli/tests/skill_commands.rs`) parses every
+  `ferrika` command line in the skills' `bash` blocks against the CLI, so a
+  renamed command or flag fails the build.
+
+### Kafka Connect: stop connectors, read, reset and set their offsets
+
+Command line:
+
+- `connect stop NAME` stops a connector (Kafka Connect 3.5+, KIP-875): its
+  tasks shut down and release their resources, the config stays, and
+  `connect resume NAME` starts it again. Policy category `connect.change`;
+  `ferrika undo` resumes it (or pauses it again when it was paused).
+- `connect offsets NAME` shows a connector's offsets (Kafka Connect 3.5+):
+  sink connectors by topic, partition and offset, source connectors as the
+  partition and offset maps they store; `-f json` prints them in the shape
+  the Connect REST API uses.
+- `connect offsets NAME --reset` deletes every offset of a connector, and
+  `--set FILE|JSON` sets the offsets of the partitions given
+  (`{"offsets": [{"partition": {...}, "offset": {...}}]}`, an offset of
+  `null` resets that partition); Kafka Connect 3.6+. Like `offset reset`
+  they show the plan (current and new offset per partition) and change
+  nothing without `--execute`. Both are refused unless the connector is
+  STOPPED, with a hint to run `connect stop` first. Policy category
+  `connect.change`, audited as `connect offsets --reset` / `--set` with the
+  connector as target (no offsets in the audit log). The previous offsets
+  are recorded, so `ferrika undo` sets them back (only while the connector
+  is still stopped; undo checks that first).
+- A worker too old for these endpoints (404 or 405) gives "... needs Kafka
+  Connect 3.5 or later" (stop, reading offsets) or "3.6 or later" (resetting
+  or setting offsets) instead of a bare HTTP error.
+- `connect status` also shows the stack trace of a failed connector, not
+  only of failed tasks.
+
+MCP:
+
+- Read tools `connect_list` (connectors with type, state, class, tasks and
+  the start of failure traces; optional `filter`) and `connect_status` (one
+  connector's state, tasks with traces, config with secret values masked,
+  and offsets) for the Connect cluster of the profile the server runs with.
+
+Library:
+
+- `ferrika_core::kafka::connect::ConnectClient::stop`, `offsets`,
+  `alter_offsets` and `reset_offsets`; `ConnectorOffset` (partition and
+  offset maps, `sink()` / `as_sink()` for `SinkOffset { topic, partition,
+  offset }`), `parse_offsets_json` and `all_sink`, also in
+  `ferrika_core::model::connect`. `ConnectorView` has the connector's own
+  failure `trace`. **Changed:** `ConnectorView` and
+  `model::history::State::Connector` have a new field (`trace`,
+  `stopped`), so code that builds them with a struct literal must set it;
+  `State` has a new variant `ConnectorOffsets` and
+  `ferrika_ops::history::Step` new variants `StopConnector` and
+  `AlterConnectorOffsets`. `ferrika_ops::history::capture::connector_offsets`
+  and `select_connector_offsets` read the state an offset change records.
+  0.2 builds skip journal lines with connector offsets (a kind they do not
+  know) and read a recorded stopped connector as not stopped.
+
+### Functions, arithmetic and durations in filter expressions
+
+Added:
+
+- Filter expressions (`consume -W/--where`, MCP `peek_messages` `where`,
+  `transform --filter`) compute: `+ - * / %` with the usual precedence and
+  `( )`, durations `500ms`, `30s`, `5m`, `2h`, `1d` (milliseconds) and the
+  functions `lower`, `upper`, `trim`, `len`, `starts_with`, `ends_with`,
+  `contains`, `matches(text, "regex")`, `number`, `int`, `string`, `abs`,
+  `coalesce`, `now()` and `ts("RFC 3339 time")`, e.g.
+  `--where 'timestamp > now() - 5m && len($.items) > 2'`. Argument counts,
+  `matches` patterns and quoted `ts` times are checked when the expression
+  is read. Integer arithmetic is exact; an overflow, a division by zero or
+  an operand of the wrong type makes the value missing, so `>`, `<` and
+  `==` with it are false. `-` subtracts only right after an operand, so
+  `$.a-b` is still the field `a-b` and `-5` after an operator is still a
+  number; existing expressions keep their meaning. A filter that starts
+  with a function call written in lower case (`lower(key) == "a"`) counts
+  as an expression in search boxes.
+- `ferrika_core::model::expr`: `Expr::parse_value` reads a value without
+  comparisons (`$.price * $.qty`) as a `ValueExpr`, evaluated with
+  `ValueExpr::eval`/`eval_record`; `compare_values` is a total order for
+  sorting values; `Expr::matches_at` fixes `now()` for a whole scan;
+  `RECORD_FIELDS` and `FUNCTIONS` list the names an expression knows;
+  `Expr::matches_now` and `kafka::filter::expression_matches_at` take an
+  optional fixed `now()`.
+- `now()` is the scan's start time for every record in bounded reads (MCP
+  `peek_messages`, `consume` with a `--to-timestamp` already past) and the
+  clock per record in a live `consume`. The `=~` and `matches()` patterns
+  of one expression may take at most 4 MiB compiled together; more is
+  refused when the expression is read.
+- Expression completion offers functions with their signatures
+  (`SuggestKind::Function`, a new variant), operands inside calls and after
+  arithmetic operators, `,` and `)` in calls, arithmetic operators after
+  numbers and times, and units after a typed number (`5` → `5m`).
+
+### Poison records in filter expressions, and other small follow-ups
+
+Added:
+
+- Filter expressions (`consume -W/--where`, MCP `peek_messages` `where`)
+  read `decode_error`: `true` for a poison record, whose value carries a
+  Schema Registry schema id but whose bytes do not decode with it, whose
+  schema is unusable, or whose schema id the registry answered it does
+  not have (HTTP 404, error code 40403). A key that did not decode, a
+  lookup that may pass later (timeout, unreachable registry, server
+  error), records read without a Schema Registry in the profile, a schema
+  type Ferrika does not decode and a Protobuf value read by field numbers
+  do not count. `decode_error_message` names every failure of the value
+  and the key, transient ones included (`value: decode failed: …`,
+  `key: lookup failed: …`), and is missing when nothing failed.
+  `transform` does not report decode failures (`decode_error` is always
+  `false` there) and warns when a `--filter` names either field. Find or skip poison
+  records with `consume orders-v1 -b -D --where 'decode_error'` or
+  `--where 'not decode_error'`. Field completion offers both names.
+- `dlq inspect --mask-pii` masks PII in the shown keys, payload previews,
+  headers, exception messages and error breakdown, as `consume --mask-pii`
+  does. It is always on while a company policy enforces masking (as
+  before); `--filter-error` searches the raw exception text unless the
+  policy enforces masking, as `consume --where` does.
+- `transform --to-timestamp MS`: copy records up to an end time, the
+  counterpart of `--from-timestamp` (as `consume --to-timestamp`). Each
+  partition stops at its first record after the time (not copied, and with
+  `-g` not committed), and the run ends once every partition stopped; a
+  time already past also stops partitions at the end they had when the run
+  started. `--to-timestamp` before `--from-timestamp` is refused. The audit
+  entry is unchanged.
+
+Changed:
+
+- Bytes that start with a zero magic byte and schema id 0 are no longer
+  taken for the Confluent wire format (registry ids start at 1). A
+  big-endian long key such as Kafka's `LongSerializer` writes (`5` is
+  `00 00 00 00 00 00 00 05`) is shown as raw bytes instead of a failed
+  lookup of schema 0 (`consume -D`, `schema decode`, MCP
+  `peek_messages`).
+
+Library API:
+
+- **Breaking** for code that builds `DecodedPayload` or
+  `model::expr::RecordView` with every field listed: new fields
+  `DecodedPayload::error` (a `codec::schema::DecodeError`: why decoding
+  failed and whether it makes a poison record; `None` when it was decoded
+  or nothing was tried) and `RecordView::decode_error` (a
+  `model::expr::DecodeFailure`). New: `DecodedPayload::failed`,
+  `kafka::filter::decode_error_message` and `kafka::filter::is_poison`.
+  `PayloadDecoder::decode` sets `error` on the same records whose `label`
+  says `decode failed`, `lookup failed` or `unusable schema`; labels are
+  unchanged.
+- `ferrika_ops::mirror::MirrorConfig` has a new field `to_timestamp`
+  (**breaking** for code that builds it with every field listed; use
+  `MirrorConfig::new`) and `with_to_timestamp`; `run_copy_pipeline` honours
+  it.
+
 ### Java keystores (JKS and PKCS#12) in cluster profiles
 
 Added:
