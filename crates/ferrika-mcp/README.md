@@ -8,6 +8,8 @@ inspect a Kafka cluster. It is what `ferrika mcp` runs; see
 - Read-only by default: no tool creates, changes or deletes cluster state, and
   peeked or previewed records never join or commit to a consumer group.
 - Record text is PII-masked unless the caller turns masking off.
+- `infer_schema` infers a JSON Schema, Avro or Protobuf schema from a sample
+  of a topic's JSON records (registers nothing).
 - `transform_preview` shows what a `ferrika transform` pipeline would write;
   `transform_execute` (a write tool) runs it into another topic of the same
   cluster.

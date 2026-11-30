@@ -12,3 +12,4 @@ pub mod protobuf;
 pub mod schema;
 pub mod schema_compat;
 pub mod schema_fields;
+pub mod schema_infer;

@@ -29,6 +29,7 @@ mod protocol;
 mod rabbit_tools;
 mod rabbit_writes;
 mod read_tools;
+mod schema_infer_tool;
 mod transform_tools;
 mod transport;
 mod write_tools;
