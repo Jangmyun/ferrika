@@ -1023,6 +1023,7 @@ Filter expressions (`-W`/`--where`, expressions that start with
 |---|---|
 | `$.a.b`, `$.items[0]`, `$["odd key"]`, `$` | A field of the JSON value; `$` alone is the whole value |
 | `key`, `partition`, `offset`, `timestamp`, `headers.<name>` | Record fields (timestamp in epoch ms) |
+| `decode_error`, `decode_error_message` | `decode_error` is `true` for a poison record: its value carries a Schema Registry schema id and its bytes do not decode with that schema, the schema cannot be used, or the registry answered that it has no schema with that id (HTTP 404, error code 40403). A key that did not decode and a lookup that may pass later (timeout, unreachable registry, server error) do not set it, nor do records read without a Schema Registry. `decode_error_message` names every failure of the value and the key, transient ones included (`value: decode failed: …`, `key: lookup failed: …`), and is missing when nothing failed. `consume -D` and MCP `peek_messages` decode; elsewhere (`transform` included) `decode_error` is `false` |
 | `== != > >= < <=` | Compare; a number and a numeric string compare as numbers |
 | `=~ "regex"`, `contains "text"` | Case-insensitive match (`=~` too: `key =~ "^EU-"` matches `eu-1`); `contains` also checks array elements. Start a `=~` pattern with `(?-i)` for a case-sensitive match: `$.status =~ "(?-i)ERROR"` matches `ERROR` but not `error` |
 | `exists`, `&&`/`and`, `\|\|`/`or`, `!`/`not`, `( )` | Presence and logic; a bare field is true unless missing, null, false, 0 or "" |
@@ -1208,12 +1209,19 @@ ferrika transform orders --to orders-by-customer --rekey customer.id \
 # Avro/Protobuf values decoded with the Schema Registry, written as JSON
 ferrika transform payments --to payments-json -D --rename amt=amount \
   --from-timestamp 1767225600000 --until-end --execute
+
+# Copy one day (2026-01-01 UTC) of orders, then stop
+ferrika transform orders --to orders-20260101 \
+  --from-timestamp 1767225600000 --to-timestamp 1767311999999 --execute
 ```
 
 - Start: the current end (default), `-b/--from-beginning`,
   `--from-timestamp MS`, or a consumer group's committed offsets (`-g`).
 - Stop: `-n/--max-records` written, `--until-end` (each partition up to the
-  end it had when the run started), or Ctrl-C.
+  end it had when the run started), `--to-timestamp MS` (each partition at
+  its first record after that time, which is not copied; when the time is
+  already past, also at the end the partition had when the run started),
+  or Ctrl-C. With `-g`, records after `--to-timestamp` are not committed.
 - `-g/--group` (with `--execute`): an offset is committed only after the
   destination acknowledged the record, so a failed or interrupted run copies
   records again rather than skipping them (at least once). A dry run ignores
@@ -1368,6 +1376,11 @@ ferrika dlq inspect orders-v1-dlq -n 100
 
 # Filter failed messages by exception type (e.g. timeout, serde, deserializ)
 ferrika dlq inspect orders-v1-dlq --filter-error "timeout"
+
+# Mask PII in keys, payload previews, headers, exception messages and the error
+# breakdown (always on when a company policy enforces masking; --filter-error
+# then searches the masked text)
+ferrika dlq inspect orders-v1-dlq --mask-pii
 
 # Safe dry-run redrive simulation (previews target routing without modifying cluster)
 ferrika dlq redrive orders-v1-dlq

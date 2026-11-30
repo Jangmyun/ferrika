@@ -5,6 +5,13 @@
 //! - `$.a.b`, `$.items[0]`, `$["odd key"]`: a field of the JSON value (`$`
 //!   alone is the whole value, as JSON when it parses, else as text)
 //! - `key`, `partition`, `offset`, `timestamp` (ms), `headers.<name>`
+//! - `decode_error` (`true` for a poison record: its value carries a Schema
+//!   Registry schema id but its bytes do not decode with it, the schema
+//!   cannot be used, or the registry has no schema with that id; key
+//!   failures and lookups that may pass later, such as timeouts, do not
+//!   count) and `decode_error_message` (why the value or key did not
+//!   decode, transient lookup failures included; missing when nothing
+//!   failed)
 //! - `== != > >= < <=`, `=~` (regex, case-insensitive; a pattern that
 //!   starts with `(?-i)` matches case), `contains` (text or array element,
 //!   case-insensitive), `exists`, `&&`/`and`, `||`/`or`, `!`/`not`
@@ -26,6 +33,23 @@ pub struct RecordView<'a> {
     pub partition: i32,
     pub offset: i64,
     pub timestamp_ms: i64,
+    /// Why the key or value could not be decoded with its schema; `None`
+    /// when nothing failed. Read as `decode_error` and
+    /// `decode_error_message`.
+    pub decode_error: Option<DecodeFailure<'a>>,
+}
+
+/// A record's key or value that did not decode (see [`RecordView`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeFailure<'a> {
+    /// Why, e.g. `value: decode failed: …; key: lookup failed: …`
+    /// (`decode_error_message`).
+    pub message: &'a str,
+    /// Whether it is a poison record (`decode_error`): the value's bytes do
+    /// not decode, its schema cannot be used, or the registry has no
+    /// schema with its id. Key failures and transient lookup failures
+    /// leave it `false`.
+    pub poison: bool,
 }
 
 /// The longest expression text accepted, in bytes.
@@ -72,6 +96,8 @@ enum Operand {
     Partition,
     Offset,
     Timestamp,
+    DecodeError,
+    DecodeErrorMessage,
     Header(String),
 }
 
@@ -133,7 +159,8 @@ pub fn is_name_char(c: char) -> bool {
 /// Whether `query` is meant as an expression rather than search text: a
 /// leading `?` (as `--where` accepts), `$` followed by `.`, `[`, a space or
 /// nothing, or a record field (`key`, `partition`, `offset`, `timestamp`,
-/// `headers.<name>`) followed by an operator. `$100`, `$USD` or `key rotation`
+/// `decode_error`, `decode_error_message`, `headers.<name>`) followed by an
+/// operator. `$100`, `$USD` or `key rotation`
 /// stay text.
 pub fn is_expression(query: &str) -> bool {
     let query = query.trim_start();
@@ -150,10 +177,12 @@ pub fn is_expression(query: &str) -> bool {
         .find(|c: char| c.is_whitespace() || "=!<>".contains(c))
         .unwrap_or(query.len());
     let (field, rest) = query.split_at(field_len);
-    let is_field = matches!(field, "key" | "partition" | "offset" | "timestamp")
-        || field
-            .strip_prefix("headers.")
-            .is_some_and(|name| !name.is_empty());
+    let is_field = matches!(
+        field,
+        "key" | "partition" | "offset" | "timestamp" | "decode_error" | "decode_error_message"
+    ) || field
+        .strip_prefix("headers.")
+        .is_some_and(|name| !name.is_empty());
     let rest = rest.trim_start();
     is_field
         && (["==", "!=", ">", "<", "=~"]
@@ -563,6 +592,8 @@ impl Parser {
                 "partition" => Ok(Operand::Partition),
                 "offset" => Ok(Operand::Offset),
                 "timestamp" => Ok(Operand::Timestamp),
+                "decode_error" => Ok(Operand::DecodeError),
+                "decode_error_message" => Ok(Operand::DecodeErrorMessage),
                 "headers" => {
                     if self.next() != Some(Token::Dot) {
                         return Err("Use headers.<name>".into());
@@ -573,7 +604,7 @@ impl Parser {
                     }
                 }
                 _ => Err(format!(
-                    "Unknown name '{word}' (use $.field, key, partition, offset, timestamp or headers.<name>)"
+                    "Unknown name '{word}' (use $.field, key, partition, offset, timestamp, decode_error, decode_error_message or headers.<name>)"
                 )),
             },
             Some(t) => Err(format!("Unexpected {} in the expression", describe(&t))),
@@ -620,6 +651,10 @@ impl Ctx<'_, '_> {
             Operand::Partition => Some(Value::from(r.partition)),
             Operand::Offset => Some(Value::from(r.offset)),
             Operand::Timestamp => Some(Value::from(r.timestamp_ms)),
+            Operand::DecodeError => Some(Value::Bool(r.decode_error.is_some_and(|e| e.poison))),
+            Operand::DecodeErrorMessage => {
+                r.decode_error.map(|e| Value::String(e.message.to_string()))
+            }
             Operand::Header(name) => r
                 .headers
                 .iter()
@@ -773,6 +808,7 @@ mod tests {
             partition: 2,
             offset: 40,
             timestamp_ms: 1_700_000_000_000,
+            decode_error: None,
         };
         Expr::parse(expr).unwrap().matches(&view)
     }
@@ -839,6 +875,7 @@ mod tests {
             partition: 0,
             offset: 0,
             timestamp_ms: 0,
+            decode_error: None,
         };
         assert!(Expr::parse(r#"headers.x == "last""#)
             .unwrap()
@@ -998,6 +1035,7 @@ mod tests {
             partition: 0,
             offset: 0,
             timestamp_ms: 0,
+            decode_error: None,
         };
         let changed = serde_json::json!({"amount": 500});
         let expr = Expr::parse("$.amount > 100").unwrap();
@@ -1007,5 +1045,62 @@ mod tests {
         assert!(!expr.matches_parsed(&view, None));
         let text = Expr::parse(r#"$ contains "amount""#).unwrap();
         assert!(text.matches_parsed(&view, None));
+    }
+
+    #[test]
+    fn decode_error_fields() {
+        let headers = Vec::new();
+        let view = |decode_error| RecordView {
+            key: None,
+            value: Some("raw"),
+            headers: &headers,
+            partition: 0,
+            offset: 0,
+            timestamp_ms: 0,
+            decode_error,
+        };
+        let failed = view(Some(DecodeFailure {
+            message: "value: decode failed: bad varint",
+            poison: true,
+        }));
+        let fine = view(None);
+        let test = |expr: &str, record: &RecordView| Expr::parse(expr).unwrap().matches(record);
+        // A key that did not decode, or a registry timeout: the message is
+        // there, but it is not a poison record.
+        let transient = view(Some(DecodeFailure {
+            message: "key: lookup failed: timed out",
+            poison: false,
+        }));
+        assert!(!test("decode_error", &transient));
+        assert!(test("not decode_error", &transient));
+        assert!(test("decode_error_message exists", &transient));
+        assert!(test(
+            r#"decode_error_message contains "timed out""#,
+            &transient
+        ));
+        for (expr, on_failed, on_fine) in [
+            ("decode_error", true, false),
+            ("not decode_error", false, true),
+            ("!decode_error", false, true),
+            ("decode_error == true", true, false),
+            ("decode_error == false", false, true),
+            ("DECODE_ERROR", true, false),
+            ("decode_error_message exists", true, false),
+            ("decode_error_message", true, false),
+            (r#"decode_error_message contains "varint""#, true, false),
+            (r#"decode_error_message =~ "^value: ""#, true, false),
+            ("decode_error && partition == 0", true, false),
+        ] {
+            assert_eq!(test(expr, &failed), on_failed, "{expr} on a failed record");
+            assert_eq!(test(expr, &fine), on_fine, "{expr} on a decoded record");
+        }
+        assert!(is_expression("decode_error == true"));
+        assert!(is_expression("decode_error_message contains \"x\""));
+        // Bare words stay search text in the search box (`--where` takes
+        // them as expressions anyway).
+        assert!(!is_expression("decode_error"));
+        assert!(Expr::parse("decode_errors")
+            .unwrap_err()
+            .contains("decode_error"));
     }
 }

@@ -77,6 +77,64 @@ Library:
   0.2 builds skip journal lines with connector offsets (a kind they do not
   know) and read a recorded stopped connector as not stopped.
 
+### Poison records in filter expressions, and other small follow-ups
+
+Added:
+
+- Filter expressions (`consume -W/--where`, MCP `peek_messages` `where`)
+  read `decode_error`: `true` for a poison record, whose value carries a
+  Schema Registry schema id but whose bytes do not decode with it, whose
+  schema is unusable, or whose schema id the registry answered it does
+  not have (HTTP 404, error code 40403). A key that did not decode, a
+  lookup that may pass later (timeout, unreachable registry, server
+  error), records read without a Schema Registry in the profile, a schema
+  type Ferrika does not decode and a Protobuf value read by field numbers
+  do not count. `decode_error_message` names every failure of the value
+  and the key, transient ones included (`value: decode failed: …`,
+  `key: lookup failed: …`), and is missing when nothing failed.
+  `transform` does not report decode failures (`decode_error` is always
+  `false` there) and warns when a `--filter` names either field. Find or skip poison
+  records with `consume orders-v1 -b -D --where 'decode_error'` or
+  `--where 'not decode_error'`. Field completion offers both names.
+- `dlq inspect --mask-pii` masks PII in the shown keys, payload previews,
+  headers, exception messages and error breakdown, as `consume --mask-pii`
+  does. It is always on while a company policy enforces masking (as
+  before); `--filter-error` searches the raw exception text unless the
+  policy enforces masking, as `consume --where` does.
+- `transform --to-timestamp MS`: copy records up to an end time, the
+  counterpart of `--from-timestamp` (as `consume --to-timestamp`). Each
+  partition stops at its first record after the time (not copied, and with
+  `-g` not committed), and the run ends once every partition stopped; a
+  time already past also stops partitions at the end they had when the run
+  started. `--to-timestamp` before `--from-timestamp` is refused. The audit
+  entry is unchanged.
+
+Changed:
+
+- Bytes that start with a zero magic byte and schema id 0 are no longer
+  taken for the Confluent wire format (registry ids start at 1). A
+  big-endian long key such as Kafka's `LongSerializer` writes (`5` is
+  `00 00 00 00 00 00 00 05`) is shown as raw bytes instead of a failed
+  lookup of schema 0 (`consume -D`, `schema decode`, MCP
+  `peek_messages`).
+
+Library API:
+
+- **Breaking** for code that builds `DecodedPayload` or
+  `model::expr::RecordView` with every field listed: new fields
+  `DecodedPayload::error` (a `codec::schema::DecodeError`: why decoding
+  failed and whether it makes a poison record; `None` when it was decoded
+  or nothing was tried) and `RecordView::decode_error` (a
+  `model::expr::DecodeFailure`). New: `DecodedPayload::failed`,
+  `kafka::filter::decode_error_message` and `kafka::filter::is_poison`.
+  `PayloadDecoder::decode` sets `error` on the same records whose `label`
+  says `decode failed`, `lookup failed` or `unusable schema`; labels are
+  unchanged.
+- `ferrika_ops::mirror::MirrorConfig` has a new field `to_timestamp`
+  (**breaking** for code that builds it with every field listed; use
+  `MirrorConfig::new`) and `with_to_timestamp`; `run_copy_pipeline` honours
+  it.
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:

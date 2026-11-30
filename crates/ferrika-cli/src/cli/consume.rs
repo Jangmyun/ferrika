@@ -66,9 +66,13 @@ pub struct ConsumeArgs {
 
     /// Keep records matching an expression, e.g. '$.amount > 100 && $.status == "PAID"'.
     /// Fields: $.path (JSON value, decoded first with -D), key, partition,
-    /// offset, timestamp, headers.<name>; operators == != > >= < <= =~
-    /// contains exists && || !. =~ (regex) and contains ignore case; start a
-    /// =~ pattern with (?-i) to match case, e.g. '$.status =~ "(?-i)ERROR"'
+    /// offset, timestamp, headers.<name>, decode_error (with -D, a poison
+    /// record: the value has a schema id but its bytes do not decode, its
+    /// schema is unusable or the registry has no such schema; key failures
+    /// and timeouts do not count), decode_error_message (every failure);
+    /// operators == != > >= < <= =~ contains exists && || !. =~ (regex) and
+    /// contains ignore case; start a =~ pattern with (?-i) to match case,
+    /// e.g. '$.status =~ "(?-i)ERROR"'
     #[arg(short = 'W', long = "where", value_name = "EXPR")]
     pub where_expr: Option<String>,
 
@@ -1380,6 +1384,7 @@ mod tests {
             text: r#"{"name":"alice"}"#.into(),
             label: "AVRO schema 7".into(),
             schema_ref: None,
+            error: None,
         };
         let grep = MessageFilter::new().with_grep("alice").unwrap();
         assert!(!grep.matches(&msg));
@@ -1417,11 +1422,16 @@ mod tests {
             text: r#"{"amount":42}"#.into(),
             label: "AVRO schema 12".into(),
             schema_ref: None,
+            error: None,
         };
         let failed = DecodedPayload {
             text: "not decoded".into(),
             label: "schema 12 (lookup failed: timeout)".into(),
             schema_ref: None,
+            error: Some(crate::codec::schema::DecodeError {
+                message: "lookup failed: timeout".into(),
+                poison: false,
+            }),
         };
         let mut record = serde_json::json!({"payload_base64": "AAAA"});
         add_decoded(&mut record, Some(&decoded), Some(&failed));
@@ -1565,6 +1575,7 @@ mod tests {
             text: mask_payload(r#"{"rrn":"900101-1234567"}"#, MaskStrategy::Partial),
             label: "AVRO schema 1".into(),
             schema_ref: Some(crate::model::schema::SchemaRef::id(1)),
+            error: None,
         };
         assert!(!crate::kafka::filter::expression_matches(
             &expr,

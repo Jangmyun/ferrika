@@ -57,6 +57,12 @@ pub struct InspectDlqArgs {
     /// Filter messages by error reason substring (e.g. 'timeout', 'deserializ')
     #[arg(long)]
     pub filter_error: Option<String>,
+
+    /// Mask card numbers, emails, SSNs, Korean IDs/phones and secrets in keys,
+    /// payloads, headers, exception messages and the error breakdown (always
+    /// on when a company policy enforces masking)
+    #[arg(long = "mask-pii")]
+    pub mask_pii: bool,
 }
 
 #[derive(Debug, Args)]
@@ -155,13 +161,16 @@ async fn run_inspect(args: InspectDlqArgs, global: &GlobalOpts) -> KafkaResult<(
     let mut messages = sample_dlq_messages(&args.topic, args.partition, args.limit, global).await?;
 
     let policy = crate::governance::policy::current();
+    // As in `consume`: --mask-pii masks what is shown; only an enforcing
+    // policy also makes --filter-error search the masked text.
     if let Some(ref filter) = args.filter_error {
         retain_error_matches(&mut messages, filter, policy.masking_enforced());
     }
 
-    let analysis = DlqAnalysis::analyze_for_display(&messages, policy.masking_enforced());
+    let mask = inspect_masks(args.mask_pii, policy);
+    let analysis = DlqAnalysis::analyze_for_display(&messages, mask);
     crate::cli::note_masking(policy);
-    let messages = shown(messages, policy);
+    let messages = shown(messages, mask);
 
     if global.wants_json(args.json) {
         output::print_json(&serde_json::json!({
@@ -845,13 +854,16 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::files::open_private_file(path, false)?.write_all(bytes)
 }
 
-/// The messages as `inspect` and `export` may show them: masked while the
-/// company policy enforces masking, unchanged otherwise.
-fn shown(
-    messages: Vec<DlqMessage>,
-    policy: &crate::governance::policy::EffectivePolicy,
-) -> Vec<DlqMessage> {
-    if policy.masking_enforced() {
+/// Whether `inspect` masks what it shows: with `--mask-pii`, and always
+/// while the company policy enforces masking.
+fn inspect_masks(mask_pii: bool, policy: &crate::governance::policy::EffectivePolicy) -> bool {
+    mask_pii || policy.masking_enforced()
+}
+
+/// The messages as `inspect` shows them: masked when `mask`, unchanged
+/// otherwise.
+fn shown(messages: Vec<DlqMessage>, mask: bool) -> Vec<DlqMessage> {
+    if mask {
         messages.iter().map(DlqMessage::masked).collect()
     } else {
         messages
@@ -980,9 +992,53 @@ mod tests {
                 assert_eq!(args.limit, 100);
                 assert_eq!(args.filter_error.as_deref(), Some("timeout"));
                 assert!(args.json);
+                assert!(!args.mask_pii);
             }
             _ => panic!("Expected Inspect subcommand"),
         }
+        let parsed = Wrapper::parse_from(["dlq", "inspect", "orders-v1-dlq", "--mask-pii"]);
+        let DlqSubcommands::Inspect(args) = parsed.cmd else {
+            panic!("Expected Inspect subcommand");
+        };
+        assert!(args.mask_pii);
+    }
+
+    #[test]
+    fn inspect_mask_pii_masks_without_a_policy() {
+        use crate::governance::test_policy::{leaks, masking, none, PII};
+        assert!(!inspect_masks(false, &none()));
+        assert!(inspect_masks(true, &none()));
+        // A policy that enforces masking cannot be turned off.
+        assert!(inspect_masks(false, &masking()));
+        assert!(inspect_masks(true, &masking()));
+
+        let msg = crate::kafka::consumer::ConsumedMessage {
+            topic: "orders-dlq".into(),
+            partition: 0,
+            offset: 3,
+            key: Some(PII.as_bytes().to_vec()),
+            payload: Some(format!(r#"{{"note":"{PII}"}}"#).into_bytes()),
+            timestamp_ms: None,
+            headers: Vec::from([(
+                "x-exception-message".to_string(),
+                format!("bad contact {PII}").into_bytes(),
+            )]),
+            null_headers: Vec::new(),
+        };
+        let messages = vec![DlqMessage::from_consumed_message(&msg, "orders-dlq")];
+        let mask = inspect_masks(true, &none());
+        let text = serde_json::to_string(&shown(messages.clone(), mask)).unwrap();
+        assert!(!leaks(&text), "{text}");
+        // The error breakdown is shown too, so it is computed from masked text.
+        let analysis =
+            serde_json::to_string(&DlqAnalysis::analyze_for_display(&messages, mask)).unwrap();
+        assert!(!leaks(&analysis), "{analysis}");
+        let raw =
+            serde_json::to_string(&DlqAnalysis::analyze_for_display(&messages, false)).unwrap();
+        assert!(
+            leaks(&raw),
+            "the unmasked breakdown carries the exception text"
+        );
     }
 
     #[test]
@@ -1049,10 +1105,10 @@ mod tests {
         let messages = vec![DlqMessage::from_consumed_message(&msg, "orders-dlq")];
         let as_json = |m: &[DlqMessage]| serde_json::to_string(m).unwrap();
 
-        let plain = shown(messages.clone(), &none());
+        let plain = shown(messages.clone(), inspect_masks(false, &none()));
         assert!(leaks(&as_json(&plain)));
 
-        let masked = shown(messages, &masking());
+        let masked = shown(messages, inspect_masks(false, &masking()));
         let text = as_json(&masked);
         assert!(!leaks(&text), "{text}");
         assert!(masked[0].exception_message.is_some());

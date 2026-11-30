@@ -175,7 +175,8 @@ impl MergedCatalog {
 pub enum SuggestKind {
     /// A field path (or record field) of the payload.
     Field,
-    /// `key`, `partition`, `offset`, `timestamp`, `headers.`.
+    /// `key`, `partition`, `offset`, `timestamp`, `decode_error`,
+    /// `decode_error_message`, `headers.`.
     RecordField,
     Header,
     Operator,
@@ -356,9 +357,16 @@ enum Left {
 }
 
 fn builtin(word: &str) -> Option<&'static str> {
-    ["key", "partition", "offset", "timestamp"]
-        .into_iter()
-        .find(|b| word.eq_ignore_ascii_case(b))
+    [
+        "key",
+        "partition",
+        "offset",
+        "timestamp",
+        "decode_error",
+        "decode_error_message",
+    ]
+    .into_iter()
+    .find(|b| word.eq_ignore_ascii_case(b))
 }
 
 fn comparison(token: &Token) -> Option<&'static str> {
@@ -702,6 +710,18 @@ pub fn complete(
                 ("offset", "offset ", SuggestKind::RecordField, true),
                 ("timestamp", "timestamp ", SuggestKind::RecordField, true),
                 ("headers.", "headers.", SuggestKind::RecordField, true),
+                (
+                    "decode_error",
+                    "decode_error ",
+                    SuggestKind::RecordField,
+                    true,
+                ),
+                (
+                    "decode_error_message",
+                    "decode_error_message ",
+                    SuggestKind::RecordField,
+                    true,
+                ),
             ];
             if typed.is_empty() {
                 fixed.push(("(", "(", SuggestKind::Keyword, true));
@@ -879,7 +899,10 @@ pub fn complete(
         }
         State::Operand2(left) => {
             let kind = match left {
-                Left::Builtin("key") | Left::Header => Some(FieldKind::String),
+                Left::Builtin("key" | "decode_error_message") | Left::Header => {
+                    Some(FieldKind::String)
+                }
+                Left::Builtin("decode_error") => Some(FieldKind::Boolean),
                 Left::Builtin(_) => Some(FieldKind::Integer),
                 Left::Literal | Left::Path(_) => None,
             };
@@ -921,7 +944,9 @@ pub fn complete(
                 values.extend(e.enum_values.iter().map(|v| (v.clone(), "enum")));
                 values.extend(e.sample_values.iter().map(|v| (v.clone(), "sample")));
             }
-            if kind == FieldKind::Boolean || matches!(left, Left::Literal) {
+            if kind == FieldKind::Boolean
+                || matches!(left, Left::Literal | Left::Builtin("decode_error"))
+            {
                 values.push(("true".into(), "boolean"));
                 values.push(("false".into(), "boolean"));
             }
@@ -1206,6 +1231,15 @@ mod tests {
         assert!(labels(&found).contains(&"=~"));
         let (_, found) = at("partition |");
         assert_eq!(labels(&found)[0], ">");
+        let (_, found) = at("decode_error |");
+        assert_eq!(labels(&found), ["==", "!=", "exists"]);
+        let (_, found) = at("decode_error_message |");
+        assert!(labels(&found).contains(&"contains"));
+        let (_, found) = at("decode_error == |");
+        assert_eq!(labels(&found), ["true", "false"]);
+        let (_, found) = at("decode_e|");
+        assert_eq!(found[0].label, "decode_error");
+        assert_eq!(found[0].insert, "decode_error ");
         let (_, found) = at("$.customer.tier con|");
         assert_eq!(found[0].label, "contains");
         assert_eq!(found[0].insert, "contains ");

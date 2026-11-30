@@ -33,7 +33,7 @@ or Connect application. It is an operations tool, not a stream processor.
 ```
 ferrika [GLOBAL] transform <SRC_TOPIC> --to <DST_TOPIC>
         [--dst-profile P | --dst-bootstrap-servers B]
-        [STEP]... [-b | --from-timestamp MS] [--until-end] [-n N]
+        [STEP]... [-b | --from-timestamp MS] [--to-timestamp MS] [--until-end] [-n N]
         [-g GROUP] [-p PARTITION] [-r RATE] [-D [-S URL]]
         [--dry-run | --execute]
 ```
@@ -114,6 +114,10 @@ does not decode passes through unchanged. Keys are not decoded.
   high watermark at the start and stops when every partition reached it;
   `enable.partition.eof` finishes partitions that end in transaction
   markers. Records past the captured end are left for the next run.
+  `--to-timestamp` stops each partition at its first record after the time
+  (not copied, and with `-g` not committed) and ends the run when every
+  partition stopped; a time already past also bounds the run by the
+  captured ends, as `--until-end` does.
 - Exit status is non-zero when any write failed.
 
 ## Dry run and `--execute`

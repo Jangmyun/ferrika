@@ -201,6 +201,18 @@ def scenarios():
     rc, out = run(["schema", "get", "3", "-S", REG])
     check("registry 200 without a schema is an error", rc != 0 and not crashed(rc), f"rc={rc} {tail(out)}")
 
+    # --- poison records in --where ----------------------------------------
+    t = topic("poison")
+    # Schema 4: the registry answers 404 / 40403, so the record is poison.
+    run(["generate", t, "-n", "1", "-r", "100", "--schema-id", "4"])
+    run(["produce", t, "-m", "plain"])
+    rc, out = run(["-f", "json", "consume", t, "-b", "-n", "2", "-t", "6000", "-D", "-S", REG, "-W", "decode_error"], timeout=40)
+    check("consume --where decode_error keeps the record whose schema the registry does not have",
+          rc == 0 and out.count('"offset"') == 1 and "plain" not in out, f"rc={rc} {tail(out)}")
+    rc, out = run(["consume", t, "-b", "-n", "2", "-t", "6000", "-D", "-S", REG, "-W", "not decode_error"], timeout=40)
+    check("consume --where 'not decode_error' keeps the plain record",
+          rc == 0 and "plain" in out and "lookup failed" not in out, f"rc={rc} {tail(out)}")
+
     # --- panics on multibyte text ---------------------------------------
     t = topic("akia")
     run(["produce", t, "-m", '{"memo":"AKIA가나다라마바사아자"}'])
@@ -211,6 +223,14 @@ def scenarios():
     run(["produce", t, "-m", "x", "-H", "x-exception-message:a" + "가나다라마바사아자차카타파하" * 3])
     rc, out = run(["dlq", "inspect", t], timeout=40)
     check("dlq inspect: long Hangul message does not panic", not crashed(rc), f"rc={rc} {tail(out)}")
+    t = topic("pii-dlq")
+    run(["produce", t, "-k", "kim@example.com", "-m", '{"email":"kim@example.com"}',
+         "-H", "x-exception-message:bad contact kim@example.com"])
+    rc, out = run(["dlq", "inspect", t, "--json"], timeout=40)
+    check("dlq inspect shows the record unmasked by default", rc == 0 and "kim@example.com" in out, f"rc={rc} {tail(out)}")
+    rc, out = run(["dlq", "inspect", t, "--json", "--mask-pii"], timeout=40)
+    check("dlq inspect --mask-pii hides the e-mail everywhere",
+          rc == 0 and "kim@example.com" not in out and '"total_messages": 1' in out, f"rc={rc} {tail(out)}")
 
     # --- masking --------------------------------------------------------
     rc, masked = run(["crypto", "mask"], broker=False, timeout=20, stdin=json.dumps({
@@ -258,6 +278,21 @@ def scenarios():
     got = sorted(re.findall(r"\brec\d\b", copied))
     check("mirror --group resumes after the committed offset",
           rc == 0 and got == ["rec0", "rec1", "rec2", "rec3"], f"rc={rc} got={got} {tail(out)}")
+
+    # --- transform --to-timestamp stops at the first later record ----------
+    src, dst = topic("tsrc"), topic("tdst")
+    for i in range(3):
+        run(["produce", src, "-m", f"early{i}"])
+    time.sleep(1.5)
+    bound = int(time.time() * 1000)
+    time.sleep(1.5)
+    for i in range(2):
+        run(["produce", src, "-m", f"late{i}"])
+    rc, out = run(["transform", src, "--to", dst, "-b", "--to-timestamp", str(bound), "--execute"], timeout=60)
+    _, copied = consume(dst, n=10, timeout_ms=5000)
+    got = sorted(re.findall(r"\b(?:early|late)\d\b", copied))
+    check("transform --to-timestamp copies only records up to the bound and stops",
+          rc == 0 and got == ["early0", "early1", "early2"], f"rc={rc} got={got} {tail(out)}")
 
     # --- dlq redrive continues where the last run stopped ----------------
     dlq, out_t = topic("dlq"), topic("dlqout")

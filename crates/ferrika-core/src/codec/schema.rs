@@ -72,8 +72,14 @@ impl WireFormatMessage {
 ///
 /// Returns `Some(WireFormatMessage)` if the byte slice starts with `0x00` and has at least 5 bytes.
 /// Returns `None` if the payload does not follow the wire format standard.
+/// Schema id 0 is never assigned (registry ids start at 1), so bytes that
+/// start with five zero bytes, such as a big-endian long below 2^24 (a
+/// `LongSerializer` key), are not wire format.
 pub fn parse_confluent_wire_format(bytes: &[u8]) -> Option<WireFormatMessage> {
     if bytes.len() < 5 || bytes[0] != 0x00 {
+        return None;
+    }
+    if bytes[1..5] == [0, 0, 0, 0] {
         return None;
     }
 
@@ -225,6 +231,38 @@ pub struct DecodedPayload {
     /// The registry schema it was decoded with; `None` when no schema
     /// could be looked up (no Schema Registry, lookup failed).
     pub schema_ref: Option<SchemaRef>,
+    /// Why the payload could not be decoded; `text` is then the raw body.
+    /// `None` when it was decoded, and also when nothing was tried (no
+    /// Schema Registry in the profile, a schema type Ferrika does not
+    /// decode) or a Protobuf value was read by field numbers.
+    pub error: Option<DecodeError>,
+}
+
+/// Why a payload could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeError {
+    /// What went wrong, e.g. `decode failed: …`, `lookup failed: …` or
+    /// `unusable schema: …`.
+    pub message: String,
+    /// Whether the record itself is at fault (a poison record): its bytes
+    /// do not decode with their schema, the schema cannot be used, or the
+    /// Schema Registry answered that it has no schema with that id. `false`
+    /// for a lookup that may succeed later (a timeout, an unreachable
+    /// registry, a server error).
+    pub poison: bool,
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl DecodedPayload {
+    /// Whether decoding failed (see [`DecodedPayload::error`]).
+    pub fn failed(&self) -> bool {
+        self.error.is_some()
+    }
 }
 
 /// `def`'s Avro schema and the schemas it references.
@@ -352,6 +390,17 @@ mod tests {
 
         // Plain string without magic byte
         assert!(parse_confluent_wire_format(b"Hello Kafka World!").is_none());
+
+        // Schema id 0 is never assigned: a big-endian long key (5, as
+        // Kafka's LongSerializer writes it) is raw bytes.
+        assert!(parse_confluent_wire_format(&5i64.to_be_bytes()).is_none());
+        assert!(parse_confluent_wire_format(&[0, 0, 0, 0, 0]).is_none());
+        // Schema id 1 still is.
+        assert_eq!(
+            parse_confluent_wire_format(&encode_confluent_wire_format(1, b"x"))
+                .map(|w| w.schema_id),
+            Some(1)
+        );
     }
 
     #[test]

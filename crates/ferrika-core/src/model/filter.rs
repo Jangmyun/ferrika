@@ -66,6 +66,7 @@ impl RecordFilter {
                 partition: message.partition,
                 offset: message.offset,
                 timestamp_ms: message.timestamp_ms,
+                decode_error: None,
             }),
         }
     }
