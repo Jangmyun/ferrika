@@ -79,6 +79,12 @@ echo "$CLIENT_SECRET" | ferrika profile add cloud -b "pkc-xxxx.confluent.cloud:9
 ferrika profile add msk -b "b-1.demo.abc123.c2.kafka.us-east-1.amazonaws.com:9098" \
   --security-protocol sasl_ssl --sasl-mechanism aws-msk-iam --aws-profile prod
 
+# TLS with Java keystores (JKS or PKCS#12) instead of PEM files; the
+# passwords come from stdin, one per line: truststore, keystore, key
+printf '%s
+' "$TRUST_PW" "$STORE_PW" "$KEY_PW" | ferrika profile add prod -b kafka.prod:9093   --security-protocol ssl   --ssl-truststore-location /etc/kafka/client.truststore.jks --ssl-truststore-password-stdin   --ssl-keystore-location /etc/kafka/client.keystore.jks --ssl-keystore-password-stdin   --ssl-key-password-stdin
+ferrika profile show prod   # lists the stores' entries: alias, subject, expiry
+
 # Guard a production cluster: commands that change it
 # (create/delete/purge topics, produce, offset resets, ACL changes, ...) are refused
 ferrika profile read-only prod
@@ -132,7 +138,33 @@ The region comes from `--aws-region`, `AWS_REGION` or the MSK host name.
 `profile import` maps `sasl.oauthbearer.*`, `OAuthBearerLoginModule` and
 `AWS_MSK_IAM`/`IAMLoginModule` settings.
 
-Profile passwords (SASL, SSL key, OAuth client secret, and the password part of a Schema Registry
+#### Java keystores
+
+`--ssl-truststore-location` and `--ssl-keystore-location` take the
+truststore and keystore files Java clients use (`ssl.truststore.*`,
+`ssl.keystore.*`), in JKS or PKCS#12 format (detected from the file), in
+place of the PEM files of `--ssl-ca-location`, `--ssl-certificate-location`
+and `--ssl-key-location`. Ferrika reads them when a client starts, checks the
+store's integrity with its password, decrypts the key in memory and hands
+the certificates and key to librdkafka as PEM text (`ssl.ca.pem`,
+`ssl.certificate.pem`, `ssl.key.pem`) and to the native admin requests;
+nothing is written to disk. A JKS truststore can be read without a password
+(as in Java, its integrity is then not checked). A keystore must hold exactly
+one private key entry. `--ssl-key-password` is the key entry's password when
+it differs from the keystore password (JKS; PKCS#12 keys use the store
+password). JCEKS, BCFKS and PEM-in-properties stores are not supported.
+Producing and consuming over TLS need the `--features ssl` build, as with
+PEM files. `profile add` and `profile show` read the stores and list each
+entry (alias, type, subject, expiry), or say why a store cannot be used
+(missing file, wrong password, no key); `profile show -f json` has them under
+`java_stores`. Both also warn (`warnings` in JSON) about TLS settings that
+have no effect: TLS files or stores on a profile whose security protocol is
+`plaintext` or `sasl_plaintext`, and `--ssl-key-password` with a PKCS#12
+keystore. `profile import` takes `ssl.truststore.*` and `ssl.keystore.*`
+from a Java client `.properties` file. The ksqlDB server's TLS settings
+(`--ksql-ca-location`, ...) stay PEM files.
+
+Profile passwords (SASL, SSL key, truststore and keystore, OAuth client secret, and the password part of a Schema Registry
 or Connect URL) are saved in the OS credential store (Windows Credential
 Manager, macOS Keychain, Linux Secret Service), not in `profiles.json`. Set `FERRIKA_SECRET_STORE=file` to keep them in the file,
 for example on a headless Linux host without a Secret Service. Existing
