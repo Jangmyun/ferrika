@@ -114,7 +114,7 @@ still starting can answer.
 | Clusters and profiles | `profile` (add, use, show, import a client `.properties` file, read-only guard; TLS from PEM files or Java JKS/PKCS#12 keystores), `cluster`, `topology` |
 | Topics | `topics` (list, describe, create, clone, config, purge, delete, histogram, analyze, ...), `compact`, `reassign` |
 | Records | `produce`, `consume` (regex, key, header and `--where` expression filters), `generate`, `mirror`, `transform` (filter, reshape and mask while copying), `dump`, `restore`, `diff`, `dlq`, `trace`, `probe` |
-| Consumer groups | `monitor`, `top`, `offset` (inspect and reset) |
+| Consumer groups | `monitor`, `top`, `offset` (inspect and reset); classic, KIP-848 consumer-protocol and share groups on Kafka 4 |
 | Checks | `health` (exit code for CI), `lint` (config rules with fixes), `report`, `crypto audit` (PII scan), `bench` |
 | Schemas and integrations | `schema`, `connect`, `acl`, `quota`, `user`; Protobuf from local `.proto` files or descriptor sets without a registry (`consume --proto-file`, `profile protobuf`) |
 | Change safety | `audit`, `history`, `undo`, `policy` |
@@ -272,6 +272,10 @@ docker run -d --name ferrika-kafka-test -p 9092:9092 apache/kafka:3.9.0
 cargo build --release -p ferrika-cli
 python3 tools/e2e/smoke.py            # or: tools/e2e/smoke.py path/to/ferrika --broker host:9092
 ```
+
+`tools/e2e/kafka4_groups.py` checks consumer-protocol (KIP-848) and share
+groups (KIP-932) against an Apache Kafka 4.1 broker; its header shows how to
+start one with share groups enabled.
 
 ## Exit codes
 

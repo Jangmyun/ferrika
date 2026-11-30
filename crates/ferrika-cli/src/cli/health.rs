@@ -451,6 +451,7 @@ mod tests {
         let at = |offset: i64| {
             let mut data = ClusterSnapshot::empty("p", "b");
             data.consumers.push(ConsumerGroupSummary {
+                group_type: Default::default(),
                 group_id: "billing".into(),
                 state: ConsumerState::Stable,
                 active_members: 2,
