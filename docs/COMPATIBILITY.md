@@ -13,6 +13,7 @@ of these vendors tests, endorses or supports Ferrika.
 | Broker | Status | Preset |
 | --- | --- | --- |
 | Apache Kafka 3.9 | CI-tested (smoke test on every pull request) | none needed |
+| Apache Kafka 4.1 | CI-tested for consumer-protocol (KIP-848) and share groups (KIP-932): `tools/e2e/kafka4_groups.py` on every pull request | none needed |
 | Redpanda v26.3.1 | CI-tested (smoke test on every pull request); details in [REDPANDA.md](REDPANDA.md) | none needed (`redpanda-cloud` for Redpanda Cloud) |
 | Redpanda Cloud | Preset available, not CI-tested | `redpanda-cloud` |
 | Confluent Cloud | Preset available, not CI-tested | `confluent-cloud` |

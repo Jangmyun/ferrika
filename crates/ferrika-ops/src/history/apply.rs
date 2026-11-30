@@ -6,7 +6,9 @@ use std::time::Duration;
 use ferrika_core::error::{KafkaError, KafkaResult};
 use ferrika_core::kafka::admin::KafkaAdminClient;
 use ferrika_core::kafka::config::KafkaClientConfig;
-use ferrika_core::kafka::offset_reset::{commit_offset_reset, OffsetResetPlan};
+use ferrika_core::kafka::offset_reset::{
+    check_resettable_group, commit_offset_reset, OffsetResetPlan,
+};
 use ferrika_core::kafka::reassign::PartitionAssignment;
 use ferrika_core::kafka::wire::{self, ConfigChange};
 use ferrika_core::model::acl::AclFilter;
@@ -23,10 +25,57 @@ pub struct Target<'a> {
     pub op: &'a str,
 }
 
+/// Why the offsets of `group` cannot be changed back now: its type rules
+/// it out (`type_check`: a share group, a type that cannot be read while
+/// DescribeGroups says Dead; see [`check_resettable_group`]), or its state
+/// in `states` (from `list_consumer_group_states`) says it is active.
+fn offset_step_problems(
+    group: &str,
+    type_check: KafkaResult<()>,
+    states: KafkaResult<Vec<(String, String, usize)>>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Err(e) = type_check {
+        problems.push(format!("group {group}: {e}"));
+    }
+    match states {
+        Ok(groups) => problems.extend(
+            groups
+                .iter()
+                .find(|(name, _, _)| name == group)
+                .and_then(|(_, state, members)| group_blocker(group, state, *members)),
+        ),
+        Err(e) => problems.push(format!("cannot read the state of group {group}: {e}")),
+    }
+    problems
+}
+
+/// Why a group's offsets cannot be rewound now: it has members, or it is in
+/// an active state although no members were reported (a consumer-protocol
+/// group whose description could not be read lists none).
+fn group_blocker(group: &str, state: &str, members: usize) -> Option<String> {
+    if members > 0 {
+        Some(format!(
+            "group {group} has {members} active member(s) ({state}); stop its consumers first"
+        ))
+    } else if ["Empty", "Dead"]
+        .iter()
+        .any(|idle| state.eq_ignore_ascii_case(idle))
+    {
+        None
+    } else {
+        Some(format!(
+            "group {group} is {state}, so it may have active members; stop its consumers first"
+        ))
+    }
+}
+
 /// Conditions that stop undo outright, even with `--force`: a topic made
 /// by the change now holds records or committed offsets (deleting it would
-/// lose data), a group to rewind has active members, connector secrets
-/// were not kept. One message per problem.
+/// lose data), a group to rewind has active members or is a share group (or
+/// its type cannot be read while DescribeGroups calls it Dead), connector
+/// secrets were not kept, a connector whose offsets to set back is not
+/// stopped. One message per problem.
 pub async fn blockers(steps: &[Step], target: &Target<'_>) -> Vec<String> {
     let mut problems = Vec::new();
     for step in steps {
@@ -37,19 +86,24 @@ pub async fn blockers(steps: &[Step], target: &Target<'_>) -> Vec<String> {
                 }
             }
             Step::CommitOffsets { group, .. } | Step::DeleteOffsets { group, .. } => {
-                match target.admin.list_consumer_group_states(None) {
-                    Ok(groups) => {
-                        if let Some((_, state, members)) =
-                            groups.iter().find(|(name, _, _)| name == group)
-                        {
-                            if *members > 0 {
-                                problems.push(format!(
-                                    "group {group} has {members} active member(s) ({state}); stop its consumers first"
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => problems.push(format!("cannot read the state of group {group}: {e}")),
+                problems.extend(offset_step_problems(
+                    group,
+                    check_resettable_group(target.config, target.admin, group),
+                    target.admin.list_consumer_group_states(None),
+                ));
+            }
+            // Offsets change only while the connector is stopped.
+            Step::AlterConnectorOffsets { name, .. } => {
+                match connect(target.config) {
+                    Ok(client) => match client.status(name).await {
+                        Ok(Some(state)) if state == "STOPPED" => {}
+                        Ok(Some(state)) => problems.push(format!(
+                            "connector {name} is {state}; its offsets can be set back only while it is stopped (ferrika connect stop {name})"
+                        )),
+                        Ok(None) => problems.push(format!("connector {name} no longer exists")),
+                        Err(e) => problems.push(format!("cannot read the state of connector {name}: {e}")),
+                    },
+                    Err(e) => problems.push(e.to_string()),
                 }
             }
             Step::PutConnector {
@@ -302,6 +356,11 @@ pub async fn run(step: &Step, target: &Target<'_>) -> KafkaResult<()> {
                 .act(name, ferrika_core::kafka::connect::ConnectorAction::Resume)
                 .await
         }
+        Step::StopConnector { name } => connect(config)?.stop(name).await,
+        Step::AlterConnectorOffsets { name, offsets } => connect(config)?
+            .alter_offsets(name, offsets)
+            .await
+            .map(|_| ()),
         Step::DeclareQueue { .. }
         | Step::DeleteQueue { .. }
         | Step::DeclareExchange { .. }
@@ -371,6 +430,46 @@ mod tests {
             AclOperation::Read,
             AclPermissionType::Allow,
         )
+    }
+
+    #[test]
+    fn share_groups_and_unreadable_types_block_offset_undo() {
+        use ferrika_core::kafka::offset_reset::check_group_type_for_reset;
+        use ferrika_core::model::cluster::GroupType;
+        let idle = || Ok(vec![("jobs".to_string(), "Empty".to_string(), 0)]);
+
+        let share = check_group_type_for_reset("jobs", Ok(Some(GroupType::Share)), None);
+        let problems = offset_step_problems("jobs", share, idle());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("share group"), "{problems:?}");
+
+        // Type unreadable and DescribeGroups says Dead: refused, as for reset.
+        let unknown = check_group_type_for_reset("jobs", Err("timed out".into()), Some("Dead"));
+        assert_eq!(offset_step_problems("jobs", unknown, idle()).len(), 1);
+
+        // A classic group that is idle goes ahead.
+        let classic = check_group_type_for_reset("jobs", Ok(Some(GroupType::Classic)), None);
+        assert!(offset_step_problems("jobs", classic, idle()).is_empty());
+
+        // The state cannot be read.
+        let problems = offset_step_problems("jobs", Ok(()), Err(KafkaError::admin("down")));
+        assert!(
+            problems[0].contains("cannot read the state"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn active_groups_block_undo_even_without_members() {
+        assert!(group_blocker("g", "Empty", 0).is_none());
+        assert!(group_blocker("g", "Dead", 0).is_none());
+        assert!(group_blocker("g", "Stable", 2)
+            .unwrap()
+            .contains("2 active member(s)"));
+        // A consumer-protocol group whose members could not be read.
+        assert!(group_blocker("g", "Reconciling", 0)
+            .unwrap()
+            .contains("may have active members"));
     }
 
     #[test]

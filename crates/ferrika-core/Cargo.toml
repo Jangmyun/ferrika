@@ -17,11 +17,15 @@ rdkafka.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+regex-automata.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 tokio-rustls.workspace = true
 jiff.workspace = true
 ring.workspace = true
+p12-keystore.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

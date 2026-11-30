@@ -12,6 +12,7 @@ pub mod detached;
 pub mod filter;
 pub mod http;
 pub mod internal_topic;
+pub mod keystore;
 pub mod metrics;
 pub mod oauth;
 pub mod oauth_refresh;

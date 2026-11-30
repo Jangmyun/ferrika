@@ -1,8 +1,17 @@
 //! Writing files that may hold secrets or record data: owner-only (0600)
-//! on Unix.
+//! on Unix. Reading local schema files (`.proto`, descriptor sets).
 
 use std::fs;
 use std::path::Path;
+
+/// Reads `path` with its canonical path (the path itself when it cannot be
+/// made canonical), so a file reached through two paths is noticed; for
+/// [`crate::codec::proto_local::LocalProtobuf::load`].
+pub fn read_with_canonical_path(path: &Path) -> std::io::Result<(std::path::PathBuf, Vec<u8>)> {
+    let bytes = fs::read(path)?;
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok((canonical, bytes))
+}
 
 /// Opens `path` for writing a record export. On unix the file is created
 /// with mode 0600 (and an existing one narrowed to it), since exports hold

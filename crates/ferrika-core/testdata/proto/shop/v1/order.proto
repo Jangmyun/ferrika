@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package shop.v1;
+
+import "google/protobuf/timestamp.proto";
+import "shop/common/money.proto";
+
+message OrderKey {
+  string id = 1;
+}
+
+message Order {
+  string id = 1;
+  shop.common.Money total = 2;
+  repeated Line lines = 3;
+  map<string, string> tags = 4;
+  oneof payment {
+    string card = 5;
+    bool cash = 6;
+  }
+  Status status = 7;
+  google.protobuf.Timestamp at = 8;
+  repeated int32 codes = 9;
+  map<int32, shop.common.Money> refunds = 10;
+  optional sint64 delta = 11;
+
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    PAID = 1;
+    SHIPPED = 2;
+  }
+
+  message Line {
+    string sku = 1;
+    uint32 qty = 2;
+  }
+}

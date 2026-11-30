@@ -234,6 +234,7 @@ impl MetricsService {
         let state = ConsumerState::from_broker_state(&lag.state);
 
         ConsumerGroupSummary {
+            group_type: Default::default(),
             group_id: lag.group_id.clone(),
             state,
             active_members,

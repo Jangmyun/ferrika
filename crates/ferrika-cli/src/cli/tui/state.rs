@@ -764,6 +764,7 @@ pub(super) mod tests {
 
     fn group(name: &str, lag: i64) -> ConsumerGroupSummary {
         ConsumerGroupSummary {
+            group_type: Default::default(),
             group_id: name.into(),
             state: ConsumerState::Stable,
             active_members: 1,

@@ -5,6 +5,8 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -192,7 +194,7 @@ impl Endpoint {
             self.custom_tls = None;
             return Ok(self);
         }
-        let config = build_tls_config(files.ca_file.as_deref(), files.client_pair()?)?;
+        let config = rest_tls_config(files)?;
         self.custom_tls = Some(CustomTls {
             files: files.clone(),
             config,
@@ -351,28 +353,45 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 fn tls_config() -> KafkaResult<Arc<rustls::ClientConfig>> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     CONFIG
-        .get_or_init(|| build_tls_config(None, None).map_err(|e| e.to_string()))
+        .get_or_init(|| build_tls_config(Roots::Os, None).map_err(|e| e.to_string()))
         .clone()
         .map_err(|e| KafkaError::config(format!("TLS setup failed: {e}")))
 }
 
-/// TLS for broker connections: the profile's CA file (else the OS trust
-/// store) and, when both are set, a client certificate and key (PEM) for
-/// mutual TLS.
+/// TLS for broker connections: the profile's CA file or Java truststore
+/// (else the OS trust store) and, when set, a client certificate and key
+/// for mutual TLS (PEM files or a Java keystore).
 pub fn broker_tls_config(
     config: &crate::kafka::config::KafkaClientConfig,
 ) -> KafkaResult<Arc<rustls::ClientConfig>> {
-    if config.ssl_key_password.is_some() {
-        return Err(KafkaError::config(
-            "Encrypted client keys (ssl.key.password) are not supported by the native \
-             admin requests; use an unencrypted PEM key",
-        ));
-    }
-    let client = match (&config.ssl_certificate_location, &config.ssl_key_location) {
-        (Some(cert), Some(key)) => Some((cert.as_str(), key.as_str())),
-        _ => None,
+    let stores = config.java_store_tls()?;
+    let client = match stores.client {
+        Some(entry) => Some(ClientIdentity {
+            chain: entry
+                .chain
+                .iter()
+                .map(|der| CertificateDer::from(der.clone()))
+                .collect(),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(entry.private_key_der().to_vec())),
+        }),
+        None => {
+            if config.ssl_key_password.is_some() {
+                return Err(KafkaError::config(
+                    "Encrypted client keys (ssl.key.password) are not supported by the native \
+                     admin requests; use an unencrypted PEM key or a Java keystore",
+                ));
+            }
+            match (&config.ssl_certificate_location, &config.ssl_key_location) {
+                (Some(cert), Some(key)) => Some(read_pem_identity(cert, key)?),
+                _ => None,
+            }
+        }
     };
-    build_tls_config(config.ssl_ca_location.as_deref(), client)
+    let roots = match stores.trusted {
+        Some(certs) => Roots::Der(certs),
+        None => Roots::from_ca_file(config.ssl_ca_location.as_deref()),
+    };
+    build_tls_config(roots, client)
 }
 
 /// TLS for a REST client with its own transport (the ksqlDB client, for
@@ -384,20 +403,56 @@ pub fn rest_tls_config(files: &TlsFiles) -> KafkaResult<Arc<rustls::ClientConfig
     if files.is_empty() {
         return tls_config();
     }
-    build_tls_config(files.ca_file.as_deref(), files.client_pair()?)
+    let client = match files.client_pair()? {
+        Some((cert, key)) => Some(read_pem_identity(cert, key)?),
+        None => None,
+    };
+    build_tls_config(Roots::from_ca_file(files.ca_file.as_deref()), client)
+}
+
+/// Where the trusted roots of a TLS config come from.
+enum Roots<'a> {
+    /// The OS trust store.
+    Os,
+    /// A PEM file of CA certificates.
+    PemFile(&'a str),
+    /// DER certificates (from a Java truststore).
+    Der(Vec<Vec<u8>>),
+}
+
+impl<'a> Roots<'a> {
+    fn from_ca_file(ca_file: Option<&'a str>) -> Self {
+        ca_file.map_or(Self::Os, Self::PemFile)
+    }
+}
+
+/// A client certificate chain (leaf first) and its key, for mutual TLS.
+struct ClientIdentity {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+
+fn tls_err(msg: String) -> KafkaError {
+    KafkaError::config(format!("TLS setup failed: {msg}"))
+}
+
+/// Reads a client certificate chain and an unencrypted key from PEM files.
+fn read_pem_identity(cert_path: &str, key_path: &str) -> KafkaResult<ClientIdentity> {
+    let chain = CertificateDer::pem_file_iter(cert_path)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| tls_err(format!("cannot read certificate '{cert_path}': {e}")))?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| tls_err(format!("cannot read key '{key_path}': {e}")))?;
+    Ok(ClientIdentity { chain, key })
 }
 
 fn build_tls_config(
-    ca_file: Option<&str>,
-    client: Option<(&str, &str)>,
+    source: Roots<'_>,
+    client: Option<ClientIdentity>,
 ) -> KafkaResult<Arc<rustls::ClientConfig>> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-    let tls_err = |msg: String| KafkaError::config(format!("TLS setup failed: {msg}"));
     let mut roots = rustls::RootCertStore::empty();
-    match ca_file {
-        Some(path) => {
+    match source {
+        Roots::PemFile(path) => {
             let certs = CertificateDer::pem_file_iter(path)
                 .map_err(|e| tls_err(format!("cannot read CA file '{path}': {e}")))?;
             for cert in certs {
@@ -407,7 +462,14 @@ fn build_tls_config(
                     .map_err(|e| tls_err(format!("bad CA certificate in '{path}': {e}")))?;
             }
         }
-        None => {
+        Roots::Der(certs) => {
+            for der in certs {
+                roots
+                    .add(CertificateDer::from(der))
+                    .map_err(|e| tls_err(format!("bad certificate in the truststore: {e}")))?;
+            }
+        }
+        Roots::Os => {
             for cert in rustls_native_certs::load_native_certs().certs {
                 // Skip certificates rustls cannot parse rather than failing.
                 let _ = roots.add(cert);
@@ -424,16 +486,9 @@ fn build_tls_config(
         .with_root_certificates(roots);
     let config = match client {
         None => builder.with_no_client_auth(),
-        Some((cert_path, key_path)) => {
-            let certs = CertificateDer::pem_file_iter(cert_path)
-                .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
-                .map_err(|e| tls_err(format!("cannot read certificate '{cert_path}': {e}")))?;
-            let key = PrivateKeyDer::from_pem_file(key_path)
-                .map_err(|e| tls_err(format!("cannot read key '{key_path}': {e}")))?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| tls_err(e.to_string()))?
-        }
+        Some(identity) => builder
+            .with_client_auth_cert(identity.chain, identity.key)
+            .map_err(|e| tls_err(e.to_string()))?,
     };
     Ok(Arc::new(config))
 }
@@ -614,6 +669,40 @@ mod tests {
             ..TlsFiles::default()
         };
         assert!(rest_tls_config(&half).is_err());
+    }
+
+    #[test]
+    fn broker_tls_reads_java_stores() {
+        let fixture = |name: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/keystores")
+                .join(name)
+                .display()
+                .to_string()
+        };
+        let mut c = crate::kafka::config::KafkaClientConfig::new("b:9093");
+        c.ssl_truststore_location = Some(fixture("truststore.p12"));
+        c.ssl_truststore_password = Some("trust-secret".into());
+        c.ssl_keystore_location = Some(fixture("keystore.jks"));
+        c.ssl_keystore_password = Some("store-secret".into());
+        // The JKS key password: no longer refused with a keystore.
+        c.ssl_key_password = Some("key-secret".into());
+        let config = broker_tls_config(&c).unwrap();
+        assert!(config.client_auth_cert_resolver.has_certs());
+
+        c.ssl_key_password = Some("wrong".into());
+        let err = broker_tls_config(&c).unwrap_err().to_string();
+        assert!(err.contains("wrong key password"), "{err}");
+
+        // Truststore only: server authentication, no client certificate.
+        c.ssl_keystore_location = None;
+        c.ssl_key_password = None;
+        let config = broker_tls_config(&c).unwrap();
+        assert!(!config.client_auth_cert_resolver.has_certs());
+
+        // Without a keystore an encrypted PEM key is still refused.
+        c.ssl_key_password = Some("pem".into());
+        assert!(broker_tls_config(&c).is_err());
     }
 
     #[test]
