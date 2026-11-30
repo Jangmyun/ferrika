@@ -270,12 +270,24 @@ impl FilterStats {
 }
 
 /// Evaluates a field expression (`consume --where`) on a record, using the decoded key and value when the
-/// record was schema-encoded.
+/// record was schema-encoded. `now()` reads the clock for each record.
 pub fn expression_matches(
     expr: &crate::model::expr::Expr,
     msg: &ConsumedMessage,
     decoded: Option<&crate::codec::schema::DecodedPayload>,
     decoded_key: Option<&crate::codec::schema::DecodedPayload>,
+) -> bool {
+    expression_matches_at(expr, msg, decoded, decoded_key, None)
+}
+
+/// [`expression_matches`] with `now()` fixed at `now_ms` when given: a
+/// bounded read passes its start time so every record sees the same `now()`.
+pub fn expression_matches_at(
+    expr: &crate::model::expr::Expr,
+    msg: &ConsumedMessage,
+    decoded: Option<&crate::codec::schema::DecodedPayload>,
+    decoded_key: Option<&crate::codec::schema::DecodedPayload>,
+    now_ms: Option<i64>,
 ) -> bool {
     let value = match decoded {
         Some(d) => Some(d.text.clone()),
@@ -296,14 +308,50 @@ pub fn expression_matches(
         .iter()
         .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
         .collect();
-    expr.matches(&crate::model::expr::RecordView {
-        key: key.as_deref(),
-        value: value.as_deref(),
-        headers: &headers,
-        partition: msg.partition,
-        offset: msg.offset,
-        timestamp_ms: msg.timestamp_ms.unwrap_or(0),
-    })
+    let decode_error = decode_error_message(decoded, decoded_key);
+    let poison = is_poison(decoded);
+    expr.matches_now(
+        &crate::model::expr::RecordView {
+            key: key.as_deref(),
+            value: value.as_deref(),
+            headers: &headers,
+            partition: msg.partition,
+            offset: msg.offset,
+            timestamp_ms: msg.timestamp_ms.unwrap_or(0),
+            decode_error: decode_error
+                .as_deref()
+                .map(|message| crate::model::expr::DecodeFailure { message, poison }),
+        },
+        now_ms,
+    )
+}
+
+/// What the field expressions read as `decode_error`: whether the value is
+/// a poison record (it did not decode with its schema, the schema cannot
+/// be used, or the Schema Registry has no schema with its id). A key that
+/// did not decode, often a plain key that only looks schema-encoded, and a
+/// lookup that may pass later (timeout, unreachable registry) do not count.
+pub fn is_poison(decoded: Option<&crate::codec::schema::DecodedPayload>) -> bool {
+    decoded
+        .and_then(|d| d.error.as_ref())
+        .is_some_and(|e| e.poison)
+}
+
+/// What the field expressions read as `decode_error_message`: why the value
+/// and/or key could not be decoded (`value: …; key: …`), or `None` when
+/// neither failed.
+pub fn decode_error_message(
+    decoded: Option<&crate::codec::schema::DecodedPayload>,
+    decoded_key: Option<&crate::codec::schema::DecodedPayload>,
+) -> Option<String> {
+    let parts: Vec<String> = [("value", decoded), ("key", decoded_key)]
+        .into_iter()
+        .filter_map(|(part, d)| {
+            d.and_then(|d| d.error.as_ref())
+                .map(|e| format!("{part}: {}", e.message))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 #[cfg(test)]
@@ -331,6 +379,29 @@ mod tests {
             headers: header_map,
             null_headers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn expression_now_is_fixed_when_given() {
+        let msg = make_test_message(None, Some(r#"{"a":1}"#), &[], Some(1_000_000));
+        let expr = crate::model::expr::Expr::parse("timestamp > now() - 1s && $.a == 1").unwrap();
+        assert!(expression_matches_at(
+            &expr,
+            &msg,
+            None,
+            None,
+            Some(1_000_500)
+        ));
+        assert!(!expression_matches_at(
+            &expr,
+            &msg,
+            None,
+            None,
+            Some(1_002_000)
+        ));
+        // Without a fixed time it is the clock, long after this record.
+        assert!(!expression_matches_at(&expr, &msg, None, None, None));
+        assert!(!expression_matches(&expr, &msg, None, None));
     }
 
     #[test]
@@ -568,6 +639,59 @@ mod tests {
 
         let msg_no_ts = make_test_message(None, None, &[], None);
         assert!(!filter.matches(&msg_no_ts));
+    }
+
+    #[test]
+    fn expressions_see_decode_failures_of_key_and_value() {
+        use crate::codec::schema::{DecodeError, DecodedPayload};
+        let msg = make_test_message(Some("k"), Some("v"), &[], Some(1));
+        let decoded = |error: Option<(&str, bool)>| DecodedPayload {
+            text: "{}".into(),
+            label: "AVRO schema 1".into(),
+            schema_ref: None,
+            error: error.map(|(message, poison)| DecodeError {
+                message: message.to_string(),
+                poison,
+            }),
+        };
+        let ok = decoded(None);
+        let bad = decoded(Some(("decode failed: bad varint", true)));
+        let missing = decoded(Some(("lookup failed: Schema 9 not found", true)));
+        let lookup = decoded(Some(("lookup failed: timeout", false)));
+        let failed = crate::model::expr::Expr::parse("decode_error").unwrap();
+        // Plain records and records decoded without trouble.
+        assert!(!expression_matches(&failed, &msg, None, None));
+        assert!(!expression_matches(&failed, &msg, Some(&ok), Some(&ok)));
+        // A value that does not decode, or whose schema the registry does
+        // not have, is a poison record.
+        assert!(expression_matches(&failed, &msg, Some(&bad), None));
+        assert!(expression_matches(&failed, &msg, Some(&missing), None));
+        // A transient lookup failure is not.
+        assert!(!expression_matches(&failed, &msg, Some(&lookup), None));
+        // Nor is a key that did not decode, of any kind.
+        assert!(!expression_matches(&failed, &msg, Some(&ok), Some(&lookup)));
+        assert!(!expression_matches(&failed, &msg, Some(&ok), Some(&bad)));
+        assert!(!expression_matches(&failed, &msg, None, Some(&missing)));
+        assert!(is_poison(Some(&bad)) && !is_poison(Some(&lookup)) && !is_poison(None));
+        // The message still names every failure.
+        assert_eq!(
+            decode_error_message(Some(&bad), Some(&lookup)).as_deref(),
+            Some("value: decode failed: bad varint; key: lookup failed: timeout")
+        );
+        assert_eq!(
+            decode_error_message(None, Some(&lookup)).as_deref(),
+            Some("key: lookup failed: timeout")
+        );
+        assert_eq!(decode_error_message(Some(&ok), None), None);
+        let key_only =
+            crate::model::expr::Expr::parse(r#"decode_error_message =~ "^key: ""#).unwrap();
+        assert!(expression_matches(
+            &key_only,
+            &msg,
+            Some(&ok),
+            Some(&lookup)
+        ));
+        assert!(!expression_matches(&key_only, &msg, Some(&bad), None));
     }
 
     #[test]

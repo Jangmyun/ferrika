@@ -79,6 +79,12 @@ echo "$CLIENT_SECRET" | ferrika profile add cloud -b "pkc-xxxx.confluent.cloud:9
 ferrika profile add msk -b "b-1.demo.abc123.c2.kafka.us-east-1.amazonaws.com:9098" \
   --security-protocol sasl_ssl --sasl-mechanism aws-msk-iam --aws-profile prod
 
+# TLS with Java keystores (JKS or PKCS#12) instead of PEM files; the
+# passwords come from stdin, one per line: truststore, keystore, key
+printf '%s
+' "$TRUST_PW" "$STORE_PW" "$KEY_PW" | ferrika profile add prod -b kafka.prod:9093   --security-protocol ssl   --ssl-truststore-location /etc/kafka/client.truststore.jks --ssl-truststore-password-stdin   --ssl-keystore-location /etc/kafka/client.keystore.jks --ssl-keystore-password-stdin   --ssl-key-password-stdin
+ferrika profile show prod   # lists the stores' entries: alias, subject, expiry
+
 # Guard a production cluster: commands that change it
 # (create/delete/purge topics, produce, offset resets, ACL changes, ...) are refused
 ferrika profile read-only prod
@@ -132,7 +138,33 @@ The region comes from `--aws-region`, `AWS_REGION` or the MSK host name.
 `profile import` maps `sasl.oauthbearer.*`, `OAuthBearerLoginModule` and
 `AWS_MSK_IAM`/`IAMLoginModule` settings.
 
-Profile passwords (SASL, SSL key, OAuth client secret, and the password part of a Schema Registry
+#### Java keystores
+
+`--ssl-truststore-location` and `--ssl-keystore-location` take the
+truststore and keystore files Java clients use (`ssl.truststore.*`,
+`ssl.keystore.*`), in JKS or PKCS#12 format (detected from the file), in
+place of the PEM files of `--ssl-ca-location`, `--ssl-certificate-location`
+and `--ssl-key-location`. Ferrika reads them when a client starts, checks the
+store's integrity with its password, decrypts the key in memory and hands
+the certificates and key to librdkafka as PEM text (`ssl.ca.pem`,
+`ssl.certificate.pem`, `ssl.key.pem`) and to the native admin requests;
+nothing is written to disk. A JKS truststore can be read without a password
+(as in Java, its integrity is then not checked). A keystore must hold exactly
+one private key entry. `--ssl-key-password` is the key entry's password when
+it differs from the keystore password (JKS; PKCS#12 keys use the store
+password). JCEKS, BCFKS and PEM-in-properties stores are not supported.
+Producing and consuming over TLS need the `--features ssl` build, as with
+PEM files. `profile add` and `profile show` read the stores and list each
+entry (alias, type, subject, expiry), or say why a store cannot be used
+(missing file, wrong password, no key); `profile show -f json` has them under
+`java_stores`. Both also warn (`warnings` in JSON) about TLS settings that
+have no effect: TLS files or stores on a profile whose security protocol is
+`plaintext` or `sasl_plaintext`, and `--ssl-key-password` with a PKCS#12
+keystore. `profile import` takes `ssl.truststore.*` and `ssl.keystore.*`
+from a Java client `.properties` file. The ksqlDB server's TLS settings
+(`--ksql-ca-location`, ...) stay PEM files.
+
+Profile passwords (SASL, SSL key, truststore and keystore, OAuth client secret, and the password part of a Schema Registry
 or Connect URL) are saved in the OS credential store (Windows Credential
 Manager, macOS Keychain, Linux Secret Service), not in `profiles.json`. Set `FERRIKA_SECRET_STORE=file` to keep them in the file,
 for example on a headless Linux host without a Secret Service. Existing
@@ -273,6 +305,14 @@ records (key and value text masked unless `mask_pii` is false, header names
 only) with the counts read, kept, filtered, sampled out and not JSON. When
 the policy enforces masking a mask step is put first, so the other steps
 see only masked data. Like `peek_messages` it passes the export gate.
+
+Kafka Connect: `connect_list` lists the connectors of the Connect cluster
+of the profile the server runs with (`connect_url`; a URL cannot be passed)
+with their type, state, class, tasks and the start of failure traces
+(optional `filter`, a name substring), and `connect_status` shows one
+connector (`name`): state, tasks with traces, config with secret values
+masked, and offsets (Kafka Connect 3.5+; `offsets_error` says why when the
+worker cannot show them). Changing connectors is left to the CLI.
 
 RabbitMQ (preview): `rabbit_queues`, `rabbit_exchanges` and
 `rabbit_bindings` list a virtual host through the management API, for the
@@ -472,7 +512,42 @@ ferrika connect status orders-jdbc-sink          # config, tasks, failure traces
 ferrika connect restart orders-jdbc-sink         # also pause / resume
 ferrika connect apply -f s3-sink.json            # create, or replace a connector's config
 ferrika connect delete s3-sink
+ferrika connect stop orders-jdbc-sink            # Connect 3.5+; `connect resume` starts it again
+ferrika connect offsets orders-jdbc-sink         # Connect 3.5+; -f json for the REST API's shape
+ferrika connect offsets orders-jdbc-sink --reset            # preview: current and new offsets
+ferrika connect offsets orders-jdbc-sink --reset --execute  # Connect 3.6+, connector stopped
+ferrika connect offsets orders-jdbc-sink --set offsets.json --execute
 ```
+
+`connect status` shows the config (secret values masked), the tasks and the
+first lines of the stack trace of a failed connector or task (`-f json` has
+them whole).
+
+A stopped connector (KIP-875) runs no tasks but keeps its config; unlike a
+paused one it releases its resources. Its offsets can then be reset
+(`--reset`: every offset deleted, the connector starts over as if new) or
+set (`--set`: the partitions given, as a JSON file or inline JSON in the
+shape `connect offsets -f json` prints). A sink connector's offsets are its
+consumer group's:
+
+```json
+{"offsets": [
+  {"partition": {"kafka_topic": "orders", "kafka_partition": 0},
+   "offset": {"kafka_offset": 1000}},
+  {"partition": {"kafka_topic": "orders", "kafka_partition": 1},
+   "offset": null}
+]}
+```
+
+A source connector's partition and offset are the maps it stores (for the
+file source, `{"filename": ...}` and `{"position": ...}`). An offset of
+`null` resets that partition. Without `--execute` the command only shows the
+plan; with it, it is refused unless the connector is STOPPED (run `connect
+stop` first). Stopping and changing offsets are `connect.change` for the
+company policy and are recorded in the history: `ferrika undo` resumes a
+stopped connector and sets changed offsets back (the connector must still be
+stopped). Workers before 3.5 (stop, reading offsets) or 3.6 (reset, set)
+answer with an error naming the version needed.
 
 ### RabbitMQ (`ferrika rabbit`, preview)
 
@@ -811,8 +886,9 @@ replaced, in `~/.ferrika/history.jsonl` (next to the audit log; config
 values live here, never in the audit log). Undo puts that state back:
 topic and broker configs, replication, offset resets and deletions,
 deleted groups (their offsets), ACLs, quotas, new SCRAM users, schema
-compatibility, versions and deleted subjects, connector configs and
-pause/resume, and new topics while they are still empty. Deleting or
+compatibility, versions and deleted subjects, connector configs,
+pause/resume/stop and connector offsets, and new topics while they are
+still empty. Deleting or
 purging topics, adding partitions, replacing or deleting passwords and
 producing cannot be undone (prompts say so).
 
@@ -985,16 +1061,27 @@ ferrika consume telemetry-v1 -b --hex
 ```
 
 Filter expressions (`-W`/`--where`, expressions that start with
-`$` or `?` or with a record field followed by an operator, such as
-`key =~ "^eu-"`, and MCP `peek_messages`):
+`$` or `?`, with a record field followed by an operator, such as
+`key =~ "^eu-"`, or with a function call such as `lower(key) == "eu-1"`, and
+MCP `peek_messages`):
 
 | Part | Meaning |
 |---|---|
 | `$.a.b`, `$.items[0]`, `$["odd key"]`, `$` | A field of the JSON value; `$` alone is the whole value |
 | `key`, `partition`, `offset`, `timestamp`, `headers.<name>` | Record fields (timestamp in epoch ms) |
+| `decode_error`, `decode_error_message` | `decode_error` is `true` for a poison record: its value carries a Schema Registry schema id and its bytes do not decode with that schema, the schema cannot be used, or the registry answered that it has no schema with that id (HTTP 404, error code 40403). A key that did not decode and a lookup that may pass later (timeout, unreachable registry, server error) do not set it, nor do records read without a Schema Registry. `decode_error_message` names every failure of the value and the key, transient ones included (`value: decode failed: …`, `key: lookup failed: …`), and is missing when nothing failed. `consume -D` and MCP `peek_messages` decode; elsewhere (`transform` included) `decode_error` is `false` |
 | `== != > >= < <=` | Compare; a number and a numeric string compare as numbers |
 | `=~ "regex"`, `contains "text"` | Case-insensitive match (`=~` too: `key =~ "^EU-"` matches `eu-1`); `contains` also checks array elements. Start a `=~` pattern with `(?-i)` for a case-sensitive match: `$.status =~ "(?-i)ERROR"` matches `ERROR` but not `error` |
 | `exists`, `&&`/`and`, `\|\|`/`or`, `!`/`not`, `( )` | Presence and logic; a bare field is true unless missing, null, false, 0 or "" |
+| `+ - * / %`, `( )` | Arithmetic: `$.price * $.qty > 100`, `offset % 2 == 0`. `-` subtracts only right after an operand, so `$.a-b` is the field `a-b` and `> -5` compares with minus five. Integers stay exact; `/` always gives a decimal number. An overflow, a division by zero or an operand that is not a number (or numeric string) makes the value missing, so `>`, `<` and `==` with it are false |
+| `500ms`, `30s`, `5m`, `2h`, `1d` | Durations in milliseconds (whole numbers): `timestamp > now() - 5m` |
+| `lower(t)`, `upper(t)`, `trim(t)` | Text functions (numbers and booleans are read as text) |
+| `len(v)` | Characters of a text, elements of an array or keys of an object |
+| `starts_with(t, p)`, `ends_with(t, s)` | Prefix and suffix tests; they match case (`starts_with(lower(key), "eu")` ignores it) |
+| `contains(v, part)`, `matches(t, "regex")` | The same as `v contains part` and `t =~ "regex"` (both ignore case); the pattern must be quoted and is checked when the expression is read. The `=~` and `matches()` patterns of one expression may take at most 4 MiB compiled together (a pattern such as `\w{50}` takes about 0.9 MB); a larger set is refused when the expression is read |
+| `number(v)`, `int(v)`, `string(v)`, `abs(n)` | Conversions: `number("42") == 42`, `int(12.9) == 12` (drops the fraction), `string(partition) == "2"`, `abs($.delta) > 10` |
+| `coalesce(a, b, …)` | The first argument that is present and not `null`: `coalesce($.user.id, $.userId) == "u1"` |
+| `now()`, `ts("2024-05-01T12:00:00Z")` | Epoch ms: the current time, and an RFC 3339 time (a quoted time is checked when the expression is read; `ts($.created_at)` reads the field). A bounded read uses one `now()`, the time it started, for every record: MCP `peek_messages`, and `consume` with a `--to-timestamp` already past (each partition is read to the end it had at the start). A live `consume` reads the clock for each record, so `timestamp > now() - 5m` is a sliding window |
 
 With `-g`, the group's offsets are committed for the records the command
 handled. When the reader of stdout goes away (`ferrika consume orders-v1 -g
@@ -1212,12 +1299,19 @@ ferrika transform orders --to orders-by-customer --rekey customer.id \
 # Avro/Protobuf values decoded with the Schema Registry, written as JSON
 ferrika transform payments --to payments-json -D --rename amt=amount \
   --from-timestamp 1767225600000 --until-end --execute
+
+# Copy one day (2026-01-01 UTC) of orders, then stop
+ferrika transform orders --to orders-20260101 \
+  --from-timestamp 1767225600000 --to-timestamp 1767311999999 --execute
 ```
 
 - Start: the current end (default), `-b/--from-beginning`,
   `--from-timestamp MS`, or a consumer group's committed offsets (`-g`).
 - Stop: `-n/--max-records` written, `--until-end` (each partition up to the
-  end it had when the run started), or Ctrl-C.
+  end it had when the run started), `--to-timestamp MS` (each partition at
+  its first record after that time, which is not copied; when the time is
+  already past, also at the end the partition had when the run started),
+  or Ctrl-C. With `-g`, records after `--to-timestamp` are not committed.
 - `-g/--group` (with `--execute`): an offset is committed only after the
   destination acknowledged the record, so a failed or interrupted run copies
   records again rather than skipping them (at least once). A dry run ignores
@@ -1372,6 +1466,11 @@ ferrika dlq inspect orders-v1-dlq -n 100
 
 # Filter failed messages by exception type (e.g. timeout, serde, deserializ)
 ferrika dlq inspect orders-v1-dlq --filter-error "timeout"
+
+# Mask PII in keys, payload previews, headers, exception messages and the error
+# breakdown (always on when a company policy enforces masking; --filter-error
+# then searches the masked text)
+ferrika dlq inspect orders-v1-dlq --mask-pii
 
 # Safe dry-run redrive simulation (previews target routing without modifying cluster)
 ferrika dlq redrive orders-v1-dlq

@@ -9,6 +9,7 @@ use crate::governance::policy::EffectivePolicy;
 use crate::kafka::config::{
     OAuthClientAuth, OAuthMethod, Partitioner, SaslMechanism, SecurityProtocol,
 };
+use crate::kafka::keystore::{JavaStore, StoreFormat};
 use crate::kafka::profile::{ClusterProfile, ProfileStore};
 
 /// Command line arguments for cluster profile management.
@@ -161,9 +162,130 @@ pub struct ProfileAddArgs {
     #[arg(long, value_name = "NAME", value_parser = partitioner_parser())]
     pub partitioner: Option<Partitioner>,
     #[command(flatten)]
+    pub stores: JavaStoreArgs,
+    #[command(flatten)]
     pub ksql: KsqlProfileArgs,
     #[command(flatten)]
     pub oauth: OAuthArgs,
+}
+
+/// Java truststore and keystore options of `profile add` (JKS or PKCS#12,
+/// as the Java client's `ssl.truststore.*` and `ssl.keystore.*`). `Debug`
+/// is written by hand to redact the passwords.
+#[derive(Args, Clone, PartialEq, Eq, Default)]
+pub struct JavaStoreArgs {
+    /// Java truststore (JKS or PKCS#12) with the brokers' CA certificates,
+    /// in place of --ssl-ca-location
+    #[arg(long, value_name = "PATH", conflicts_with = "ssl_ca_location")]
+    pub ssl_truststore_location: Option<String>,
+    /// Truststore password (visible in the process list; prefer
+    /// --ssl-truststore-password-stdin). A JKS truststore can do without
+    #[arg(long, requires = "ssl_truststore_location")]
+    pub ssl_truststore_password: Option<String>,
+    /// Read the truststore password from stdin: the next line after the
+    /// passwords above (SASL, OAuth, Schema Registry, ksqlDB)
+    #[arg(
+        long,
+        requires = "ssl_truststore_location",
+        conflicts_with = "ssl_truststore_password"
+    )]
+    pub ssl_truststore_password_stdin: bool,
+    /// Java keystore (JKS or PKCS#12) with the client certificate and key
+    /// for mutual TLS, in place of --ssl-certificate-location and
+    /// --ssl-key-location. It must hold one private key
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["ssl_certificate_location", "ssl_key_location"]
+    )]
+    pub ssl_keystore_location: Option<String>,
+    /// Keystore password (visible in the process list; prefer
+    /// --ssl-keystore-password-stdin)
+    #[arg(long, requires = "ssl_keystore_location")]
+    pub ssl_keystore_password: Option<String>,
+    /// Read the keystore password from stdin: the next line after the
+    /// truststore password
+    #[arg(
+        long,
+        requires = "ssl_keystore_location",
+        conflicts_with = "ssl_keystore_password"
+    )]
+    pub ssl_keystore_password_stdin: bool,
+    /// Private key password: of the PEM key file (--ssl-key-location), or of
+    /// the JKS keystore's key entry when it differs from the keystore
+    /// password (visible in the process list; prefer --ssl-key-password-stdin)
+    #[arg(long)]
+    pub ssl_key_password: Option<String>,
+    /// Read the private key password from stdin: the next line after the
+    /// keystore password
+    #[arg(long, conflicts_with = "ssl_key_password")]
+    pub ssl_key_password_stdin: bool,
+}
+
+impl std::fmt::Debug for JavaStoreArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JavaStoreArgs")
+            .field("ssl_truststore_location", &self.ssl_truststore_location)
+            .field(
+                "ssl_truststore_password",
+                &redacted(&self.ssl_truststore_password),
+            )
+            .field(
+                "ssl_truststore_password_stdin",
+                &self.ssl_truststore_password_stdin,
+            )
+            .field("ssl_keystore_location", &self.ssl_keystore_location)
+            .field(
+                "ssl_keystore_password",
+                &redacted(&self.ssl_keystore_password),
+            )
+            .field(
+                "ssl_keystore_password_stdin",
+                &self.ssl_keystore_password_stdin,
+            )
+            .field("ssl_key_password", &redacted(&self.ssl_key_password))
+            .field("ssl_key_password_stdin", &self.ssl_key_password_stdin)
+            .finish()
+    }
+}
+
+/// The Java stores and key password `profile add` stores.
+#[derive(Default, Clone, PartialEq, Eq)]
+struct StoreSettings {
+    truststore_location: Option<String>,
+    truststore_password: Option<String>,
+    keystore_location: Option<String>,
+    keystore_password: Option<String>,
+    key_password: Option<String>,
+}
+
+impl JavaStoreArgs {
+    /// The settings, with the passwords asked for on stdin read in order:
+    /// truststore, keystore, key.
+    fn read(self) -> anyhow::Result<StoreSettings> {
+        let from_stdin = |stdin: bool, given: Option<String>| -> anyhow::Result<Option<String>> {
+            if stdin {
+                Ok(Some(
+                    crate::cli::read_password_stdin().map_err(anyhow::Error::msg)?,
+                ))
+            } else {
+                Ok(given)
+            }
+        };
+        Ok(StoreSettings {
+            truststore_password: from_stdin(
+                self.ssl_truststore_password_stdin,
+                self.ssl_truststore_password,
+            )?,
+            keystore_password: from_stdin(
+                self.ssl_keystore_password_stdin,
+                self.ssl_keystore_password,
+            )?,
+            key_password: from_stdin(self.ssl_key_password_stdin, self.ssl_key_password)?,
+            truststore_location: self.ssl_truststore_location,
+            keystore_location: self.ssl_keystore_location,
+        })
+    }
 }
 
 /// The ksqlDB server of `profile add`. `Debug` is written by hand to redact
@@ -304,6 +426,7 @@ impl std::fmt::Debug for ProfileAddArgs {
                 &self.schema_registry_password_stdin,
             )
             .field("connect", &redacted_url(&self.connect))
+            .field("stores", &self.stores)
             .field("ksql", &self.ksql)
             .field("partitioner", &self.partitioner)
             .field("oauth", &self.oauth)
@@ -374,6 +497,7 @@ pub async fn run(args: ProfileArgs, global: &GlobalOpts) -> anyhow::Result<()> {
                 certificate_location: add_args.ksql.ksql_certificate_location.clone(),
                 key_location: add_args.ksql.ksql_key_location.clone(),
             };
+            let stores = std::mem::take(&mut add_args.stores).read()?;
             let resolved = preset::resolve(
                 preset,
                 add_args.security_protocol.as_deref(),
@@ -402,6 +526,7 @@ pub async fn run(args: ProfileArgs, global: &GlobalOpts) -> anyhow::Result<()> {
                 add_args.ssl_ca_location,
                 add_args.ssl_certificate_location,
                 add_args.ssl_key_location,
+                stores,
                 add_args.set_active,
                 add_args.read_only,
                 schema_registry,
@@ -426,12 +551,21 @@ pub async fn run(args: ProfileArgs, global: &GlobalOpts) -> anyhow::Result<()> {
                 let mut value = change_json(&name, if is_new { "created" } else { "updated" });
                 value["active"] = set_active.into();
                 value["preset"] = preset_json.into();
+                if let Some(profile) = store.get(&name) {
+                    let tls = tls_setting_warnings(profile);
+                    if !tls.is_empty() {
+                        value["warnings"] = json!(tls);
+                    }
+                }
                 output::print_json(&value)?;
                 return Ok(());
             }
             print_added(&name, is_new, set_active);
             if let Some(p) = preset {
                 report_preset(p, &resolved.filled, &warnings);
+            }
+            if let Some(profile) = store.get(&name) {
+                print_store_check(profile);
             }
             Ok(())
         }
@@ -789,14 +923,24 @@ fn handle_show(
     };
     let has_secret = profile.sasl_password.is_some()
         || profile.ssl_key_password.is_some()
+        || profile.ssl_truststore_password.is_some()
+        || profile.ssl_keystore_password.is_some()
         || profile.oauth_client_secret.is_some();
+    let stores = java_store_reports(profile);
+    let tls_warnings = tls_setting_warnings(profile);
 
     if global.format == OutputFormat::Json {
         let mut val = serde_json::to_value(profile)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("is_active".to_string(), json!(is_active));
             // Mask like the table view; JSON output often ends up in logs or tickets.
-            for field in ["sasl_password", "ssl_key_password", "oauth_client_secret"] {
+            for field in [
+                "sasl_password",
+                "ssl_key_password",
+                "ssl_truststore_password",
+                "ssl_keystore_password",
+                "oauth_client_secret",
+            ] {
                 if let Some(password) = obj.get_mut(field) {
                     if !password.is_null() {
                         *password = json!(MASKED_SECRET);
@@ -810,6 +954,16 @@ fn handle_show(
             }
             if has_secret {
                 obj.insert("secret_store".to_string(), json!(secret_store));
+            }
+            if !tls_warnings.is_empty() {
+                obj.insert("warnings".to_string(), json!(tls_warnings));
+            }
+            if !stores.is_empty() {
+                let now = unix_now();
+                obj.insert(
+                    "java_stores".to_string(),
+                    stores.iter().map(|r| r.to_json(now)).collect(),
+                );
             }
             obj.insert(
                 "effective_partitioner".to_string(),
@@ -944,6 +1098,40 @@ fn handle_show(
             Cell::new("SSL Key Location").fg(Color::White),
             Cell::new(key).fg(Color::Blue),
         ]);
+    }
+
+    let now = unix_now();
+    for report in &stores {
+        table.add_row(vec![
+            Cell::new(report.label()).fg(Color::White),
+            Cell::new(&report.location).fg(Color::Blue),
+        ]);
+        table.add_row(vec![
+            Cell::new(format!("{} Entries", report.label())).fg(Color::White),
+            Cell::new(report.lines(now).join("\n")).fg(if report.result.is_ok() {
+                Color::Yellow
+            } else {
+                Color::Red
+            }),
+        ]);
+    }
+    if !tls_warnings.is_empty() {
+        table.add_row(vec![
+            Cell::new("Warnings").fg(Color::White),
+            Cell::new(tls_warnings.join("\n")).fg(Color::Red),
+        ]);
+    }
+    for (label, password) in [
+        ("SSL Truststore Password", &profile.ssl_truststore_password),
+        ("SSL Keystore Password", &profile.ssl_keystore_password),
+        ("SSL Key Password", &profile.ssl_key_password),
+    ] {
+        if password.is_some() {
+            table.add_row(vec![
+                Cell::new(label).fg(Color::White),
+                Cell::new(MASKED_SECRET).fg(Color::DarkGrey),
+            ]);
+        }
     }
 
     if let Some(ref url) = profile.ksql_url {
@@ -1143,6 +1331,7 @@ fn handle_add(
     ssl_ca: Option<String>,
     ssl_cert: Option<String>,
     ssl_key: Option<String>,
+    stores: StoreSettings,
     set_active: bool,
     read_only: bool,
     schema_registry: Option<String>,
@@ -1169,6 +1358,17 @@ fn handle_add(
     profile.ssl_ca_location = ssl_ca;
     profile.ssl_certificate_location = ssl_cert;
     profile.ssl_key_location = ssl_key;
+    if stores.key_password.is_some()
+        && profile.ssl_key_location.is_none()
+        && stores.keystore_location.is_none()
+    {
+        anyhow::bail!("--ssl-key-password needs --ssl-key-location or --ssl-keystore-location");
+    }
+    profile.ssl_truststore_location = stores.truststore_location;
+    profile.ssl_truststore_password = stores.truststore_password;
+    profile.ssl_keystore_location = stores.keystore_location;
+    profile.ssl_keystore_password = stores.keystore_password;
+    profile.ssl_key_password = stores.key_password;
     profile.read_only = read_only;
     profile.schema_registry_url = schema_registry;
     profile.connect_url = connect;
@@ -1231,26 +1431,41 @@ struct Replaced {
 }
 
 /// Keeps what an update must not lose silently: the read-only mark (only
-/// `profile read-only --off` lifts it) and the SSL key password, which no
-/// flag sets, while the key file is the same. Lists the other settings the
-/// new profile leaves out, which `add` and `import` replace.
+/// `profile read-only --off` lifts it) and the passwords of key and store
+/// files that stay the same when no new one is given. Lists the other
+/// settings the new profile leaves out, which `add` and `import` replace.
 fn carry_over(existing: &ClusterProfile, new: &mut ClusterProfile) -> Replaced {
     let mut replaced = Replaced::default();
     if existing.read_only && !new.read_only {
         new.read_only = true;
         replaced.kept_read_only = true;
     }
+    let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+
     // No `add` option sets it.
     if new.protobuf.is_none() {
         new.protobuf = existing.protobuf.clone();
     }
     if new.ssl_key_password.is_none()
-        && new.ssl_key_location.is_some()
-        && new.ssl_key_location == existing.ssl_key_location
+        && (same(&new.ssl_key_location, &existing.ssl_key_location)
+            || same(&new.ssl_keystore_location, &existing.ssl_keystore_location))
     {
         new.ssl_key_password = existing.ssl_key_password.clone();
     }
-    let settings: [(&'static str, bool, bool); 8] = [
+    if new.ssl_truststore_password.is_none()
+        && same(
+            &new.ssl_truststore_location,
+            &existing.ssl_truststore_location,
+        )
+    {
+        new.ssl_truststore_password = existing.ssl_truststore_password.clone();
+    }
+    if new.ssl_keystore_password.is_none()
+        && same(&new.ssl_keystore_location, &existing.ssl_keystore_location)
+    {
+        new.ssl_keystore_password = existing.ssl_keystore_password.clone();
+    }
+    let settings: [(&'static str, bool, bool); 10] = [
         (
             "SASL password",
             existing.sasl_password.is_some(),
@@ -1265,6 +1480,16 @@ fn carry_over(existing: &ClusterProfile, new: &mut ClusterProfile) -> Replaced {
             "SSL key password",
             existing.ssl_key_password.is_some(),
             new.ssl_key_password.is_some(),
+        ),
+        (
+            "SSL truststore password",
+            existing.ssl_truststore_password.is_some(),
+            new.ssl_truststore_password.is_some(),
+        ),
+        (
+            "SSL keystore password",
+            existing.ssl_keystore_password.is_some(),
+            new.ssl_keystore_password.is_some(),
         ),
         (
             "Schema Registry URL",
@@ -1298,6 +1523,203 @@ fn carry_over(existing: &ClusterProfile, new: &mut ClusterProfile) -> Replaced {
         .map(|(what, _, _)| what)
         .collect();
     replaced
+}
+
+/// A Java store of a profile, read with the profile's passwords, for
+/// `profile show` and `profile add`.
+struct StoreReport {
+    /// `truststore` or `keystore`.
+    role: &'static str,
+    location: String,
+    /// The store, or why it cannot be used (never with a password in it).
+    result: Result<JavaStore, String>,
+}
+
+/// Reads the truststore and keystore a profile names.
+fn java_store_reports(profile: &ClusterProfile) -> Vec<StoreReport> {
+    let mut reports = Vec::new();
+    if let Some(path) = &profile.ssl_truststore_location {
+        let result = JavaStore::read_truststore(path, profile.ssl_truststore_password.as_deref())
+            .map_err(|e| e.to_string())
+            .and_then(|store| {
+                if store.trusted.is_empty() {
+                    Err("no trusted certificate in the truststore".to_string())
+                } else {
+                    Ok(store)
+                }
+            });
+        reports.push(StoreReport {
+            role: "truststore",
+            location: path.clone(),
+            result,
+        });
+    }
+    if let Some(path) = &profile.ssl_keystore_location {
+        let result = JavaStore::read(
+            path,
+            profile.ssl_keystore_password.as_deref(),
+            profile.ssl_key_password.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|store| match store.single_key() {
+            Ok(_) => Ok(store),
+            Err(e) => Err(e.to_string()),
+        });
+        reports.push(StoreReport {
+            role: "keystore",
+            location: path.clone(),
+            result,
+        });
+    }
+    reports
+}
+
+/// The current time, Unix seconds.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+impl StoreReport {
+    fn label(&self) -> &'static str {
+        match self.role {
+            "truststore" => "SSL Truststore",
+            _ => "SSL Keystore",
+        }
+    }
+
+    /// One line per entry: alias, kind, subject and expiry; or the error.
+    fn lines(&self, now: i64) -> Vec<String> {
+        let store = match &self.result {
+            Ok(store) => store,
+            Err(e) => return vec![format!("cannot be used: {e}")],
+        };
+        store
+            .entries()
+            .iter()
+            .map(|e| {
+                let kind = if e.private_key {
+                    format!("private key, chain of {}", e.chain_length)
+                } else {
+                    "trusted certificate".to_string()
+                };
+                let expiry = match e.not_after_text() {
+                    Some(t) if e.expired_at(now) => format!("EXPIRED {t}"),
+                    Some(t) => format!("valid until {t}"),
+                    None => "validity unknown".to_string(),
+                };
+                format!(
+                    "{} {} ({kind}): {} · {expiry}",
+                    store.format.as_str(),
+                    e.alias,
+                    e.subject
+                )
+            })
+            .collect()
+    }
+
+    fn to_json(&self, now: i64) -> serde_json::Value {
+        let mut value = json!({ "role": self.role, "location": self.location });
+        match &self.result {
+            Ok(store) => {
+                value["format"] = json!(store.format.as_str());
+                value["entries"] = store
+                    .entries()
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "alias": e.alias,
+                            "type": if e.private_key { "private_key" } else { "trusted_certificate" },
+                            "subject": e.subject,
+                            "issuer": e.issuer,
+                            "not_after": e.not_after_text(),
+                            "expired": e.expired_at(now),
+                            "chain_length": e.chain_length,
+                        })
+                    })
+                    .collect();
+            }
+            Err(e) => value["error"] = json!(e),
+        }
+        value
+    }
+}
+
+/// TLS settings of a profile that have no effect: TLS files and stores
+/// with a protocol that does not use TLS, and a key password next to a
+/// PKCS#12 keystore (whose key the keystore password protects).
+fn tls_setting_warnings(profile: &ClusterProfile) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !profile.security_protocol.uses_tls() {
+        let set: Vec<&str> = [
+            ("ssl_ca_location", profile.ssl_ca_location.is_some()),
+            (
+                "ssl_certificate_location",
+                profile.ssl_certificate_location.is_some(),
+            ),
+            ("ssl_key_location", profile.ssl_key_location.is_some()),
+            ("ssl_key_password", profile.ssl_key_password.is_some()),
+            (
+                "ssl_truststore_location",
+                profile.ssl_truststore_location.is_some(),
+            ),
+            (
+                "ssl_keystore_location",
+                profile.ssl_keystore_location.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect();
+        if !set.is_empty() {
+            warnings.push(format!(
+                "{} {} ignored: security protocol {} does not use TLS (use SSL or SASL_SSL)",
+                set.join(", "),
+                if set.len() == 1 { "is" } else { "are" },
+                profile.security_protocol.as_str().to_uppercase()
+            ));
+        }
+    }
+    let pkcs12_keystore = profile
+        .ssl_keystore_location
+        .as_deref()
+        .and_then(StoreFormat::of_file)
+        == Some(StoreFormat::Pkcs12);
+    if pkcs12_keystore && profile.ssl_key_password.is_some() {
+        warnings.push(
+            "ssl_key_password is ignored with a PKCS#12 keystore: the keystore password \
+             protects its key"
+                .to_string(),
+        );
+    }
+    warnings
+}
+
+/// After `profile add`: what the profile's Java stores hold, or why they
+/// cannot be used yet, and TLS settings without effect (warnings; the
+/// profile is saved either way).
+fn print_store_check(profile: &ClusterProfile) {
+    for warning in tls_setting_warnings(profile) {
+        eprintln!("  {} {warning}", "!".yellow());
+    }
+    let now = unix_now();
+    for report in java_store_reports(profile) {
+        match &report.result {
+            Ok(_) => {
+                println!("  {} {} {}:", "i".blue(), report.role, report.location);
+                for line in report.lines(now) {
+                    println!("    {line}");
+                }
+            }
+            Err(e) => eprintln!(
+                "  {} The {} {} cannot be used yet: {e}",
+                "!".yellow(),
+                report.role,
+                report.location
+            ),
+        }
+    }
 }
 
 fn report_replaced(name: &str, replaced: &Replaced) {
@@ -1422,6 +1844,179 @@ mod tests {
         let replaced = carry_over(&old, &mut other_key);
         assert_eq!(other_key.ssl_key_password, None);
         assert!(replaced.dropped.contains(&"SSL key password"));
+    }
+
+    /// A keystore fixture of ferrika-core, as a path string.
+    fn store_fixture(name: &str) -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ferrika-core/testdata/keystores")
+            .join(name)
+            .display()
+            .to_string()
+    }
+
+    #[test]
+    fn java_store_flags_parse_conflict_and_stay_out_of_debug() {
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["ferrika", "profile", "add", "prod", "-b", "k:9093"];
+            args.extend_from_slice(extra);
+            <crate::cli::app::Cli as Parser>::try_parse_from(args)
+        };
+        let cli = parse(&[
+            "--ssl-truststore-location",
+            "/t.jks",
+            "--ssl-truststore-password",
+            "hunter2-trust",
+            "--ssl-keystore-location",
+            "/k.p12",
+            "--ssl-keystore-password",
+            "hunter2-store",
+            "--ssl-key-password",
+            "hunter2-key",
+        ])
+        .unwrap();
+        let shown = format!("{cli:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(
+            shown.contains("/t.jks") && shown.contains("/k.p12"),
+            "{shown}"
+        );
+        // Java stores replace the PEM files; both at once is refused.
+        assert!(parse(&[
+            "--ssl-truststore-location",
+            "/t",
+            "--ssl-ca-location",
+            "/ca"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "--ssl-keystore-location",
+            "/k",
+            "--ssl-key-location",
+            "/k.pem"
+        ])
+        .is_err());
+        // A password needs its store.
+        assert!(parse(&["--ssl-keystore-password", "x"]).is_err());
+        assert!(parse(&["--ssl-truststore-password-stdin"]).is_err());
+        assert!(parse(&["--ssl-key-password", "x", "--ssl-key-password-stdin"]).is_err());
+    }
+
+    #[test]
+    fn java_store_passwords_carry_over_while_the_file_stays() {
+        let mut old = ClusterProfile::new("prod", "a:9093");
+        old.ssl_truststore_location = Some("/t.jks".into());
+        old.ssl_truststore_password = Some("t".into());
+        old.ssl_keystore_location = Some("/k.jks".into());
+        old.ssl_keystore_password = Some("k".into());
+        old.ssl_key_password = Some("kp".into());
+        let mut new = ClusterProfile::new("prod", "a:9093");
+        new.ssl_truststore_location = Some("/t.jks".into());
+        new.ssl_keystore_location = Some("/k.jks".into());
+        let replaced = carry_over(&old, &mut new);
+        assert!(replaced.dropped.is_empty(), "{replaced:?}");
+        assert_eq!(new.ssl_truststore_password.as_deref(), Some("t"));
+        assert_eq!(new.ssl_keystore_password.as_deref(), Some("k"));
+        assert_eq!(new.ssl_key_password.as_deref(), Some("kp"));
+
+        let mut moved = ClusterProfile::new("prod", "a:9093");
+        moved.ssl_keystore_location = Some("/other.p12".into());
+        let replaced = carry_over(&old, &mut moved);
+        assert_eq!(moved.ssl_keystore_password, None);
+        assert_eq!(
+            replaced.dropped,
+            vec![
+                "SSL key password",
+                "SSL truststore password",
+                "SSL keystore password"
+            ]
+        );
+    }
+
+    #[test]
+    fn tls_settings_without_effect_are_warned_about() {
+        let mut p = ClusterProfile::new("prod", "a:9092");
+        assert!(tls_setting_warnings(&p).is_empty());
+        p.ssl_ca_location = Some("/ca.pem".into());
+        let w = tls_setting_warnings(&p);
+        assert_eq!(w.len(), 1);
+        assert!(
+            w[0].starts_with("ssl_ca_location is ignored: security protocol PLAINTEXT"),
+            "{w:?}"
+        );
+        p.ssl_ca_location = None;
+        p.ssl_truststore_location = Some(store_fixture("truststore.jks"));
+        p.ssl_keystore_location = Some(store_fixture("keystore.p12"));
+        p.ssl_key_password = Some("hunter2-key".into());
+        p.security_protocol = SecurityProtocol::SaslPlaintext;
+        let w = tls_setting_warnings(&p);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].starts_with(
+                "ssl_key_password, ssl_truststore_location, ssl_keystore_location are ignored: \
+                 security protocol SASL_PLAINTEXT"
+            ),
+            "{w:?}"
+        );
+        assert!(w[1].contains("PKCS#12 keystore"), "{w:?}");
+        assert!(!w.join(" ").contains("hunter2"), "{w:?}");
+        // With TLS only the PKCS#12 key password remains.
+        p.security_protocol = SecurityProtocol::Ssl;
+        assert_eq!(tls_setting_warnings(&p).len(), 1);
+        // A JKS keystore uses the key password.
+        p.ssl_keystore_location = Some(store_fixture("keystore.jks"));
+        assert!(tls_setting_warnings(&p).is_empty());
+        p.security_protocol = SecurityProtocol::SaslSsl;
+        assert!(tls_setting_warnings(&p).is_empty());
+        // Truststore errors name a truststore.
+        p.ssl_truststore_password = Some("wrong".into());
+        let reports = java_store_reports(&p);
+        let err = reports[0].lines(0).join(" ");
+        assert!(err.contains("Truststore '"), "{err}");
+    }
+
+    #[test]
+    fn store_reports_list_entries_without_secrets() {
+        let mut p = ClusterProfile::new("prod", "a:9093");
+        p.ssl_truststore_location = Some(store_fixture("truststore.p12"));
+        p.ssl_truststore_password = Some("trust-secret".into());
+        p.ssl_keystore_location = Some(store_fixture("keystore.jks"));
+        p.ssl_keystore_password = Some("store-secret".into());
+        p.ssl_key_password = Some("key-secret".into());
+        let reports = java_store_reports(&p);
+        assert_eq!(reports.len(), 2);
+        let now = 1_800_000_000;
+        let trust = reports[0].lines(now);
+        assert_eq!(trust.len(), 1);
+        assert!(
+            trust[0]
+                .starts_with("PKCS12 ca (trusted certificate): CN=Ferrika Test CA · valid until "),
+            "{trust:?}"
+        );
+        let key = reports[1].lines(now);
+        assert!(
+            key[0].starts_with("JKS client (private key, chain of 2): CN=ferrika-client"),
+            "{key:?}"
+        );
+        assert!(reports[1].lines(i64::MAX)[0].contains("EXPIRED"));
+        let json = reports[1].to_json(now);
+        assert_eq!(json["role"], "keystore");
+        assert_eq!(json["format"], "JKS");
+        assert_eq!(json["entries"][0]["alias"], "client");
+        assert_eq!(json["entries"][0]["type"], "private_key");
+        assert_eq!(json["entries"][0]["expired"], false);
+        assert_eq!(json["entries"].as_array().unwrap().len(), 1);
+        let text = format!("{json} {trust:?} {key:?}");
+        assert!(!text.contains("secret"), "{text}");
+
+        // A wrong password is reported, not echoed.
+        p.ssl_key_password = Some("wrong-key-pw".into());
+        let reports = java_store_reports(&p);
+        let err = reports[1].lines(now).join(" ");
+        assert!(err.contains("wrong key password"), "{err}");
+        assert!(!err.contains("wrong-key-pw"), "{err}");
+        assert!(reports[1].to_json(now)["error"].is_string());
     }
 
     #[test]
