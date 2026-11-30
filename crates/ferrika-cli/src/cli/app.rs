@@ -286,6 +286,8 @@ pub fn run(mut cli: Cli) {
     );
 
     let policy = governance::policy::current();
+    // The policy's own masking rules apply wherever records are masked.
+    governance::policy::install_mask_rules(policy);
     match &cli.command {
         Some(Commands::Policy(_)) | Some(Commands::Audit { .. }) => {}
         None => {}
@@ -629,14 +631,22 @@ fn kafka_error_of(err: &dyn std::any::Any) -> Option<&crate::error::KafkaError> 
 
 /// Whether `command` uses the cluster profiles, so `main` resolves a
 /// [`cli::ResolvedContext`] for it. `profile` manages the store itself (and
-/// reports a broken file with its path), and `policy` and `audit` never
-/// connect.
+/// reports a broken file with its path), and `policy` (except `policy
+/// preview --topic`) and `audit` never connect.
 fn needs_profiles(command: Option<&Commands>) -> bool {
+    if let Some(Commands::Policy(args)) = command {
+        return matches!(
+            &args.command,
+            cli::policy::PolicyCommand::Preview(cli::policy_preview::PreviewArgs {
+                topic: Some(_),
+                ..
+            })
+        );
+    }
     !matches!(
         command,
         None | Some(
             Commands::Profile(_)
-                | Commands::Policy(_)
                 | Commands::Audit { .. }
                 | Commands::Completions { .. }
                 | Commands::Rabbit(_)
@@ -998,6 +1008,21 @@ fn export_gate(command: &Commands) -> Option<ExportGate> {
         Commands::Mqtt(args) => {
             cli::mqtt::export(args).and_then(|(label, target)| gate(Stdout, label, &target))
         }
+        // A preview of a topic prints its records (masked, and raw where
+        // unmasking is allowed); one from a file prints what the user has.
+        Commands::Policy(args) => match &args.command {
+            cli::policy::PolicyCommand::Preview(cli::policy_preview::PreviewArgs {
+                topic: Some(topic),
+                input: None,
+                ..
+            }) => gate(Stdout, "policy preview", topic),
+            cli::policy::PolicyCommand::Preview(_)
+            | cli::policy::PolicyCommand::Keygen { .. }
+            | cli::policy::PolicyCommand::Sign { .. }
+            | cli::policy::PolicyCommand::Verify { .. }
+            | cli::policy::PolicyCommand::Show
+            | cli::policy::PolicyCommand::Example { .. } => None,
+        },
         // Metadata or counts only, records read in, or checked elsewhere.
         Commands::Mirror(_)
         | Commands::Transform(_)
@@ -1026,8 +1051,7 @@ fn export_gate(command: &Commands) -> Option<ExportGate> {
         | Commands::Connect(_)
         | Commands::History(_)
         | Commands::Undo(_)
-        | Commands::Audit { .. }
-        | Commands::Policy(_) => None,
+        | Commands::Audit { .. } => None,
     }
 }
 
@@ -1254,6 +1278,7 @@ mod tests {
         "offset reset",
         "policy example",
         "policy keygen",
+        "policy preview",
         "policy show",
         "policy sign",
         "policy verify",
@@ -1728,6 +1753,7 @@ mod tests {
     fn only_local_commands_skip_profile_resolution() {
         for args in [
             &["policy", "show"][..],
+            &["policy", "preview", "p.json", "--input", "r.jsonl"][..],
             &["profile", "list"][..],
             &["audit"][..],
             &["audit", "verify"][..],
@@ -1741,6 +1767,7 @@ mod tests {
             &["produce", "orders", "-m", "hi"][..],
             &["dump", "orders", "-o", "x.jsonl"][..],
             &["mcp"][..],
+            &["policy", "preview", "p.json", "--topic", "orders"][..],
         ] {
             let cmd = command(args);
             assert!(needs_profiles(Some(&cmd)), "{args:?}");
@@ -1802,6 +1829,14 @@ mod tests {
             | Commands::Mcp(_) => true,
             #[cfg(feature = "mqtt")]
             Commands::Mqtt(_) => true,
+            // `policy preview --topic` reads records to mask them.
+            Commands::Policy(args) => matches!(
+                &args.command,
+                cli::policy::PolicyCommand::Preview(cli::policy_preview::PreviewArgs {
+                    topic: Some(_),
+                    ..
+                })
+            ),
             // Counts, sizes and offsets only; or records read in.
             Commands::Topics(_)
             | Commands::Produce(_)
@@ -1827,8 +1862,7 @@ mod tests {
             | Commands::History(_)
             | Commands::Undo(_)
             | Commands::Audit { .. }
-            | Commands::Completions { .. }
-            | Commands::Policy(_) => false,
+            | Commands::Completions { .. } => false,
         }
     }
 
@@ -1874,6 +1908,14 @@ mod tests {
                 Some((Stdout, "crypto mask", "users")),
             ),
             (&["crypto", "mask"][..], None),
+            (
+                &["policy", "preview", "p.json", "--topic", "users"][..],
+                Some((Stdout, "policy preview", "users")),
+            ),
+            (
+                &["policy", "preview", "p.json", "--input", "r.jsonl"][..],
+                None,
+            ),
             (&["crypto", "audit", "users"][..], None),
             (&["dlq", "redrive", "orders-dlq"][..], None),
             (&["compact", "analyze", "users"][..], None),

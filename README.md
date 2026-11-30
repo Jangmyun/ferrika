@@ -189,7 +189,9 @@ processor: no joins, windows or exactly-once delivery. See
   tiers matched by broker or profile name) can add their own read-only and
   forbid rules and refuse or require masking for copies from a higher tier
   to a lower one (`copy_down`); `mcp_write` limits what AI assistants may
-  change. Read the
+  change. `mask_rules` adds the company's own masking rules (JSON paths,
+  headers, regular expressions), tried on sample records with
+  `ferrika policy preview` before signing. Read the
   [threat model in docs/POLICY.md](docs/POLICY.md#threat-model-and-what-open-source-changes)
   first: because the source is open, enforcement relies on allowing only
   signed official binaries.

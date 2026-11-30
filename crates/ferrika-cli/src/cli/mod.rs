@@ -27,6 +27,7 @@ pub(crate) mod mqtt_profile;
 pub(crate) mod offset;
 mod output;
 pub(crate) mod policy;
+pub(crate) mod policy_preview;
 pub(crate) mod preset;
 pub(crate) mod probe;
 pub(crate) mod produce;

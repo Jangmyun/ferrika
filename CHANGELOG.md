@@ -333,6 +333,70 @@ Library:
 - `ferrika_ops::group_lag::share_group_lag` and `share_partition_lags`
   (`SharePartitionLag`).
 
+### Company policy: custom masking rules (`mask_rules`, policy format 3)
+
+Command line:
+
+- The signed company policy takes `rules.mask_rules`: up to 200 rules of
+  the security team's own, applied before the built-in PII detection
+  wherever Ferrika masks a record (`consume`, `dlq`, `diff`, `trace`,
+  `compact`, `mirror --mask`, `transform --mask`, ksqlDB, RabbitMQ and
+  MQTT views, MCP). Each rule names a JSON path (`$.customer.email`,
+  `$.items.*.sku`, `**.iban`), a header (`header:x-card`) and/or a regular
+  expression, and an action: `remove`, `replace`, `mask`, `keep_last`,
+  `email_domain_only` or `keep` (an allowlist that turns the built-in
+  detection off on that path; the other custom rules still apply there,
+  and a masking rule for the same field wins whatever the order). Bad
+  rules (an invalid or oversized regex, a duplicate id, a malformed path,
+  `keep` without a field or on wildcards only such as `**`) make the
+  policy invalid and are refused by `policy sign`. See docs/POLICY.md.
+- Masking stays fail-closed: `keep_last` never shows more than half of a
+  value's letters and digits, `email_domain_only` keeps only a
+  domain-shaped tail, what `mask`, `keep_last` and `email_domain_only`
+  leave visible (a kept tail, a domain, the members and keys of an object)
+  still gets the built-in detection, rules for `$` apply to plain-text keys
+  and values too, header names match without case, surrounding
+  whitespace or invisible characters (for the built-in header rules too),
+  and an expired `on_expiry: strictest` policy keeps
+  its masking rules (without `keep`), also in a process that is already
+  running. An unverifiable policy brings no custom rules.
+- `ferrika policy preview <policy> (--input records.jsonl | --topic T [-n
+  20])` tries a policy's `mask_rules` on sample records before it is
+  signed: each record masked, the rules that fired where, hits per rule and
+  the rules that never fired. Raw values are shown only where this
+  machine's policy allows unmasking. `--topic` reads records, so it passes
+  the export gate like `consume`; without raw values it leaves the file's
+  `keep` rules out and applies the file's rules to what this machine's
+  masking shows, so no rule in the file can show more than `consume`.
+- The built-in detection also finds card numbers, e-mail addresses, phone,
+  resident and social security numbers written with full-width letters and
+  digits, other spaces and dashes (no-break space, en dash) or invisible
+  characters inside (zero-width space and joiners, direction marks, word
+  joiner, byte order mark, soft hyphen): it scans a folded copy and masks
+  the original span. Text where nothing is found stays exactly as it was.
+- `policy show` lists the mask rules (`-f json`: `rules.mask_rules`);
+  `policy example --mask-rules` prints an example with them.
+- A policy with `mask_rules` is signed as **format 3**; policies without
+  them stay format 1 or 2, byte for byte as before. Builds before this one
+  refuse format 3 (`unsupported policy format 3`) and run in the strictest
+  mode, so update Ferrika everywhere before installing such a policy. A
+  format 1 or 2 file that carries `mask_rules` is refused.
+
+Library:
+
+- `ferrika_core::model::policy`: `PolicyRules::mask_rules`, `MaskRuleSpec`,
+  `MaskAction`, `POLICY_FORMAT_V3`, `PolicyPayload::uses_v3`.
+- `ferrika_core::codec::pii`: `MaskRules::compile` (checks and compiles
+  rules), `RuleHit`, `install_rules` / `install_rules_until` /
+  `installed_rules` (the process-wide
+  rules every `mask_*` function applies) and explicit-rules variants
+  `mask_json_value_with`, `mask_text_with`, `mask_payload_with`,
+  `mask_bytes_with`, `mask_header_value_with`, `mask_record_with`.
+  `mask_text` now also applies the installed pattern rules.
+- `ferrika_governance::policy::install_mask_rules` and `mask_rules_of`;
+  `parse_payload` and `verify_with` check the rules and accept format 3.
+  The MCP server installs the rules when it starts serving.
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:

@@ -108,6 +108,9 @@ impl<'a> McpServer<'a> {
 
     /// Serves one client on stdin/stdout until stdin ends.
     pub async fn serve_stdio(self) -> KafkaResult<()> {
+        // The policy's own masking rules apply to every record a tool
+        // returns (the CLI installs them too; installing again is harmless).
+        ferrika_governance::policy::install_mask_rules(ferrika_governance::policy::current());
         serve(
             tokio::io::stdin(),
             tokio::io::stdout(),
