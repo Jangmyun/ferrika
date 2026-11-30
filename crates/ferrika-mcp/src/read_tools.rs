@@ -158,7 +158,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
                     "partition": { "type": "integer", "description": "Only this partition" },
                     "from": { "type": "string", "description": "\"latest\" (default: the newest records), \"earliest\", or an offset number (needs partition)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": PEEK_MAX, "default": 10 },
-                    "where": { "type": "string", "description": "Keep only records matching an expression, e.g. $.amount > 100 && $.status == \"PAID\". Fields: $.path (JSON value), key, partition, offset, timestamp, headers.<name>, decode_error (true for a poison record: the value has a Schema Registry schema id but its bytes do not decode, its schema is unusable or the registry has no schema with that id; key failures and transient lookup failures such as timeouts do not count; filter with decode_error or not decode_error), decode_error_message (why the value or key did not decode, transient failures included); operators == != > >= < <= =~ contains exists && || !. =~ (regex) and contains ignore case; a =~ pattern that starts with (?-i) matches case, e.g. $.status =~ \"(?-i)ERROR\"" },
+                    "where": { "type": "string", "description": "Keep only records matching an expression, e.g. $.amount > 100 && $.status == \"PAID\". Fields: $.path (JSON value), key, partition, offset, timestamp, headers.<name>, decode_error (true for a poison record: the value has a Schema Registry schema id but its bytes do not decode, its schema is unusable or the registry has no schema with that id; key failures and transient lookup failures such as timeouts do not count; filter with decode_error or not decode_error), decode_error_message (why the value or key did not decode, transient failures included); operators == != > >= < <= =~ contains exists && || !. =~ (regex) and contains ignore case; a =~ pattern that starts with (?-i) matches case, e.g. $.status =~ \"(?-i)ERROR\". Arithmetic + - * / % (- subtracts only after an operand, so $.a-b is the field a-b; / gives a decimal; overflow, division by zero or a wrong type make the value missing) and durations 500ms 30s 5m 2h 1d in milliseconds, e.g. timestamp > now() - 5m. Functions: lower(text), upper(text), trim(text), len(text|array|object), starts_with(text, prefix), ends_with(text, suffix), contains(text|array, part), matches(text, \"regex\"), number(v), int(v), string(v), abs(n), coalesce(a, b, ...), now() (epoch ms), ts(\"2024-05-01T12:00:00Z\") (epoch ms), e.g. len($.items) > 2 && lower(key) == \"eu-1\"" },
                     "scan_limit": { "type": "integer", "minimum": 1, "maximum": SCAN_MAX, "default": SCAN_DEFAULT, "description": "With where: most records to examine" },
                     "mask_pii": { "type": "boolean", "default": true, "description": "Mask emails, card numbers, SSNs and tokens" }
                 },
@@ -723,17 +723,19 @@ pub(super) fn record_text(bytes: Option<&[u8]>, mask: bool) -> Value {
     json!(text)
 }
 
-/// `where` evaluated on the record, or on its masked rendering when `masked`.
+/// `where` evaluated on the record, or on its masked rendering when `masked`,
+/// with `now()` at `now_ms` (the scan's start) when given.
 fn where_matches(
     expr: &ferrika_core::model::expr::Expr,
     m: &ferrika_core::kafka::consumer::ConsumedMessage,
     value: Option<&ferrika_core::codec::schema::DecodedPayload>,
     key: Option<&ferrika_core::codec::schema::DecodedPayload>,
     masked: bool,
+    now_ms: Option<i64>,
 ) -> bool {
-    use ferrika_core::kafka::filter::expression_matches;
+    use ferrika_core::kafka::filter::expression_matches_at;
     if !masked {
-        return expression_matches(expr, m, value, key);
+        return expression_matches_at(expr, m, value, key, now_ms);
     }
     let mask = |d: &ferrika_core::codec::schema::DecodedPayload| {
         ferrika_core::codec::schema::DecodedPayload {
@@ -742,7 +744,7 @@ fn where_matches(
         }
     };
     let (value, key) = (value.map(mask), key.map(mask));
-    expression_matches(expr, &m.masked(), value.as_ref(), key.as_ref())
+    expression_matches_at(expr, &m.masked(), value.as_ref(), key.as_ref(), now_ms)
 }
 
 async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<Value> {
@@ -776,6 +778,8 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
         ),
         None => None,
     };
+    // A peek is a bounded read: `now()` is the time it starts, for every record.
+    let scan_now = ferrika_core::model::expr::now_ms();
     // Without a filter every record read is returned; with one, up to
     // `scan` records are examined for matches.
     let scan = match filter {
@@ -873,10 +877,16 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
                     key = decoder.decode(k).await;
                 }
             }
-            if filter
-                .as_ref()
-                .is_none_or(|f| where_matches(f, &m, value.as_ref(), key.as_ref(), enforced))
-            {
+            if filter.as_ref().is_none_or(|f| {
+                where_matches(
+                    f,
+                    &m,
+                    value.as_ref(),
+                    key.as_ref(),
+                    enforced,
+                    Some(scan_now),
+                )
+            }) {
                 records.push((m, value, key));
             }
         }
@@ -1202,20 +1212,54 @@ mod tests {
         let rrn = ferrika_core::model::expr::Expr::parse(r#"$.rrn =~ "^900101-1234""#).unwrap();
         let header =
             ferrika_core::model::expr::Expr::parse(r#"headers.auth_token == "abc123""#).unwrap();
-        assert!(where_matches(&rrn, &m, None, None, false));
-        assert!(!where_matches(&rrn, &m, None, None, true));
+        assert!(where_matches(&rrn, &m, None, None, false, None));
+        assert!(!where_matches(&rrn, &m, None, None, true, None));
         // The masked rendering is still searchable.
         let shown = ferrika_core::model::expr::Expr::parse(r#"$.rrn == "****""#).unwrap();
-        assert!(where_matches(&shown, &m, None, None, true));
+        assert!(where_matches(&shown, &m, None, None, true, None));
         let decoded = ferrika_core::codec::schema::DecodedPayload {
             text: r#"{"rrn":"900101-1234567"}"#.into(),
             label: "AVRO schema 1".into(),
             schema_ref: Some(ferrika_core::model::schema::SchemaRef::id(1)),
             error: None,
         };
-        assert!(where_matches(&rrn, &m, Some(&decoded), None, false));
-        assert!(!where_matches(&rrn, &m, Some(&decoded), None, true));
-        assert!(where_matches(&header, &m, None, None, false));
-        assert!(!where_matches(&header, &m, None, None, true));
+        assert!(where_matches(&rrn, &m, Some(&decoded), None, false, None));
+        assert!(!where_matches(&rrn, &m, Some(&decoded), None, true, None));
+        assert!(where_matches(&header, &m, None, None, false, None));
+        assert!(!where_matches(&header, &m, None, None, true, None));
+    }
+
+    #[test]
+    fn where_reads_now_at_the_given_scan_start() {
+        let m = ferrika_core::kafka::consumer::ConsumedMessage {
+            topic: "t".into(),
+            partition: 0,
+            offset: 1,
+            key: None,
+            payload: Some(br#"{"a":1}"#.to_vec()),
+            timestamp_ms: Some(1_000_000),
+            headers: Vec::new(),
+            null_headers: Vec::new(),
+        };
+        let recent =
+            ferrika_core::model::expr::Expr::parse("timestamp > now() - 1s && $.a == 1").unwrap();
+        for masked in [false, true] {
+            assert!(where_matches(
+                &recent,
+                &m,
+                None,
+                None,
+                masked,
+                Some(1_000_500)
+            ));
+            assert!(!where_matches(
+                &recent,
+                &m,
+                None,
+                None,
+                masked,
+                Some(1_002_000)
+            ));
+        }
     }
 }

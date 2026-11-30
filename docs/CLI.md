@@ -1016,8 +1016,9 @@ ferrika consume telemetry-v1 -b --hex
 ```
 
 Filter expressions (`-W`/`--where`, expressions that start with
-`$` or `?` or with a record field followed by an operator, such as
-`key =~ "^eu-"`, and MCP `peek_messages`):
+`$` or `?`, with a record field followed by an operator, such as
+`key =~ "^eu-"`, or with a function call such as `lower(key) == "eu-1"`, and
+MCP `peek_messages`):
 
 | Part | Meaning |
 |---|---|
@@ -1027,6 +1028,15 @@ Filter expressions (`-W`/`--where`, expressions that start with
 | `== != > >= < <=` | Compare; a number and a numeric string compare as numbers |
 | `=~ "regex"`, `contains "text"` | Case-insensitive match (`=~` too: `key =~ "^EU-"` matches `eu-1`); `contains` also checks array elements. Start a `=~` pattern with `(?-i)` for a case-sensitive match: `$.status =~ "(?-i)ERROR"` matches `ERROR` but not `error` |
 | `exists`, `&&`/`and`, `\|\|`/`or`, `!`/`not`, `( )` | Presence and logic; a bare field is true unless missing, null, false, 0 or "" |
+| `+ - * / %`, `( )` | Arithmetic: `$.price * $.qty > 100`, `offset % 2 == 0`. `-` subtracts only right after an operand, so `$.a-b` is the field `a-b` and `> -5` compares with minus five. Integers stay exact; `/` always gives a decimal number. An overflow, a division by zero or an operand that is not a number (or numeric string) makes the value missing, so `>`, `<` and `==` with it are false |
+| `500ms`, `30s`, `5m`, `2h`, `1d` | Durations in milliseconds (whole numbers): `timestamp > now() - 5m` |
+| `lower(t)`, `upper(t)`, `trim(t)` | Text functions (numbers and booleans are read as text) |
+| `len(v)` | Characters of a text, elements of an array or keys of an object |
+| `starts_with(t, p)`, `ends_with(t, s)` | Prefix and suffix tests; they match case (`starts_with(lower(key), "eu")` ignores it) |
+| `contains(v, part)`, `matches(t, "regex")` | The same as `v contains part` and `t =~ "regex"` (both ignore case); the pattern must be quoted and is checked when the expression is read. The `=~` and `matches()` patterns of one expression may take at most 4 MiB compiled together (a pattern such as `\w{50}` takes about 0.9 MB); a larger set is refused when the expression is read |
+| `number(v)`, `int(v)`, `string(v)`, `abs(n)` | Conversions: `number("42") == 42`, `int(12.9) == 12` (drops the fraction), `string(partition) == "2"`, `abs($.delta) > 10` |
+| `coalesce(a, b, …)` | The first argument that is present and not `null`: `coalesce($.user.id, $.userId) == "u1"` |
+| `now()`, `ts("2024-05-01T12:00:00Z")` | Epoch ms: the current time, and an RFC 3339 time (a quoted time is checked when the expression is read; `ts($.created_at)` reads the field). A bounded read uses one `now()`, the time it started, for every record: MCP `peek_messages`, and `consume` with a `--to-timestamp` already past (each partition is read to the end it had at the start). A live `consume` reads the clock for each record, so `timestamp > now() - 5m` is a sliding window |
 
 With `-g`, the group's offsets are committed for the records the command
 handled. When the reader of stdout goes away (`ferrika consume orders-v1 -g

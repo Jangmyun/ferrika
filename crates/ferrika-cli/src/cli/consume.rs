@@ -72,7 +72,11 @@ pub struct ConsumeArgs {
     /// and timeouts do not count), decode_error_message (every failure);
     /// operators == != > >= < <= =~ contains exists && || !. =~ (regex) and
     /// contains ignore case; start a =~ pattern with (?-i) to match case,
-    /// e.g. '$.status =~ "(?-i)ERROR"'
+    /// e.g. '$.status =~ "(?-i)ERROR"'. Arithmetic + - * / % and durations
+    /// 500ms 30s 5m 2h 1d, e.g. 'timestamp > now() - 5m'; functions lower,
+    /// upper, trim, len, starts_with, ends_with, contains, matches(text,
+    /// "regex"), number, int, string, abs, coalesce, now(), ts("RFC 3339
+    /// time"), e.g. 'len($.items) > 2 && lower(key) == "eu-1"'
     #[arg(short = 'W', long = "where", value_name = "EXPR")]
     pub where_expr: Option<String>,
 
@@ -118,6 +122,15 @@ pub struct ConsumeArgs {
     /// payloads and headers (always on when a company policy enforces masking)
     #[arg(long = "mask-pii")]
     pub mask_pii: bool,
+}
+
+/// The `now()` that `--where` sees: `start_ms` for every record when the read
+/// is bounded (each partition stops at an end offset read when it started,
+/// as with a `--to-timestamp` already past), so the result does not depend
+/// on how long the scan takes; `None` (the clock, per record) for a live
+/// read, where `timestamp > now() - 5m` is a sliding window.
+fn where_now(ends: &std::collections::HashMap<i32, i64>, start_ms: i64) -> Option<i64> {
+    (!ends.is_empty()).then_some(start_ms)
 }
 
 /// Executes the consumer CLI command.
@@ -405,6 +418,9 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         );
     }
 
+    // `now()` in --where: fixed at the start for a bounded read, per record
+    // for a live one.
+    let where_now = where_now(&ends, crate::model::expr::now_ms());
     let mut stats = FilterStats::default();
     // Offsets of processed records that could not be stored (`--group`).
     let mut store_failures = 0usize;
@@ -526,7 +542,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                             }
                         }
                         if let Some(expr) = &where_expr {
-                            if !crate::kafka::filter::expression_matches(expr, filtered, decoded.as_ref(), decoded_key.as_ref()) {
+                            if !crate::kafka::filter::expression_matches_at(expr, filtered, decoded.as_ref(), decoded_key.as_ref(), where_now) {
                                 ledger.add(msg.partition, msg.offset, 0);
                                 stats.record_skip();
                                 continue;
@@ -1219,6 +1235,14 @@ fn format_message_display(msg: &ConsumedMessage, pretty_json: bool, show_headers
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_now_is_fixed_only_for_bounded_reads() {
+        let live = std::collections::HashMap::new();
+        assert_eq!(where_now(&live, 42), None);
+        let bounded = std::collections::HashMap::from([(0, 10), (1, 0)]);
+        assert_eq!(where_now(&bounded, 42), Some(42));
+    }
 
     #[test]
     fn only_records_that_fully_reached_stdout_are_settled() {

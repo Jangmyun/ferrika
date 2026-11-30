@@ -1085,6 +1085,7 @@ dependencies = [
  "keyring",
  "rdkafka",
  "regex",
+ "regex-automata",
  "ring",
  "rustls",
  "rustls-native-certs",
