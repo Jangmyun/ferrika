@@ -107,6 +107,7 @@ pub fn group_partition_lags(
         })
         .collect();
     let mut scratch = ConsumerGroupSummary {
+        group_type: Default::default(),
         group_id: String::new(),
         state: ConsumerState::Empty,
         active_members: 0,
@@ -145,6 +146,69 @@ pub fn group_partition_lags(
     rows
 }
 
+/// One partition of a share group (KIP-932): its start offset, the
+/// partition's end offset and the lag the broker reports.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SharePartitionLag {
+    pub topic: String,
+    pub partition: i32,
+    /// The share-partition start offset; `None` before the group has read
+    /// the partition.
+    pub start_offset: Option<i64>,
+    /// The partition's end offset; `None` when it could not be read.
+    pub end_offset: Option<i64>,
+    /// The lag the broker reports (DescribeShareGroupOffsets v1, Kafka
+    /// 4.2+); `None` on Kafka 4.1. It is not derived from the start offset:
+    /// the coordinator stores that offset lazily, so it can trail records
+    /// the group has already acknowledged by a lot.
+    pub lag: Option<i64>,
+    /// Why the broker could not report this partition.
+    pub error: Option<String>,
+}
+
+/// Combines a share group's start offsets with the partitions' watermarks
+/// (`(low, high)` by `(topic, partition)`).
+pub fn share_partition_lags(
+    offsets: &[ferrika_core::kafka::wire::ShareGroupOffset],
+    watermarks: &HashMap<(String, i32), (i64, i64)>,
+) -> Vec<SharePartitionLag> {
+    offsets
+        .iter()
+        .map(|o| {
+            let marks = watermarks.get(&(o.topic.clone(), o.partition)).copied();
+            SharePartitionLag {
+                topic: o.topic.clone(),
+                partition: o.partition,
+                start_offset: o.start_offset,
+                end_offset: marks.map(|(_, high)| high),
+                lag: o.lag,
+                error: o.error.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The start offsets and lag of share group `group` on every partition it
+/// has read (DescribeShareGroupOffsets and the partitions' end offsets).
+pub async fn share_group_lag(
+    config: &ferrika_core::kafka::config::KafkaClientConfig,
+    group: &str,
+) -> ferrika_core::error::KafkaResult<Vec<SharePartitionLag>> {
+    let offsets = ferrika_core::kafka::wire::describe_share_group_offsets(config, group)?;
+    if offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let consumer = ferrika_core::kafka::consumer::KafkaConsumerClient::lookup(config)?;
+    let partitions: Vec<(&str, i32)> = offsets
+        .iter()
+        .map(|o| (o.topic.as_str(), o.partition))
+        .collect();
+    let watermarks = consumer
+        .fetch_watermarks_batch_async(&partitions, None)
+        .await?;
+    Ok(share_partition_lags(&offsets, &watermarks))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +216,7 @@ mod tests {
 
     fn empty_summary() -> ConsumerGroupSummary {
         ConsumerGroupSummary {
+            group_type: Default::default(),
             group_id: "g".into(),
             state: ConsumerState::Empty,
             active_members: 0,
@@ -277,5 +342,38 @@ mod tests {
         assert!(rows
             .windows(2)
             .all(|w| (&w[0].topic, w[0].partition) <= (&w[1].topic, w[1].partition)));
+    }
+
+    #[test]
+    fn share_lag_is_what_the_broker_reports() {
+        use ferrika_core::kafka::wire::ShareGroupOffset;
+        let offset = |partition, start: Option<i64>, lag: Option<i64>| ShareGroupOffset {
+            topic: "orders".into(),
+            partition,
+            start_offset: start,
+            lag,
+            error: None,
+        };
+        let offsets = [
+            // Kafka 4.1: no lag, even though records follow the start offset.
+            offset(0, Some(40), None),
+            offset(1, None, None),
+            // Kafka 4.2+ reports it.
+            offset(2, Some(5), Some(3)),
+            offset(3, Some(1), None),
+        ];
+        let watermarks = HashMap::from([
+            (("orders".to_string(), 0), (0, 100)),
+            (("orders".to_string(), 1), (0, 100)),
+            (("orders".to_string(), 2), (0, 100)),
+        ]);
+        let lags = share_partition_lags(&offsets, &watermarks);
+        assert_eq!(lags[0].start_offset, Some(40));
+        assert_eq!(lags[0].end_offset, Some(100));
+        assert_eq!(lags[0].lag, None);
+        assert_eq!(lags[1].start_offset, None);
+        assert_eq!(lags[2].lag, Some(3));
+        // No watermarks: the end offset is unknown.
+        assert_eq!(lags[3].end_offset, None);
     }
 }

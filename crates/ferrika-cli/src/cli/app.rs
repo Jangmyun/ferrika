@@ -286,6 +286,8 @@ pub fn run(mut cli: Cli) {
     );
 
     let policy = governance::policy::current();
+    // The policy's own masking rules apply wherever records are masked.
+    governance::policy::install_mask_rules(policy);
     match &cli.command {
         Some(Commands::Policy(_)) | Some(Commands::Audit { .. }) => {}
         None => {}
@@ -629,14 +631,22 @@ fn kafka_error_of(err: &dyn std::any::Any) -> Option<&crate::error::KafkaError> 
 
 /// Whether `command` uses the cluster profiles, so `main` resolves a
 /// [`cli::ResolvedContext`] for it. `profile` manages the store itself (and
-/// reports a broken file with its path), and `policy` and `audit` never
-/// connect.
+/// reports a broken file with its path), and `policy` (except `policy
+/// preview --topic`) and `audit` never connect.
 fn needs_profiles(command: Option<&Commands>) -> bool {
+    if let Some(Commands::Policy(args)) = command {
+        return matches!(
+            &args.command,
+            cli::policy::PolicyCommand::Preview(cli::policy_preview::PreviewArgs {
+                topic: Some(_),
+                ..
+            })
+        );
+    }
     !matches!(
         command,
         None | Some(
             Commands::Profile(_)
-                | Commands::Policy(_)
                 | Commands::Audit { .. }
                 | Commands::Completions { .. }
                 | Commands::Rabbit(_)
@@ -862,6 +872,22 @@ fn write_action(command: &Commands) -> Option<&'static str> {
             cli::connect::ConnectSubcommands::RestartTask { .. } => Some("connect restart-task"),
             cli::connect::ConnectSubcommands::Apply { .. } => Some("connect apply"),
             cli::connect::ConnectSubcommands::Delete { .. } => Some("connect delete"),
+            cli::connect::ConnectSubcommands::Stop { .. } => Some("connect stop"),
+            // Connector offsets are `connect.change`: they are the
+            // connector's own state, changed through the Connect REST API
+            // like its config (which can point it at other topics too).
+            cli::connect::ConnectSubcommands::Offsets {
+                reset: true,
+                execute: true,
+                ..
+            } => Some("connect offsets --reset"),
+            cli::connect::ConnectSubcommands::Offsets {
+                set: Some(_),
+                execute: true,
+                ..
+            } => Some("connect offsets --set"),
+            // Showing the offsets, or a preview of a change.
+            cli::connect::ConnectSubcommands::Offsets { .. } => None,
             cli::connect::ConnectSubcommands::List
             | cli::connect::ConnectSubcommands::Status { .. }
             | cli::connect::ConnectSubcommands::Plugins
@@ -982,6 +1008,21 @@ fn export_gate(command: &Commands) -> Option<ExportGate> {
         Commands::Mqtt(args) => {
             cli::mqtt::export(args).and_then(|(label, target)| gate(Stdout, label, &target))
         }
+        // A preview of a topic prints its records (masked, and raw where
+        // unmasking is allowed); one from a file prints what the user has.
+        Commands::Policy(args) => match &args.command {
+            cli::policy::PolicyCommand::Preview(cli::policy_preview::PreviewArgs {
+                topic: Some(topic),
+                input: None,
+                ..
+            }) => gate(Stdout, "policy preview", topic),
+            cli::policy::PolicyCommand::Preview(_)
+            | cli::policy::PolicyCommand::Keygen { .. }
+            | cli::policy::PolicyCommand::Sign { .. }
+            | cli::policy::PolicyCommand::Verify { .. }
+            | cli::policy::PolicyCommand::Show
+            | cli::policy::PolicyCommand::Example { .. } => None,
+        },
         // Metadata or counts only, records read in, or checked elsewhere.
         Commands::Mirror(_)
         | Commands::Transform(_)
@@ -1010,8 +1051,7 @@ fn export_gate(command: &Commands) -> Option<ExportGate> {
         | Commands::Connect(_)
         | Commands::History(_)
         | Commands::Undo(_)
-        | Commands::Audit { .. }
-        | Commands::Policy(_) => None,
+        | Commands::Audit { .. } => None,
     }
 }
 
@@ -1156,6 +1196,8 @@ fn write_target(command: &Commands) -> String {
             | cli::connect::ConnectSubcommands::Resume { name }
             | cli::connect::ConnectSubcommands::Restart { name }
             | cli::connect::ConnectSubcommands::RestartTask { name, .. }
+            | cli::connect::ConnectSubcommands::Stop { name }
+            | cli::connect::ConnectSubcommands::Offsets { name, .. }
             | cli::connect::ConnectSubcommands::Delete { name, .. } => format!("connector {name}"),
             cli::connect::ConnectSubcommands::Apply { file, name } => match name {
                 Some(name) => format!("connector {name} from {file}"),
@@ -1199,12 +1241,14 @@ mod tests {
         "connect apply",
         "connect delete",
         "connect list",
+        "connect offsets",
         "connect pause",
         "connect plugins",
         "connect restart",
         "connect restart-task",
         "connect resume",
         "connect status",
+        "connect stop",
         "connect validate",
         "crypto audit",
         "diff",
@@ -1234,6 +1278,7 @@ mod tests {
         "offset reset",
         "policy example",
         "policy keygen",
+        "policy preview",
         "policy show",
         "policy sign",
         "policy verify",
@@ -1243,6 +1288,7 @@ mod tests {
         "profile import",
         "profile list",
         "profile partitioner",
+        "profile protobuf",
         "profile read-only",
         "profile remove",
         "profile secure",
@@ -1619,6 +1665,50 @@ mod tests {
     }
 
     #[test]
+    fn connector_stop_and_offset_changes_are_connect_changes() {
+        use model::policy::PolicyAction;
+        for (args, action) in [
+            (&["connect", "stop", "s3"][..], "connect stop"),
+            (
+                &["connect", "offsets", "s3", "--reset", "--execute"][..],
+                "connect offsets --reset",
+            ),
+            (
+                &["connect", "offsets", "s3", "--set", "o.json", "--execute"][..],
+                "connect offsets --set",
+            ),
+        ] {
+            let cmd = command(args);
+            assert!(may_write(&cmd), "{args:?}");
+            assert_eq!(write_action(&cmd), Some(action), "{args:?}");
+            assert_eq!(write_target(&cmd), "connector s3", "{args:?}");
+            assert_eq!(PolicyAction::from_cli(action), PolicyAction::ConnectChange);
+            assert!(records_history(action), "{action}");
+            assert_eq!(export_gate(&cmd), None, "{args:?}");
+        }
+        // Showing offsets and previewing a change write nothing.
+        for args in [
+            &["connect", "offsets", "s3"][..],
+            &["connect", "offsets", "s3", "--reset"][..],
+            &["connect", "offsets", "s3", "--set", "{}"][..],
+        ] {
+            assert_eq!(write_action(&command(args)), None, "{args:?}");
+        }
+        // --execute needs a change, and --reset and --set exclude each other.
+        for args in [
+            &["ferrika", "connect", "offsets", "s3", "--execute"][..],
+            &[
+                "ferrika", "connect", "offsets", "s3", "--reset", "--set", "x.json",
+            ][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn only_commands_that_record_history_get_an_operation_id() {
         for label in [
             "topics config",
@@ -1627,6 +1717,9 @@ mod tests {
             "acl delete --force",
             "schema compat --set",
             "connect apply",
+            "connect stop",
+            "connect offsets --reset",
+            "connect offsets --set",
             "reassign execute",
             "rabbit queue declare",
             "rabbit queue delete",
@@ -1660,6 +1753,7 @@ mod tests {
     fn only_local_commands_skip_profile_resolution() {
         for args in [
             &["policy", "show"][..],
+            &["policy", "preview", "p.json", "--input", "r.jsonl"][..],
             &["profile", "list"][..],
             &["audit"][..],
             &["audit", "verify"][..],
@@ -1673,6 +1767,7 @@ mod tests {
             &["produce", "orders", "-m", "hi"][..],
             &["dump", "orders", "-o", "x.jsonl"][..],
             &["mcp"][..],
+            &["policy", "preview", "p.json", "--topic", "orders"][..],
         ] {
             let cmd = command(args);
             assert!(needs_profiles(Some(&cmd)), "{args:?}");
@@ -1734,6 +1829,14 @@ mod tests {
             | Commands::Mcp(_) => true,
             #[cfg(feature = "mqtt")]
             Commands::Mqtt(_) => true,
+            // `policy preview --topic` reads records to mask them.
+            Commands::Policy(args) => matches!(
+                &args.command,
+                cli::policy::PolicyCommand::Preview(cli::policy_preview::PreviewArgs {
+                    topic: Some(_),
+                    ..
+                })
+            ),
             // Counts, sizes and offsets only; or records read in.
             Commands::Topics(_)
             | Commands::Produce(_)
@@ -1759,8 +1862,7 @@ mod tests {
             | Commands::History(_)
             | Commands::Undo(_)
             | Commands::Audit { .. }
-            | Commands::Completions { .. }
-            | Commands::Policy(_) => false,
+            | Commands::Completions { .. } => false,
         }
     }
 
@@ -1806,6 +1908,14 @@ mod tests {
                 Some((Stdout, "crypto mask", "users")),
             ),
             (&["crypto", "mask"][..], None),
+            (
+                &["policy", "preview", "p.json", "--topic", "users"][..],
+                Some((Stdout, "policy preview", "users")),
+            ),
+            (
+                &["policy", "preview", "p.json", "--input", "r.jsonl"][..],
+                None,
+            ),
             (&["crypto", "audit", "users"][..], None),
             (&["dlq", "redrive", "orders-dlq"][..], None),
             (&["compact", "analyze", "users"][..], None),

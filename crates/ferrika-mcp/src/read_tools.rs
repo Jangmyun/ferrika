@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use ferrika_core::codec::pii::{mask_bytes, mask_payload, MaskStrategy};
+use ferrika_core::codec::proto_local::RecordPart;
 use ferrika_core::error::{KafkaError, KafkaResult};
 use ferrika_core::kafka::admin::KafkaAdminClient;
 use ferrika_core::kafka::consumer::KafkaConsumerClient;
 use ferrika_core::kafka::consumer::StartOffset;
 use ferrika_core::kafka::context::ResolvedContext;
-use ferrika_core::model::cluster::TopicSummary;
+use ferrika_core::model::cluster::{GroupType, TopicSummary};
 use ferrika_governance::policy::{self, AuditSink, EffectivePolicy, ExportChannel, ExportRequest};
 
 /// Most records `peek_messages` returns.
@@ -97,7 +98,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
         },
         {
             "name": "list_consumer_groups",
-            "description": "Consumer groups with state, member count, topics and total lag.",
+            "description": "Consumer groups with type (classic, consumer for the KIP-848 protocol, share, streams), state, member count, topics and total lag (null for share groups, which have no committed offsets).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -108,7 +109,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
         },
         {
             "name": "consumer_group_lag",
-            "description": "Per-partition committed offset, end offset and lag of one consumer group, with how old the first unconsumed record is (seconds) where known.",
+            "description": "Per-partition committed offset, end offset and lag of one consumer group, with how old the first unconsumed record is (seconds) where known. For a share group: its start offset, end offset and lag per partition (lag only where the broker reports it, Kafka 4.2+).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "group": { "type": "string" } },
@@ -150,7 +151,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
         },
         {
             "name": "peek_messages",
-            "description": "Reads a few records without joining a consumer group. By default the newest records across all partitions.",
+            "description": "Reads a few records without joining a consumer group. By default the newest records across all partitions. Schema Registry records are decoded to JSON, and so are Protobuf records of topics the profile maps to local .proto types (`ferrika profile protobuf`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -158,7 +159,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
                     "partition": { "type": "integer", "description": "Only this partition" },
                     "from": { "type": "string", "description": "\"latest\" (default: the newest records), \"earliest\", or an offset number (needs partition)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": PEEK_MAX, "default": 10 },
-                    "where": { "type": "string", "description": "Keep only records matching an expression, e.g. $.amount > 100 && $.status == \"PAID\". Fields: $.path (JSON value), key, partition, offset, timestamp, headers.<name>; operators == != > >= < <= =~ contains exists && || !. =~ (regex) and contains ignore case; a =~ pattern that starts with (?-i) matches case, e.g. $.status =~ \"(?-i)ERROR\"" },
+                    "where": { "type": "string", "description": "Keep only records matching an expression, e.g. $.amount > 100 && $.status == \"PAID\". Fields: $.path (JSON value), key, partition, offset, timestamp, headers.<name>, decode_error (true for a poison record: the value has a Schema Registry schema id but its bytes do not decode, its schema is unusable or the registry has no schema with that id; key failures and transient lookup failures such as timeouts do not count; filter with decode_error or not decode_error), decode_error_message (why the value or key did not decode, transient failures included); operators == != > >= < <= =~ contains exists && || !. =~ (regex) and contains ignore case; a =~ pattern that starts with (?-i) matches case, e.g. $.status =~ \"(?-i)ERROR\". Arithmetic + - * / % (- subtracts only after an operand, so $.a-b is the field a-b; / gives a decimal; overflow, division by zero or a wrong type make the value missing) and durations 500ms 30s 5m 2h 1d in milliseconds, e.g. timestamp > now() - 5m. Functions: lower(text), upper(text), trim(text), len(text|array|object), starts_with(text, prefix), ends_with(text, suffix), contains(text|array, part), matches(text, \"regex\"), number(v), int(v), string(v), abs(n), coalesce(a, b, ...), now() (epoch ms), ts(\"2024-05-01T12:00:00Z\") (epoch ms), e.g. len($.items) > 2 && lower(key) == \"eu-1\"" },
                     "scan_limit": { "type": "integer", "minimum": 1, "maximum": SCAN_MAX, "default": SCAN_DEFAULT, "description": "With where: most records to examine" },
                     "mask_pii": { "type": "boolean", "default": true, "description": "Mask emails, card numbers, SSNs and tokens" }
                 },
@@ -198,6 +199,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
     }
     if let Some(list) = tools.as_array_mut() {
         list.extend(crate::rabbit_tools::definitions());
+        list.extend(crate::connect_tools::definitions());
         // `ksql_query` returns rows: hidden with the other record tools.
         list.extend(crate::ksql_tools::definitions(with_peek));
     }
@@ -240,6 +242,9 @@ pub(super) async fn call_tool(
             Ok(()) => crate::transform_tools::preview(context, policy, &args).await,
             Err(e) => Err(e),
         },
+        connect if crate::connect_tools::CONNECT_TOOLS.contains(&connect) => {
+            crate::connect_tools::call(name, &args, context).await
+        }
         rabbit if crate::rabbit_tools::RABBIT_TOOLS.contains(&rabbit) => {
             crate::rabbit_tools::call(name, &args).await
         }
@@ -644,12 +649,17 @@ async fn list_consumer_groups(context: &ResolvedContext, args: &Value) -> KafkaR
             let mut topics: Vec<&str> = mine.iter().map(|l| l.topic.as_str()).collect();
             topics.sort();
             topics.dedup();
+            let total_lag = g
+                .group_type
+                .has_committed_offsets()
+                .then(|| mine.iter().map(|l| l.lag).sum::<i64>());
             json!({
                 "group": g.name,
+                "type": g.group_type,
                 "state": g.state,
                 "members": g.members.len(),
                 "topics": topics,
-                "total_lag": mine.iter().map(|l| l.lag).sum::<i64>(),
+                "total_lag": total_lag,
             })
         })
         .collect();
@@ -666,6 +676,19 @@ async fn consumer_group_lag(context: &ResolvedContext, args: &Value) -> KafkaRes
         .any(|g| g == group)
     {
         return Err(KafkaError::config(format!("No consumer group '{group}'")));
+    }
+    if let Ok(Some(GroupType::Share)) = ferrika_core::kafka::wire::group_type(&config, group) {
+        let partitions = ferrika_ops::group_lag::share_group_lag(&config, group).await?;
+        let total = partitions
+            .iter()
+            .any(|p| p.lag.is_some())
+            .then(|| partitions.iter().filter_map(|p| p.lag).sum::<i64>());
+        return Ok(json!({
+            "group": group,
+            "type": GroupType::Share,
+            "total_lag": total,
+            "partitions": partitions,
+        }));
     }
     let metrics = ferrika_ops::exporter::scrape_cluster_metrics(&admin, &config).await;
     let partitions: Vec<Value> = metrics
@@ -719,17 +742,19 @@ pub(super) fn record_text(bytes: Option<&[u8]>, mask: bool) -> Value {
     json!(text)
 }
 
-/// `where` evaluated on the record, or on its masked rendering when `masked`.
+/// `where` evaluated on the record, or on its masked rendering when `masked`,
+/// with `now()` at `now_ms` (the scan's start) when given.
 fn where_matches(
     expr: &ferrika_core::model::expr::Expr,
     m: &ferrika_core::kafka::consumer::ConsumedMessage,
     value: Option<&ferrika_core::codec::schema::DecodedPayload>,
     key: Option<&ferrika_core::codec::schema::DecodedPayload>,
     masked: bool,
+    now_ms: Option<i64>,
 ) -> bool {
-    use ferrika_core::kafka::filter::expression_matches;
+    use ferrika_core::kafka::filter::expression_matches_at;
     if !masked {
-        return expression_matches(expr, m, value, key);
+        return expression_matches_at(expr, m, value, key, now_ms);
     }
     let mask = |d: &ferrika_core::codec::schema::DecodedPayload| {
         ferrika_core::codec::schema::DecodedPayload {
@@ -738,7 +763,43 @@ fn where_matches(
         }
     };
     let (value, key) = (value.map(mask), key.map(mask));
-    expression_matches(expr, &m.masked(), value.as_ref(), key.as_ref())
+    expression_matches_at(expr, &m.masked(), value.as_ref(), key.as_ref(), now_ms)
+}
+
+/// The decoder of `peek_messages`: the profile's Schema Registry and its
+/// local Protobuf types (`protobuf`, when it has topic rules); `None` when
+/// it has neither. When the local files do not load, the second value says
+/// why (a note for the result): topics without a rule still decode through
+/// the registry, and records of the topics the rules map show the error in
+/// their `decoded` label.
+fn peek_decoder(
+    context: &ResolvedContext,
+) -> (
+    Option<ferrika_core::kafka::schema::PayloadDecoder>,
+    Option<String>,
+) {
+    let mut decoder = ferrika_core::kafka::schema::PayloadDecoder::new(
+        context.config.schema_registry_url.as_deref(),
+    );
+    let mut note = None;
+    // Without topic rules nothing is decoded with local types, so files
+    // (or include paths alone) are not loaded.
+    if let Some(protobuf) = context
+        .profile
+        .as_ref()
+        .and_then(|p| p.protobuf.as_ref())
+        .filter(|p| !p.topics.is_empty())
+    {
+        let (local, error) =
+            ferrika_core::kafka::schema::load_local_protobuf_or_unavailable(protobuf);
+        note = error.map(|e| {
+            format!(
+                "the profile's Protobuf types did not load ({e}); records of topics its rules map are not decoded"
+            )
+        });
+        decoder = decoder.with_local_protobuf(local);
+    }
+    (decoder.is_active().then_some(decoder), note)
 }
 
 async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<Value> {
@@ -772,6 +833,8 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
         ),
         None => None,
     };
+    // A peek is a bounded read: `now()` is the time it starts, for every record.
+    let scan_now = ferrika_core::model::expr::now_ms();
     // Without a filter every record read is returned; with one, up to
     // `scan` records are examined for matches.
     let scan = match filter {
@@ -785,12 +848,10 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
 
     let config = context.config.clone();
     let consumer = KafkaConsumerClient::scanner(&config)?;
-    // Schema-encoded records are decoded through the profile's registry, for
-    // both `where` and the returned text.
-    let mut decoder = config
-        .schema_registry_url
-        .as_deref()
-        .map(|url| ferrika_core::kafka::schema::PayloadDecoder::new(Some(url)));
+    // Schema-encoded records are decoded through the profile's registry, and
+    // Protobuf records with the profile's local types, for both `where` and
+    // the returned text.
+    let (mut decoder, note) = peek_decoder(context);
     let mut partitions = consumer.topic_partitions(topic, timeout())?;
     if let Some(p) = only {
         if !partitions.contains(&p) {
@@ -863,16 +924,24 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
             let (mut value, mut key) = (None, None);
             if let Some(decoder) = decoder.as_mut() {
                 if let Some(payload) = m.payload.as_deref() {
-                    value = decoder.decode(payload).await;
+                    value = decoder
+                        .decode_record(&m.topic, RecordPart::Value, payload)
+                        .await;
                 }
                 if let Some(k) = m.key.as_deref() {
-                    key = decoder.decode(k).await;
+                    key = decoder.decode_record(&m.topic, RecordPart::Key, k).await;
                 }
             }
-            if filter
-                .as_ref()
-                .is_none_or(|f| where_matches(f, &m, value.as_ref(), key.as_ref(), enforced))
-            {
+            if filter.as_ref().is_none_or(|f| {
+                where_matches(
+                    f,
+                    &m,
+                    value.as_ref(),
+                    key.as_ref(),
+                    enforced,
+                    Some(scan_now),
+                )
+            }) {
                 records.push((m, value, key));
             }
         }
@@ -915,6 +984,9 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
     if filter.is_some() {
         result["examined"] = json!(examined);
     }
+    if let Some(note) = note {
+        result["note"] = json!(note);
+    }
     Ok(result)
 }
 
@@ -935,6 +1007,69 @@ mod tests {
     }
 
     use crate::protocol::tests::context;
+
+    #[tokio::test]
+    async fn peek_decodes_with_the_profiles_local_protobuf_types() {
+        use ferrika_core::codec::proto_local::{ProtoTopicRule, ProtobufDecoding};
+        // No registry and no Protobuf section: nothing to decode with.
+        let mut ctx = context();
+        assert!(peek_decoder(&ctx).0.is_none());
+
+        let dir = std::env::temp_dir().join(format!("ferrika-mcp-proto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("m.proto");
+        std::fs::write(&file, "package t; message M { string s = 1; }").unwrap();
+        let mut profile = ferrika_core::kafka::profile::ClusterProfile::new("dev", "127.0.0.1:1");
+        // Include paths or files without topic rules decode nothing: no
+        // decoder, and no error for a half-set-up profile.
+        profile.protobuf = Some(ProtobufDecoding {
+            include_paths: vec!["missing-dir".into()],
+            proto_files: vec!["missing.proto".into()],
+            ..Default::default()
+        });
+        ctx.profile = Some(profile.clone());
+        assert!(peek_decoder(&ctx).0.is_none());
+        profile.protobuf = Some(ProtobufDecoding {
+            proto_files: vec![file.to_string_lossy().into_owned()],
+            topics: vec![ProtoTopicRule {
+                topic: "events".into(),
+                value_type: Some("t.M".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        ctx.profile = Some(profile.clone());
+        let (decoder, note) = peek_decoder(&ctx);
+        assert_eq!(note, None);
+        let mut decoder = decoder.expect("local types");
+        let decoded = decoder
+            .decode_record("events", RecordPart::Value, &[0x0a, 0x02, b'h', b'i'])
+            .await
+            .unwrap();
+        assert_eq!(decoded.text, r#"{"s":"hi"}"#);
+
+        // Types that do not load: a note, the mapped topic's records carry
+        // the error, and other topics are left to the registry path.
+        if let Some(p) = profile.protobuf.as_mut() {
+            p.topics[0].value_type = Some("t.Nope".into());
+        }
+        ctx.profile = Some(profile);
+        let (decoder, note) = peek_decoder(&ctx);
+        let note = note.expect("a note");
+        assert!(note.contains("t.Nope"), "{note}");
+        let mut decoder = decoder.expect("the rules still apply");
+        let decoded = decoder
+            .decode_record("events", RecordPart::Value, b"hi")
+            .await
+            .unwrap();
+        assert_eq!(decoded.text, "hi");
+        assert!(decoded.label.contains("not loaded"), "{}", decoded.label);
+        assert!(decoder
+            .decode_record("other", RecordPart::Value, b"plain")
+            .await
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_listed_read_tool_only_reads() {
@@ -1198,19 +1333,54 @@ mod tests {
         let rrn = ferrika_core::model::expr::Expr::parse(r#"$.rrn =~ "^900101-1234""#).unwrap();
         let header =
             ferrika_core::model::expr::Expr::parse(r#"headers.auth_token == "abc123""#).unwrap();
-        assert!(where_matches(&rrn, &m, None, None, false));
-        assert!(!where_matches(&rrn, &m, None, None, true));
+        assert!(where_matches(&rrn, &m, None, None, false, None));
+        assert!(!where_matches(&rrn, &m, None, None, true, None));
         // The masked rendering is still searchable.
         let shown = ferrika_core::model::expr::Expr::parse(r#"$.rrn == "****""#).unwrap();
-        assert!(where_matches(&shown, &m, None, None, true));
+        assert!(where_matches(&shown, &m, None, None, true, None));
         let decoded = ferrika_core::codec::schema::DecodedPayload {
             text: r#"{"rrn":"900101-1234567"}"#.into(),
             label: "AVRO schema 1".into(),
             schema_ref: Some(ferrika_core::model::schema::SchemaRef::id(1)),
+            error: None,
         };
-        assert!(where_matches(&rrn, &m, Some(&decoded), None, false));
-        assert!(!where_matches(&rrn, &m, Some(&decoded), None, true));
-        assert!(where_matches(&header, &m, None, None, false));
-        assert!(!where_matches(&header, &m, None, None, true));
+        assert!(where_matches(&rrn, &m, Some(&decoded), None, false, None));
+        assert!(!where_matches(&rrn, &m, Some(&decoded), None, true, None));
+        assert!(where_matches(&header, &m, None, None, false, None));
+        assert!(!where_matches(&header, &m, None, None, true, None));
+    }
+
+    #[test]
+    fn where_reads_now_at_the_given_scan_start() {
+        let m = ferrika_core::kafka::consumer::ConsumedMessage {
+            topic: "t".into(),
+            partition: 0,
+            offset: 1,
+            key: None,
+            payload: Some(br#"{"a":1}"#.to_vec()),
+            timestamp_ms: Some(1_000_000),
+            headers: Vec::new(),
+            null_headers: Vec::new(),
+        };
+        let recent =
+            ferrika_core::model::expr::Expr::parse("timestamp > now() - 1s && $.a == 1").unwrap();
+        for masked in [false, true] {
+            assert!(where_matches(
+                &recent,
+                &m,
+                None,
+                None,
+                masked,
+                Some(1_000_500)
+            ));
+            assert!(!where_matches(
+                &recent,
+                &m,
+                None,
+                None,
+                masked,
+                Some(1_002_000)
+            ));
+        }
     }
 }

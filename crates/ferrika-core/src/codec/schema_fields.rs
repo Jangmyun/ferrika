@@ -769,6 +769,7 @@ mod tests {
                 partition: 0,
                 offset: 0,
                 timestamp_ms: 0,
+                decode_error: None,
             })
     }
 
@@ -1031,6 +1032,7 @@ mod tests {
                         partition: 0,
                         offset: 0,
                         timestamp_ms: 0,
+                        decode_error: None,
                     });
             if parent_present && !parent_null && !entry.optional {
                 assert!(exists_in(path, decoded), "{path} missing in {decoded}");

@@ -9,6 +9,407 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Agent Skills for coding agents
+
+- New `skills/` directory with eight Agent Skills (a `SKILL.md` each) that
+  teach coding agents such as Claude Code to drive the CLI:
+  `kafka-lag-triage`, `kafka-why-no-data`, `kafka-safe-offset-reset`,
+  `kafka-dlq-redrive`, `kafka-incident-report`, `kafka-config-lint`,
+  `kafka-topic-replay` and `rabbitmq-dlq`. They use `-f json`, read before
+  they change anything, preview every change, wait for the user's approval
+  before `--execute`, mask record data and stop on a policy refusal.
+  Install by copying a skill's directory into `~/.claude/skills/` or a
+  project's `.claude/skills/`; see `skills/README.md`.
+- A test (`crates/ferrika-cli/tests/skill_commands.rs`) parses every
+  `ferrika` command line in the skills' `bash` blocks against the CLI, so a
+  renamed command or flag fails the build.
+
+### Kafka Connect: stop connectors, read, reset and set their offsets
+
+Command line:
+
+- `connect stop NAME` stops a connector (Kafka Connect 3.5+, KIP-875): its
+  tasks shut down and release their resources, the config stays, and
+  `connect resume NAME` starts it again. Policy category `connect.change`;
+  `ferrika undo` resumes it (or pauses it again when it was paused).
+- `connect offsets NAME` shows a connector's offsets (Kafka Connect 3.5+):
+  sink connectors by topic, partition and offset, source connectors as the
+  partition and offset maps they store; `-f json` prints them in the shape
+  the Connect REST API uses.
+- `connect offsets NAME --reset` deletes every offset of a connector, and
+  `--set FILE|JSON` sets the offsets of the partitions given
+  (`{"offsets": [{"partition": {...}, "offset": {...}}]}`, an offset of
+  `null` resets that partition); Kafka Connect 3.6+. Like `offset reset`
+  they show the plan (current and new offset per partition) and change
+  nothing without `--execute`. Both are refused unless the connector is
+  STOPPED, with a hint to run `connect stop` first. Policy category
+  `connect.change`, audited as `connect offsets --reset` / `--set` with the
+  connector as target (no offsets in the audit log). The previous offsets
+  are recorded, so `ferrika undo` sets them back (only while the connector
+  is still stopped; undo checks that first).
+- A worker too old for these endpoints (404 or 405) gives "... needs Kafka
+  Connect 3.5 or later" (stop, reading offsets) or "3.6 or later" (resetting
+  or setting offsets) instead of a bare HTTP error.
+- `connect status` also shows the stack trace of a failed connector, not
+  only of failed tasks.
+
+MCP:
+
+- Read tools `connect_list` (connectors with type, state, class, tasks and
+  the start of failure traces; optional `filter`) and `connect_status` (one
+  connector's state, tasks with traces, config with secret values masked,
+  and offsets) for the Connect cluster of the profile the server runs with.
+
+Library:
+
+- `ferrika_core::kafka::connect::ConnectClient::stop`, `offsets`,
+  `alter_offsets` and `reset_offsets`; `ConnectorOffset` (partition and
+  offset maps, `sink()` / `as_sink()` for `SinkOffset { topic, partition,
+  offset }`), `parse_offsets_json` and `all_sink`, also in
+  `ferrika_core::model::connect`. `ConnectorView` has the connector's own
+  failure `trace`. **Changed:** `ConnectorView` and
+  `model::history::State::Connector` have a new field (`trace`,
+  `stopped`), so code that builds them with a struct literal must set it;
+  `State` has a new variant `ConnectorOffsets` and
+  `ferrika_ops::history::Step` new variants `StopConnector` and
+  `AlterConnectorOffsets`. `ferrika_ops::history::capture::connector_offsets`
+  and `select_connector_offsets` read the state an offset change records.
+  0.2 builds skip journal lines with connector offsets (a kind they do not
+  know) and read a recorded stopped connector as not stopped.
+
+### Functions, arithmetic and durations in filter expressions
+
+Added:
+
+- Filter expressions (`consume -W/--where`, MCP `peek_messages` `where`,
+  `transform --filter`) compute: `+ - * / %` with the usual precedence and
+  `( )`, durations `500ms`, `30s`, `5m`, `2h`, `1d` (milliseconds) and the
+  functions `lower`, `upper`, `trim`, `len`, `starts_with`, `ends_with`,
+  `contains`, `matches(text, "regex")`, `number`, `int`, `string`, `abs`,
+  `coalesce`, `now()` and `ts("RFC 3339 time")`, e.g.
+  `--where 'timestamp > now() - 5m && len($.items) > 2'`. Argument counts,
+  `matches` patterns and quoted `ts` times are checked when the expression
+  is read. Integer arithmetic is exact; an overflow, a division by zero or
+  an operand of the wrong type makes the value missing, so `>`, `<` and
+  `==` with it are false. `-` subtracts only right after an operand, so
+  `$.a-b` is still the field `a-b` and `-5` after an operator is still a
+  number; existing expressions keep their meaning. A filter that starts
+  with a function call written in lower case (`lower(key) == "a"`) counts
+  as an expression in search boxes.
+- `ferrika_core::model::expr`: `Expr::parse_value` reads a value without
+  comparisons (`$.price * $.qty`) as a `ValueExpr`, evaluated with
+  `ValueExpr::eval`/`eval_record`; `compare_values` is a total order for
+  sorting values; `Expr::matches_at` fixes `now()` for a whole scan;
+  `RECORD_FIELDS` and `FUNCTIONS` list the names an expression knows;
+  `Expr::matches_now` and `kafka::filter::expression_matches_at` take an
+  optional fixed `now()`.
+- `now()` is the scan's start time for every record in bounded reads (MCP
+  `peek_messages`, `consume` with a `--to-timestamp` already past) and the
+  clock per record in a live `consume`. The `=~` and `matches()` patterns
+  of one expression may take at most 4 MiB compiled together; more is
+  refused when the expression is read.
+- Expression completion offers functions with their signatures
+  (`SuggestKind::Function`, a new variant), operands inside calls and after
+  arithmetic operators, `,` and `)` in calls, arithmetic operators after
+  numbers and times, and units after a typed number (`5` → `5m`).
+
+### Poison records in filter expressions, and other small follow-ups
+
+Added:
+
+- Filter expressions (`consume -W/--where`, MCP `peek_messages` `where`)
+  read `decode_error`: `true` for a poison record, whose value carries a
+  Schema Registry schema id but whose bytes do not decode with it, whose
+  schema is unusable, or whose schema id the registry answered it does
+  not have (HTTP 404, error code 40403). A key that did not decode, a
+  lookup that may pass later (timeout, unreachable registry, server
+  error), records read without a Schema Registry in the profile, a schema
+  type Ferrika does not decode and a Protobuf value read by field numbers
+  do not count. `decode_error_message` names every failure of the value
+  and the key, transient ones included (`value: decode failed: …`,
+  `key: lookup failed: …`), and is missing when nothing failed.
+  `transform` does not report decode failures (`decode_error` is always
+  `false` there) and warns when a `--filter` names either field. Find or skip poison
+  records with `consume orders-v1 -b -D --where 'decode_error'` or
+  `--where 'not decode_error'`. Field completion offers both names.
+- `dlq inspect --mask-pii` masks PII in the shown keys, payload previews,
+  headers, exception messages and error breakdown, as `consume --mask-pii`
+  does. It is always on while a company policy enforces masking (as
+  before); `--filter-error` searches the raw exception text unless the
+  policy enforces masking, as `consume --where` does.
+- `transform --to-timestamp MS`: copy records up to an end time, the
+  counterpart of `--from-timestamp` (as `consume --to-timestamp`). Each
+  partition stops at its first record after the time (not copied, and with
+  `-g` not committed), and the run ends once every partition stopped; a
+  time already past also stops partitions at the end they had when the run
+  started. `--to-timestamp` before `--from-timestamp` is refused. The audit
+  entry is unchanged.
+
+Changed:
+
+- Bytes that start with a zero magic byte and schema id 0 are no longer
+  taken for the Confluent wire format (registry ids start at 1). A
+  big-endian long key such as Kafka's `LongSerializer` writes (`5` is
+  `00 00 00 00 00 00 00 05`) is shown as raw bytes instead of a failed
+  lookup of schema 0 (`consume -D`, `schema decode`, MCP
+  `peek_messages`).
+
+Library API:
+
+- **Breaking** for code that builds `DecodedPayload` or
+  `model::expr::RecordView` with every field listed: new fields
+  `DecodedPayload::error` (a `codec::schema::DecodeError`: why decoding
+  failed and whether it makes a poison record; `None` when it was decoded
+  or nothing was tried) and `RecordView::decode_error` (a
+  `model::expr::DecodeFailure`). New: `DecodedPayload::failed`,
+  `kafka::filter::decode_error_message` and `kafka::filter::is_poison`.
+  `PayloadDecoder::decode` sets `error` on the same records whose `label`
+  says `decode failed`, `lookup failed` or `unusable schema`; labels are
+  unchanged.
+- `ferrika_ops::mirror::MirrorConfig` has a new field `to_timestamp`
+  (**breaking** for code that builds it with every field listed; use
+  `MirrorConfig::new`) and `with_to_timestamp`; `run_copy_pipeline` honours
+  it.
+
+### Java keystores (JKS and PKCS#12) in cluster profiles
+
+Added:
+
+- Cluster profiles take the truststore and keystore files Java clients use,
+  in JKS or PKCS#12 format, in place of PEM files:
+  `ferrika profile add --ssl-truststore-location PATH
+  --ssl-keystore-location PATH` with `--ssl-truststore-password[-stdin]`,
+  `--ssl-keystore-password[-stdin]` and `--ssl-key-password[-stdin]` (the
+  JKS key entry's password when it differs from the keystore password; also
+  the PEM key's passphrase, which no flag set before). Ferrika reads the
+  stores itself (the format is detected from the file), checks their
+  integrity with the password and decrypts the key in memory; librdkafka
+  gets the certificates and key as `ssl.ca.pem`, `ssl.certificate.pem` and
+  `ssl.key.pem`, the native admin requests as rustls certificates. Nothing is
+  written to disk. PKCS#12 files from keytool (PBES2/AES) and older ones
+  (3DES, RC2-40) work; JCEKS does not.
+- The truststore and keystore passwords are profile secrets: kept in the OS
+  credential store, masked by `profile show`, and carried over by
+  `profile add` while the store file stays the same.
+- `profile show` (and `profile add`) read the stores and list each entry:
+  alias, private key or trusted certificate, subject, expiry (marked when
+  expired), or why the store cannot be used, without passwords. `-f json`
+  has them under `java_stores`.
+- `profile import` takes `ssl.truststore.location/password` and
+  `ssl.keystore.location/password` from a Java client `.properties` file
+  instead of noting that it skipped them (`ssl.*.type=PEM` and other types
+  are still noted and skipped).
+- Library: `ferrika_core::kafka::keystore` (`JavaStore`, `StoreEntry`,
+  `KeyEntry`, `StoreFormat`), `KafkaClientConfig::java_store_tls`,
+  `KafkaClientConfig::uses_java_stores`, `SecurityProtocol::uses_tls`.
+
+Changed:
+
+- Library (breaking for struct literals without `..`): new public fields
+  `ssl_truststore_location`, `ssl_truststore_password`,
+  `ssl_keystore_location` and `ssl_keystore_password` on `KafkaClientConfig`
+  and `ClusterProfile`. `profiles.json` stays compatible both ways: the keys
+  are written only when set.
+- A truststore together with `ssl_ca_location`, or a keystore together with
+  `ssl_certificate_location`/`ssl_key_location`, is refused as a
+  configuration error.
+
+### Protobuf decoding from local .proto files and descriptor sets
+
+Added:
+
+- Protobuf records are decoded without a Schema Registry, with message types
+  from local `.proto` files (their `import`s are looked up in include paths,
+  like `protoc -I`, then next to the importing file) or from compiled
+  descriptor sets (`protoc --include_imports --descriptor_set_out=FILE`,
+  `buf build -o FILE`). Nested messages, enums, `oneof`, maps, repeated and
+  packed fields, imports across packages and the JSON forms of `Timestamp`,
+  `Duration` and the wrapper types are supported. No new dependency: the
+  existing `.proto` parser reads both.
+- `consume` options: `--proto-file PATH`, `--proto-include DIR`,
+  `--proto-descriptor PATH` (all repeatable), `--value-proto-type TYPE` and
+  `--key-proto-type TYPE` (a full name such as `shop.v1.Order`, or a unique
+  short name; they turn decoding on like `-D`), `--proto-skip-bytes N`
+  (drop a fixed prefix first) and `--proto-wire-header auto|confluent|none`
+  (a Confluent wire-format header is stripped when present by default; a
+  Protobuf message never starts with a 0 byte, so this cannot misfire).
+  Records that do not decode as the type are shown by field number or as
+  text, with the reason in the label.
+- Profile setting `protobuf` (`ferrika profile protobuf <profile>`): files,
+  include paths, descriptor sets and topic rules (`--topic` takes a name, a
+  glob such as `orders.*` or a `/regex/`; `--remove-topic`, `--clear`). The
+  files are checked and the message types looked up before the profile is
+  saved. `consume -D` and MCP `peek_messages` use it; command-line options
+  add to it, and a command-line type comes before the profile's rules. A
+  topic rule wins over the Schema Registry for its topics. `profile add` on
+  an existing profile keeps the section. When the profile's files do not
+  load, `consume -D` warns once and MCP `peek_messages` adds a `note`;
+  other topics still decode through the registry, and records of the mapped
+  topics show the error in their label. Types and files given on the
+  command line must load. With a local rule the Confluent message-index
+  list is ignored: the rule's type is used.
+- Library: `ferrika_core::codec::proto_local` (`ProtobufDecoding`,
+  `ProtoTopicRule`, `WireHeader`, `LocalProtobuf`, `RecordPart`),
+  `ProtoSchema::message_id`, `message_full_name` and `decode_message_id`,
+  `kafka::schema::load_local_protobuf`, `PayloadDecoder::with_local_protobuf`,
+  `decode_record` and `is_active`, `files::read_with_canonical_path`.
+
+Changed:
+
+- Library (breaking for code that builds it with a struct literal): new
+  public field `ClusterProfile::protobuf` (`Option<ProtobufDecoding>`).
+  `profiles.json` stays compatible both ways: the key is written only when
+  set, and older versions ignore it.
+- The Schema Registry Protobuf decoder refuses field number 0 (not valid
+  Protobuf) and falls back to field numbers or text, instead of showing a
+  field `"0"`.
+- Protobuf decoding (Schema Registry, local types and the field-number
+  view) reads proto2 groups (wire types 3 and 4, `group` in `.proto` files
+  and `TYPE_GROUP` in descriptor sets) instead of failing the whole record,
+  shows a map entry without a value as the value type's default (`{}`, `""`,
+  `0`, the zero enum name) instead of `null`, reads `sint32` over 32 bits,
+  writes NaN and infinities as `"NaN"`, `"Infinity"` and `"-Infinity"`, and
+  shows the first name of an aliased enum value (`allow_alias`).
+
+### Kafka 4 groups: consumer protocol (KIP-848) and share groups (KIP-932)
+
+Fixed:
+
+- On Kafka 4, groups using the consumer protocol (`group.protocol=consumer`)
+  and share groups were listed as `Dead` with no members, because
+  librdkafka describes groups with DescribeGroups, which only knows classic
+  groups. `monitor lag`, `top`, `health`, `report`, `lint` and the MCP tool
+  `list_consumer_groups` now show their real state and members (read with
+  ListGroups v5, ConsumerGroupDescribe and ShareGroupDescribe). Older
+  brokers, and GSSAPI profiles, keep the librdkafka view. When some
+  brokers do not answer, the groups of those that did are used and a
+  warning names the others (once per broker and process).
+- `offset reset --execute` on a consumer-protocol group with members passed
+  the "group must be empty" check (it saw `Dead`) and then failed at commit
+  with `UnknownMemberId` under a connection-troubleshooting hint. It is now
+  refused before anything is written, as for classic groups.
+- `offset reset` on a share group, dry run or not, is refused with a message
+  saying share groups have no committed offsets (and pointing to
+  `kafka-share-groups.sh --reset-offsets`), instead of a plan of
+  `<uncommitted>` rows and a `GroupIdNotFound` commit error.
+  When the group type cannot be read (an older broker, GSSAPI, a broker
+  that does not answer) and DescribeGroups reports the group as `Dead`,
+  which is how Kafka 4 shows consumer-protocol and share groups, the reset
+  is refused too instead of taking the group for an idle one.
+- `history undo` of an offset change is refused while the group is in an
+  active state even when no members were reported (a consumer-protocol
+  group whose description could not be read), not only when it has members.
+  It is also refused for share groups, and when the group type cannot be
+  read while DescribeGroups reports the group as `Dead`, as for
+  `offset reset`.
+
+Added:
+
+- The group list of `monitor lag` has a TYPE column (`classic`, `consumer`,
+  `share`, `streams`) and shows `-` as the lag of share groups; JSON has
+  `group_type`. `monitor lag <share-group>` shows the members and the
+  share-partition start offset, end offset and (Kafka 4.2+) lag per
+  partition; MCP `consumer_group_lag` returns the same for share groups and
+  `list_consumer_groups` adds `type`.
+- `tools/e2e/kafka4_groups.py` (16 checks) runs against Apache Kafka 4.1
+  with share groups enabled, in CI on every pull request.
+
+Library:
+
+- `ferrika_core::model::cluster::GroupType`; `ConsumerGroupSummary` and
+  `ferrika_core::kafka::admin::GroupListing` have a new `group_type` field
+  (code that builds them must set it; `ConsumerGroupSummary` reads JSON
+  without it as `classic`). `ConsumerState::from_broker_state` maps the
+  KIP-848 states `Assigning` and `Reconciling` to `Rebalancing`.
+- `ferrika_core::kafka::wire`: `list_groups` (returns `GroupList`, with
+  the brokers that did not answer), `group_type`,
+  `describe_consumer_groups`, `describe_share_groups` and
+  `describe_share_group_offsets` (with `ListedGroup`, `ShareGroupOffset`).
+- `ferrika_core::kafka::offset_reset::check_not_share_group`,
+  `check_group_type_for_reset` and `check_resettable_group`;
+  `prepare_offset_reset` refuses share groups, groups of an unknown type,
+  and groups whose type cannot be read while DescribeGroups reports them
+  as `Dead`.
+- `ferrika_ops::group_lag::share_group_lag` and `share_partition_lags`
+  (`SharePartitionLag`).
+
+### Company policy: custom masking rules (`mask_rules`, policy format 3)
+
+Command line:
+
+- The signed company policy takes `rules.mask_rules`: up to 200 rules of
+  the security team's own, applied before the built-in PII detection
+  wherever Ferrika masks a record (`consume`, `dlq`, `diff`, `trace`,
+  `compact`, `mirror --mask`, `transform --mask`, ksqlDB, RabbitMQ and
+  MQTT views, MCP). Each rule names a JSON path (`$.customer.email`,
+  `$.items.*.sku`, `**.iban`), a header (`header:x-card`) and/or a regular
+  expression, and an action: `remove`, `replace`, `mask`, `keep_last`,
+  `email_domain_only` or `keep` (an allowlist that turns the built-in
+  detection off on that path; the other custom rules still apply there,
+  and a masking rule for the same field wins whatever the order). Bad
+  rules (an invalid or oversized regex, a duplicate id, a malformed path,
+  `keep` without a field or on wildcards only such as `**`) make the
+  policy invalid and are refused by `policy sign`. See docs/POLICY.md.
+- Masking stays fail-closed: `keep_last` never shows more than half of a
+  value's letters and digits, `email_domain_only` keeps only a
+  domain-shaped tail, what `mask`, `keep_last` and `email_domain_only`
+  leave visible (a kept tail, a domain, the members and keys of an object)
+  still gets the built-in detection, rules for `$` apply to plain-text keys
+  and values too, header names match without case, surrounding
+  whitespace or invisible characters (for the built-in header rules too),
+  and an expired `on_expiry: strictest` policy keeps
+  its masking rules (without `keep`), also in a process that is already
+  running. An unverifiable policy brings no custom rules.
+- `ferrika policy preview <policy> (--input records.jsonl | --topic T [-n
+  20])` tries a policy's `mask_rules` on sample records before it is
+  signed: each record masked, the rules that fired where, hits per rule and
+  the rules that never fired. Raw values are shown only where this
+  machine's policy allows unmasking. `--topic` reads records, so it passes
+  the export gate like `consume`; without raw values it leaves the file's
+  `keep` rules out and applies the file's rules to what this machine's
+  masking shows, so no rule in the file can show more than `consume`.
+- The built-in detection also finds card numbers, e-mail addresses, phone,
+  resident and social security numbers written with full-width letters and
+  digits, other spaces and dashes (no-break space, en dash) or invisible
+  characters inside (zero-width space and joiners, direction marks, word
+  joiner, byte order mark, soft hyphen): it scans a folded copy and masks
+  the original span. Text where nothing is found stays exactly as it was.
+- `policy show` lists the mask rules (`-f json`: `rules.mask_rules`);
+  `policy example --mask-rules` prints an example with them.
+- A policy with `mask_rules` is signed as **format 3**; policies without
+  them stay format 1 or 2, byte for byte as before. Builds before this one
+  refuse format 3 (`unsupported policy format 3`) and run in the strictest
+  mode, so update Ferrika everywhere before installing such a policy. A
+  format 1 or 2 file that carries `mask_rules` is refused.
+
+Library:
+
+- `ferrika_core::model::policy`: `PolicyRules::mask_rules`, `MaskRuleSpec`,
+  `MaskAction`, `POLICY_FORMAT_V3`, `PolicyPayload::uses_v3`.
+- `ferrika_core::codec::pii`: `MaskRules::compile` (checks and compiles
+  rules), `RuleHit`, `install_rules` / `install_rules_until` /
+  `installed_rules` (the process-wide
+  rules every `mask_*` function applies) and explicit-rules variants
+  `mask_json_value_with`, `mask_text_with`, `mask_payload_with`,
+  `mask_bytes_with`, `mask_header_value_with`, `mask_record_with`.
+  `mask_text` now also applies the installed pattern rules.
+- `ferrika_governance::policy::install_mask_rules` and `mask_rules_of`;
+  `parse_payload` and `verify_with` check the rules and accept format 3.
+  The MCP server installs the rules when it starts serving.
+
+### Numeric field series (library)
+
+Additive library API (the CLI's behaviour is unchanged):
+
+- `ferrika_ops::field_series`: `bucketize` puts `SeriesPoint`s (a timestamp
+  and a value) on a fixed grid of time buckets (start, width, count, so it
+  can line up with a front end's own timeline) and summarises each bucket
+  with an `Agg`: `Count`, `Min`, `Max`, `Avg`, `Sum` or `P95` (nearest rank,
+  `ceil(0.95 × n)`). Points outside the grid and non-finite values are
+  ignored; the input need not be sorted. `numeric_histogram` counts values
+  in equal-width bins; `numeric_value` reads a number from a JSON number or
+  a numeric string.
+
 ### Import connection profiles from other Kafka tools
 
 Command line:

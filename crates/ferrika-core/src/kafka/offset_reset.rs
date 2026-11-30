@@ -6,6 +6,7 @@ use crate::error::{KafkaError, KafkaResult};
 use crate::kafka::admin::KafkaAdminClient;
 use crate::kafka::config::KafkaClientConfig;
 use crate::kafka::consumer::{KafkaConsumerClient, Lookup};
+use crate::model::cluster::GroupType;
 
 /// Supported strategy for resetting consumer group offsets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,7 @@ pub async fn prepare_offset_reset(
     // like the rest of the client: a fixed wait would outlast a profile that
     // asks for less and cut short one that allows more.
     let admin = KafkaAdminClient::new(config)?;
+    check_resettable_group(config, &admin, group_id)?;
     let topic_metadata = admin.describe_topic(topic, None)?;
 
     let mut consumer_cfg = config.clone();
@@ -227,6 +229,76 @@ pub fn check_group_idle(group_id: &str, state: Option<(&str, usize)>) -> KafkaRe
     }
 }
 
+/// Refuses a reset that the type of `group_id` rules out, reading the type
+/// from the group's coordinator (ListGroups v5). When the type cannot be
+/// read (a broker before Kafka 3.8, a security setting the native client does
+/// not support, a broker that does not answer), librdkafka's DescribeGroups
+/// view decides: it shows consumer-protocol and share groups as `Dead`, so a
+/// listed `Dead` group is refused rather than taken for an idle one.
+pub fn check_resettable_group(
+    config: &KafkaClientConfig,
+    admin: &KafkaAdminClient,
+    group_id: &str,
+) -> KafkaResult<()> {
+    let group_type = crate::kafka::wire::group_type(config, group_id).map_err(|e| e.to_string());
+    let classic_state = match &group_type {
+        Ok(_) => None,
+        Err(e) => {
+            tracing::debug!(group = group_id, %e, "Group type unknown");
+            admin
+                .list_classic_group_listings(None)?
+                .into_iter()
+                .find(|g| g.name == group_id)
+                .map(|g| g.state)
+        }
+    };
+    check_group_type_for_reset(group_id, group_type, classic_state.as_deref())
+}
+
+/// Whether an offset reset may go on, judged by the group type:
+/// `group_type` is the type the coordinator reports (`Ok(None)` for a group
+/// it does not know) or why it could not be read; `classic_state` is the
+/// state DescribeGroups reports for a listed group, read only when the type
+/// is unknown.
+pub fn check_group_type_for_reset(
+    group_id: &str,
+    group_type: Result<Option<GroupType>, String>,
+    classic_state: Option<&str>,
+) -> KafkaResult<()> {
+    match group_type {
+        Ok(kind) => {
+            check_not_share_group(group_id, kind)?;
+            if kind == Some(GroupType::Unknown) {
+                return Err(KafkaError::Offset(format!(
+                    "'{group_id}' is a group of a type this version of Ferrika does not know;                      its offsets are not reset. No offsets were changed."
+                )));
+            }
+            Ok(())
+        }
+        Err(reason) if classic_state.is_some_and(|s| s.eq_ignore_ascii_case("dead")) => {
+            Err(KafkaError::Offset(format!(
+                "cannot tell whether '{group_id}' is idle: its group type could not be read                  ({reason}), and DescribeGroups reports it as Dead, which is how Kafka 4 shows                  consumer-protocol and share groups. No offsets were changed."
+            )))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// Refuses an offset reset of a share group (KIP-932): share groups have no
+/// committed offsets, so committing some would neither move the group nor
+/// fail cleanly. Their start offsets are moved with AlterShareGroupOffsets
+/// (`kafka-share-groups.sh --reset-offsets`), which Ferrika does not send.
+pub fn check_not_share_group(group_id: &str, group_type: Option<GroupType>) -> KafkaResult<()> {
+    if group_type == Some(GroupType::Share) {
+        return Err(KafkaError::Offset(format!(
+            "'{group_id}' is a share group (KIP-932). Share groups have no committed offsets \
+             to reset; move their start offsets with `kafka-share-groups.sh --reset-offsets` \
+             while the group is empty. No offsets were changed."
+        )));
+    }
+    Ok(())
+}
+
 /// The broker-reported state and member count of `group_id`, `None` when
 /// the broker does not know the group.
 pub fn group_state(
@@ -294,6 +366,43 @@ mod tests {
         ));
         let why = time_target(Some(&failed), 100).unwrap_err();
         assert!(why.contains("NotLeaderForPartition"), "{why}");
+    }
+
+    #[test]
+    fn reset_fails_closed_when_the_group_type_is_unknown() {
+        let ok = |kind, state| check_group_type_for_reset("g", kind, state).is_ok();
+        // Type known.
+        assert!(ok(Ok(Some(GroupType::Classic)), None));
+        assert!(ok(Ok(Some(GroupType::Consumer)), None));
+        assert!(ok(Ok(None), None));
+        assert!(!ok(Ok(Some(GroupType::Share)), None));
+        assert!(!ok(Ok(Some(GroupType::Unknown)), None));
+        // Type unknown: a group DescribeGroups calls Dead may be a live
+        // consumer-protocol or share group.
+        let err = check_group_type_for_reset("g", Err("timed out".into()), Some("Dead"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("timed out") && err.contains("No offsets"),
+            "{err}"
+        );
+        // Classic groups DescribeGroups can see, and unknown groups, go on
+        // to the usual checks.
+        assert!(ok(Err("old broker".into()), Some("Empty")));
+        assert!(ok(Err("old broker".into()), Some("Stable")));
+        assert!(ok(Err("old broker".into()), None));
+    }
+
+    #[test]
+    fn share_groups_are_not_reset() {
+        let err = check_not_share_group("jobs", Some(GroupType::Share))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("share group"), "{err}");
+        assert!(err.contains("No offsets were changed"), "{err}");
+        for kind in [None, Some(GroupType::Classic), Some(GroupType::Consumer)] {
+            assert!(check_not_share_group("g", kind).is_ok());
+        }
     }
 
     #[test]

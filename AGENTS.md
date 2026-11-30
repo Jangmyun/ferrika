@@ -33,7 +33,7 @@ topics, so never point it at a real cluster):
 
 ```bash
 docker run -d --name ferrika-kafka-test -p 9092:9092 apache/kafka:3.9.0
-python3 tools/e2e/smoke.py            # 35 checks against target/release/ferrika
+python3 tools/e2e/smoke.py            # 52 checks against target/release/ferrika
 ```
 
 ## Crates and dependency direction

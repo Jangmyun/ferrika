@@ -14,6 +14,11 @@ pub const POLICY_FORMAT_V1: u32 = 1;
 /// (see [`PolicyPayload::uses_v2`]). `sign` writes format 1 when none is
 /// used, so binaries that only read format 1 keep accepting those policies.
 pub const POLICY_FORMAT_V2: u32 = 2;
+/// Adds `rules.mask_rules` (see [`PolicyPayload::uses_v3`]). `sign` writes
+/// format 3 only when it is used, so format 1 and 2 policies stay byte for
+/// byte what older builds read; those builds refuse format 3 and fall back
+/// to the strictest mode.
+pub const POLICY_FORMAT_V3: u32 = 3;
 
 /// `company.policy` as stored on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,9 +75,17 @@ impl PolicyPayload {
             || !self.rules.copy_down.is_allow()
     }
 
+    /// Whether the payload uses a field that needs format 3: custom
+    /// masking rules.
+    pub fn uses_v3(&self) -> bool {
+        !self.rules.mask_rules.is_empty()
+    }
+
     /// The `format` a signed file with this payload carries.
     pub fn format(&self) -> u32 {
-        if self.uses_v2() {
+        if self.uses_v3() {
+            POLICY_FORMAT_V3
+        } else if self.uses_v2() {
             POLICY_FORMAT_V2
         } else {
             POLICY_FORMAT_V1
@@ -173,6 +186,88 @@ pub struct PolicyRules {
     /// (or to a cluster without an environment) needs. Left out when `allow`.
     #[serde(default, skip_serializing_if = "CopyDownRule::is_allow")]
     pub copy_down: CopyDownRule,
+    /// Policy pack v3: the company's own masking rules, applied before the
+    /// built-in PII detection wherever Ferrika masks a record. Left out of
+    /// the payload when empty, so v1 and v2 policies serialize unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_rules: Vec<MaskRuleSpec>,
+}
+
+/// One custom masking rule of `rules.mask_rules` (policy pack v3).
+///
+/// ```json
+/// { "id": "email-domain", "field": "$.customer.email",
+///   "action": "email_domain_only", "note": "keep the domain for support" }
+/// { "id": "order-ref", "pattern": "ORD-[0-9]{6}", "action": { "keep_last": 2 } }
+/// { "id": "card-header", "field": "header:x-card", "action": { "replace": "[CARD]" } }
+/// ```
+///
+/// `field` names where the rule applies: a JSON path (`$.customer.email`,
+/// `$.items.*.sku`, `**.iban`; arrays are passed through, so `$.items.sku`
+/// is the `sku` of every element of `items`) or a header name
+/// (`header:x-card`, `*` allowed). `pattern` is a regular expression; with
+/// it the action applies to each match inside text values (under `field`
+/// when both are given). At least one of the two is needed. The checks
+/// (unique ids, the path grammar, regex size) are in
+/// `ferrika_core::codec::pii::MaskRules::compile`. Unknown fields are refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaskRuleSpec {
+    /// Short name shown in previews (letters, digits, `-`, `_`, `.`).
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    pub action: MaskAction,
+    /// Free text for the people who read the policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// What a [`MaskRuleSpec`] does with the value (or each pattern match) it
+/// applies to. In the policy file: `"remove"`, `"mask"`,
+/// `"email_domain_only"`, `"keep"`, `{"replace": "TEXT"}` or
+/// `{"keep_last": N}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskAction {
+    /// Drop the field (a header value becomes empty; a pattern match is cut out).
+    Remove,
+    /// Put this text in its place.
+    Replace(String),
+    /// Replace every letter and digit with `*`, keeping separators.
+    Mask,
+    /// Like `mask`, but keep the last N letters and digits.
+    KeepLast(u32),
+    /// `kim@corp.com` → `***@corp.com`; text without `@` is masked.
+    EmailDomainOnly,
+    /// Allowlist: show the value as it is, without the built-in detection.
+    /// Needs `field` and no `pattern`.
+    Keep,
+}
+
+impl MaskAction {
+    /// The name in the policy file.
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::Replace(_) => "replace",
+            Self::Mask => "mask",
+            Self::KeepLast(_) => "keep_last",
+            Self::EmailDomainOnly => "email_domain_only",
+            Self::Keep => "keep",
+        }
+    }
+
+    /// `replace "[CARD]"`, `keep_last 4`, `mask` … for listings.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Replace(with) => format!("replace {with:?}"),
+            Self::KeepLast(n) => format!("keep_last {n}"),
+            other => other.id().to_string(),
+        }
+    }
 }
 
 /// Longest environment name, in characters.
@@ -288,6 +383,9 @@ impl PolicyRules {
             environments: BTreeMap::new(),
             default_environment: None,
             copy_down: CopyDownRule::Allow,
+            // Built-in detection only: an untrusted policy's `keep` rules
+            // must not unmask anything.
+            mask_rules: Vec::new(),
         }
     }
 
@@ -1218,6 +1316,61 @@ mod tests {
             vec!["*.prod.corp".to_string()]
         );
         assert_eq!(brokers.format(), POLICY_FORMAT_V2);
+    }
+
+    #[test]
+    fn mask_rules_need_format_3_and_are_left_out_when_empty() {
+        let v2: PolicyPayload =
+            serde_json::from_str(r#"{"rules":{"read_only_brokers":["*.prod"]}}"#).unwrap();
+        assert!(!v2.uses_v3());
+        assert!(!serde_json::to_string(&v2).unwrap().contains("mask_rules"));
+        let v3: PolicyPayload = serde_json::from_str(
+            r#"{"rules":{"mask_rules":[
+                {"id":"a","field":"$.customer.email","action":"email_domain_only"},
+                {"id":"b","pattern":"ORD-[0-9]+","action":{"keep_last":2},"note":"orders"},
+                {"id":"c","field":"header:x-card","action":{"replace":"[CARD]"}},
+                {"id":"d","field":"$.ok","action":"keep"},
+                {"id":"e","field":"$.x","action":"remove"},
+                {"id":"f","field":"$.y","action":"mask"}
+            ]}}"#,
+        )
+        .unwrap();
+        assert!(v3.uses_v3());
+        assert_eq!(v3.format(), POLICY_FORMAT_V3);
+        let actions: Vec<MaskAction> = v3
+            .rules
+            .mask_rules
+            .iter()
+            .map(|r| r.action.clone())
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                MaskAction::EmailDomainOnly,
+                MaskAction::KeepLast(2),
+                MaskAction::Replace("[CARD]".into()),
+                MaskAction::Keep,
+                MaskAction::Remove,
+                MaskAction::Mask,
+            ]
+        );
+        assert_eq!(v3.rules.mask_rules[1].note.as_deref(), Some("orders"));
+        assert_eq!(MaskAction::KeepLast(4).describe(), "keep_last 4");
+        assert_eq!(MaskAction::Replace("x".into()).describe(), r#"replace "x""#);
+        // Round trip.
+        let text = serde_json::to_string(&v3).unwrap();
+        assert_eq!(serde_json::from_str::<PolicyPayload>(&text).unwrap(), v3);
+        assert!(text.contains(r#""action":{"keep_last":2}"#), "{text}");
+        assert!(text.contains(r#""action":"keep""#), "{text}");
+        // Unknown fields and actions are refused.
+        for bad in [
+            r#"{"mask_rules":[{"id":"a","field":"$.x","action":"mask","scope":"t"}]}"#,
+            r#"{"mask_rules":[{"id":"a","field":"$.x","action":"hash"}]}"#,
+            r#"{"mask_rules":[{"id":"a","field":"$.x"}]}"#,
+        ] {
+            assert!(serde_json::from_str::<PolicyRules>(bad).is_err(), "{bad}");
+        }
+        assert!(PolicyRules::strictest().mask_rules.is_empty());
     }
 
     #[test]
