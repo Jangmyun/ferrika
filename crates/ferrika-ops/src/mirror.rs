@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use ferrika_core::error::{KafkaError, KafkaResult};
 use ferrika_core::kafka::config::{AutoOffsetReset, KafkaClientConfig};
-use ferrika_core::kafka::consumer::{CommitMode, StartOffset};
+use ferrika_core::kafka::consumer::{CommitMode, StartOffset, TimestampStop};
 use ferrika_core::kafka::consumer::{ConsumedMessage, KafkaConsumerClient};
 use ferrika_core::kafka::filter::MessageFilter;
 use ferrika_core::kafka::producer::{
@@ -51,6 +51,12 @@ pub struct MirrorConfig {
     /// Stop once every partition is read up to the end it had when the
     /// pipeline started, instead of waiting for new records
     pub until_end: bool,
+    /// Copy records up to this epoch millisecond: each partition stops at
+    /// its first record after it (that record and the rest of the partition
+    /// are not copied, nor committed with a group), and the pipeline ends
+    /// once every partition has stopped. When it is already past at the
+    /// start, a partition also stops at the end it had then.
+    pub to_timestamp: Option<i64>,
 }
 
 impl MirrorConfig {
@@ -67,7 +73,14 @@ impl MirrorConfig {
             filter: MessageFilter::new(),
             from_timestamp: None,
             until_end: false,
+            to_timestamp: None,
         }
+    }
+
+    /// Sets the end timestamp (epoch milliseconds).
+    pub fn with_to_timestamp(mut self, to_timestamp: Option<i64>) -> Self {
+        self.to_timestamp = to_timestamp;
+        self
     }
 
     /// Sets the start timestamp (epoch milliseconds).
@@ -414,7 +427,9 @@ where
 /// the record's copy was acknowledged (or the record was skipped), so the
 /// copy is at least once across restarts. With [`MirrorConfig::until_end`]
 /// the pipeline stops once each partition is read to the end it had at the
-/// start; records past that end are left for a later run.
+/// start; records past that end are left for a later run. With
+/// [`MirrorConfig::to_timestamp`] each partition stops at its first record
+/// after that time, and those records are left for a later run too.
 pub async fn run_copy_pipeline<T, F>(
     src_config: &KafkaClientConfig,
     destination: CopyDestination<'_>,
@@ -452,7 +467,14 @@ where
         // the end; storing them on receipt would commit records in flight.
         consumer_cfg = consumer_cfg.with_property("enable.auto.offset.store", "false");
     }
-    if mirror_config.until_end {
+    // An end time already past bounds the run by the partitions' current
+    // ends too: a partition with no later record would otherwise be waited
+    // on forever.
+    let stop_at_ends = mirror_config.until_end
+        || mirror_config
+            .to_timestamp
+            .is_some_and(|to| to < jiff::Timestamp::now().as_millisecond());
+    if stop_at_ends {
         // A partition that ends in transaction markers never delivers its
         // last offset; the end-of-partition notice finishes it instead.
         consumer_cfg = consumer_cfg.with_property("enable.partition.eof", "true");
@@ -465,7 +487,8 @@ where
     // The partitions read, when the start or the end needs them listed.
     let needs_partitions = mirror_config.partition.is_some()
         || mirror_config.from_timestamp.is_some()
-        || mirror_config.until_end;
+        || mirror_config.to_timestamp.is_some()
+        || stop_at_ends;
     let partitions: Vec<i32> = if needs_partitions {
         let existing = consumer.topic_partitions(topic, None)?;
         match mirror_config.partition {
@@ -503,9 +526,9 @@ where
         None => None,
     };
 
-    // With `until_end`, the offset each unfinished partition stops before.
+    // With `stop_at_ends`, the offset each unfinished partition stops before.
     let mut ends: HashMap<i32, i64> = HashMap::new();
-    if mirror_config.until_end {
+    if stop_at_ends {
         let marks = consumer.fetch_watermarks_batch_async(&keys, None).await?;
         for &p in &partitions {
             let Some(&(low, high)) = marks.get(&(topic.to_string(), p)) else {
@@ -546,6 +569,11 @@ where
         }
     }
 
+    let mut bounds = CopyBounds {
+        ends: stop_at_ends.then_some(ends),
+        time: TimestampStop::new(mirror_config.to_timestamp, &partitions),
+    };
+
     let mut stats = MirrorStats::new();
     let interval = mirror_config
         .rate_limit
@@ -580,7 +608,7 @@ where
             stats.stopped_on_failures = true;
             break;
         }
-        if mirror_config.until_end && ends.is_empty() {
+        if bounds.done() {
             break;
         }
 
@@ -601,9 +629,10 @@ where
                 stats.record_outcome(outcome);
             }
             MirrorStep::Received(Ok(msg)) => {
-                if mirror_config.until_end && !within_end(&mut ends, msg.partition, msg.offset) {
-                    // Past the end captured at the start: left for a later
-                    // run (with a group its offset is not stored).
+                if !bounds.admit(msg.partition, msg.offset, msg.timestamp_ms) {
+                    // Past the end captured at the start or past the end
+                    // time: left for a later run (with a group its offset
+                    // is not stored).
                     continue;
                 }
                 stats.record_read();
@@ -651,7 +680,7 @@ where
             }
             MirrorStep::Received(Err(KafkaError::Driver(e))) if e.partition_eof().is_some() => {
                 if let Some(partition) = e.partition_eof() {
-                    ends.remove(&partition);
+                    bounds.reached_end(partition);
                 }
             }
             MirrorStep::Received(Err(e)) => {
@@ -681,6 +710,48 @@ where
     stats.update_rates();
     progress_callback(&stats);
     Ok(stats)
+}
+
+/// Where a bounded copy stops reading each partition.
+struct CopyBounds {
+    /// The end each unfinished partition had at the start (by partition),
+    /// when the run stops there.
+    ends: Option<HashMap<i32, i64>>,
+    /// The end time ([`MirrorConfig::to_timestamp`]).
+    time: TimestampStop,
+}
+
+impl CopyBounds {
+    /// Whether to copy the record at `offset` of `partition`. A record past
+    /// its partition's end or past the end time is not copied, and finishes
+    /// the partition.
+    fn admit(&mut self, partition: i32, offset: i64, timestamp_ms: Option<i64>) -> bool {
+        if let Some(ends) = &mut self.ends {
+            if !within_end(ends, partition, offset) {
+                return false;
+            }
+        }
+        if !self.time.admit(partition, timestamp_ms) {
+            if let Some(ends) = &mut self.ends {
+                ends.remove(&partition);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// The end-of-partition notice: a partition read to its captured end
+    /// is finished.
+    fn reached_end(&mut self, partition: i32) {
+        if let Some(ends) = &mut self.ends {
+            ends.remove(&partition);
+        }
+    }
+
+    /// Whether every partition is finished.
+    fn done(&self) -> bool {
+        self.ends.as_ref().is_some_and(HashMap::is_empty) || self.time.all_done()
+    }
 }
 
 /// For a run bounded by the ends captured at its start (`ends`, by
@@ -1167,12 +1238,66 @@ mod tests {
     fn mirror_config_bounds_default_off() {
         let config = MirrorConfig::new("a", "b");
         assert_eq!(config.from_timestamp, None);
+        assert_eq!(config.to_timestamp, None);
         assert!(!config.until_end);
         let config = config
             .with_from_timestamp(Some(1_700_000_000_000))
+            .with_to_timestamp(Some(1_700_000_100_000))
             .with_until_end(true);
         assert_eq!(config.from_timestamp, Some(1_700_000_000_000));
+        assert_eq!(config.to_timestamp, Some(1_700_000_100_000));
         assert!(config.until_end);
+    }
+
+    #[test]
+    fn end_time_stops_each_partition_at_its_first_later_record() {
+        let mut bounds = CopyBounds {
+            ends: None,
+            time: TimestampStop::new(Some(100), &[0, 1]),
+        };
+        assert!(bounds.admit(0, 0, Some(50)));
+        assert!(bounds.admit(0, 1, Some(100)), "the bound itself is kept");
+        assert!(!bounds.admit(0, 2, Some(101)), "past the bound");
+        // Partition 0 is finished: even an earlier timestamp is not copied.
+        assert!(!bounds.admit(0, 3, Some(10)));
+        assert!(!bounds.done(), "partition 1 is still open");
+        // A record without a timestamp does not end its partition.
+        assert!(bounds.admit(1, 0, None));
+        assert!(!bounds.admit(1, 1, Some(200)));
+        assert!(bounds.done());
+
+        // No end time: nothing stops.
+        let mut open = CopyBounds {
+            ends: None,
+            time: TimestampStop::new(None, &[0]),
+        };
+        assert!(open.admit(0, 0, Some(i64::MAX)));
+        assert!(!open.done());
+    }
+
+    #[test]
+    fn end_time_and_captured_ends_finish_partitions_together() {
+        // Partition 0 ends at offset 3 and partition 1 at 2; partition 2
+        // was empty at the start (not tracked).
+        let mut bounds = CopyBounds {
+            ends: Some(HashMap::from([(0, 3), (1, 2)])),
+            time: TimestampStop::new(Some(100), &[0, 1, 2]),
+        };
+        assert!(bounds.admit(0, 0, Some(10)));
+        // A record past the end time finishes partition 0 before its end.
+        assert!(!bounds.admit(0, 1, Some(500)));
+        assert!(!bounds.done());
+        // Partition 1 reaches its captured end with records in time.
+        assert!(bounds.admit(1, 0, Some(20)));
+        assert!(bounds.admit(1, 1, Some(30)));
+        assert!(bounds.done(), "every tracked partition is finished");
+
+        let mut bounds = CopyBounds {
+            ends: Some(HashMap::from([(0, 5)])),
+            time: TimestampStop::new(Some(100), &[0]),
+        };
+        bounds.reached_end(0);
+        assert!(bounds.done(), "the end-of-partition notice finishes it");
     }
 
     /// Collects audit entries.

@@ -1754,6 +1754,7 @@ mod tests {
 
     fn group(id: &str, members: usize, topics: &[&str]) -> ConsumerGroupSummary {
         ConsumerGroupSummary {
+            group_type: Default::default(),
             group_id: id.into(),
             state: if members == 0 {
                 ConsumerState::Empty

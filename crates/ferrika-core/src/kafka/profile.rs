@@ -44,9 +44,24 @@ pub struct ClusterProfile {
     /// File path to client SSL private key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssl_key_location: Option<String>,
-    /// SSL private key passphrase.
+    /// SSL private key passphrase: of the PEM key file, or of the private
+    /// key entry in a JKS keystore when it differs from the keystore password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssl_key_password: Option<String>,
+    /// Java truststore (JKS or PKCS#12) with the brokers' CA certificates,
+    /// in place of `ssl_ca_location`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_truststore_location: Option<String>,
+    /// Truststore password (kept in the OS credential store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_truststore_password: Option<String>,
+    /// Java keystore (JKS or PKCS#12) with the client certificate and key,
+    /// in place of `ssl_certificate_location` and `ssl_key_location`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_keystore_location: Option<String>,
+    /// Keystore password (kept in the OS credential store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_keystore_password: Option<String>,
     /// Request timeout in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_timeout_ms: Option<u64>,
@@ -108,6 +123,11 @@ pub struct ClusterProfile {
     /// (`consistent_random`). `murmur2_random` matches the Java client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partitioner: Option<Partitioner>,
+    /// Protobuf decoding without a Schema Registry: local `.proto` files and
+    /// descriptor sets, and which topics' keys and values are which message
+    /// type (`consume -D`, MCP `peek_messages`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protobuf: Option<crate::codec::proto_local::ProtobufDecoding>,
 }
 
 impl ClusterProfile {
@@ -125,6 +145,10 @@ impl ClusterProfile {
             ssl_certificate_location: None,
             ssl_key_location: None,
             ssl_key_password: None,
+            ssl_truststore_location: None,
+            ssl_truststore_password: None,
+            ssl_keystore_location: None,
+            ssl_keystore_password: None,
             request_timeout_ms: None,
             read_only: false,
             schema_registry_url: None,
@@ -143,6 +167,7 @@ impl ClusterProfile {
             aws_region: None,
             aws_profile: None,
             partitioner: None,
+            protobuf: None,
         }
     }
 
@@ -181,6 +206,10 @@ impl ClusterProfile {
         config.ssl_certificate_location = self.ssl_certificate_location.clone();
         config.ssl_key_location = self.ssl_key_location.clone();
         config.ssl_key_password = self.ssl_key_password.clone();
+        config.ssl_truststore_location = self.ssl_truststore_location.clone();
+        config.ssl_truststore_password = self.ssl_truststore_password.clone();
+        config.ssl_keystore_location = self.ssl_keystore_location.clone();
+        config.ssl_keystore_password = self.ssl_keystore_password.clone();
         config.read_only = self.read_only;
         config.schema_registry_url = self.schema_registry_url.clone();
         config.connect_url = self.connect_url.clone();
@@ -218,6 +247,10 @@ impl ClusterProfile {
             ssl_certificate_location: config.ssl_certificate_location.clone(),
             ssl_key_location: config.ssl_key_location.clone(),
             ssl_key_password: config.ssl_key_password.clone(),
+            ssl_truststore_location: config.ssl_truststore_location.clone(),
+            ssl_truststore_password: config.ssl_truststore_password.clone(),
+            ssl_keystore_location: config.ssl_keystore_location.clone(),
+            ssl_keystore_password: config.ssl_keystore_password.clone(),
             request_timeout_ms: Some(config.request_timeout.as_millis() as u64),
             read_only: config.read_only,
             schema_registry_url: config.schema_registry_url.clone(),
@@ -237,6 +270,8 @@ impl ClusterProfile {
             aws_region: config.oauth.aws_region.clone(),
             aws_profile: config.oauth.aws_profile.clone(),
             partitioner: config.partitioner,
+            // Decoding settings are not part of the client config.
+            protobuf: None,
         }
     }
 
@@ -268,9 +303,11 @@ pub struct ProfileStore {
 
 /// Fields kept in the OS credential store. URL fields go there only when
 /// they carry a password (`https://KEY:SECRET@host`).
-const SECRET_FIELDS: [&str; 6] = [
+const SECRET_FIELDS: [&str; 8] = [
     "sasl_password",
     "ssl_key_password",
+    "ssl_truststore_password",
+    "ssl_keystore_password",
     "schema_registry_url",
     "connect_url",
     "oauth_client_secret",
@@ -281,6 +318,8 @@ fn secret_field<'a>(profile: &'a mut ClusterProfile, field: &str) -> &'a mut Opt
     match field {
         "sasl_password" => &mut profile.sasl_password,
         "ssl_key_password" => &mut profile.ssl_key_password,
+        "ssl_truststore_password" => &mut profile.ssl_truststore_password,
+        "ssl_keystore_password" => &mut profile.ssl_keystore_password,
         "schema_registry_url" => &mut profile.schema_registry_url,
         "oauth_client_secret" => &mut profile.oauth_client_secret,
         "ksql_url" => &mut profile.ksql_url,
@@ -890,6 +929,16 @@ impl std::fmt::Debug for ClusterProfile {
             .field("ssl_certificate_location", &self.ssl_certificate_location)
             .field("ssl_key_location", &self.ssl_key_location)
             .field("ssl_key_password", &redact(&self.ssl_key_password))
+            .field("ssl_truststore_location", &self.ssl_truststore_location)
+            .field(
+                "ssl_truststore_password",
+                &redact(&self.ssl_truststore_password),
+            )
+            .field("ssl_keystore_location", &self.ssl_keystore_location)
+            .field(
+                "ssl_keystore_password",
+                &redact(&self.ssl_keystore_password),
+            )
             .field("request_timeout_ms", &self.request_timeout_ms)
             .field("read_only", &self.read_only)
             .field("schema_registry_url", &mask(&self.schema_registry_url))
@@ -908,6 +957,7 @@ impl std::fmt::Debug for ClusterProfile {
             .field("aws_region", &self.aws_region)
             .field("aws_profile", &self.aws_profile)
             .field("partitioner", &self.partitioner)
+            .field("protobuf", &self.protobuf)
             .finish()
     }
 }
@@ -1062,12 +1112,41 @@ impl ClusterProfile {
         profile.ssl_certificate_location = get("ssl.certificate.location").map(str::to_string);
         profile.ssl_key_location = get("ssl.key.location").map(str::to_string);
         profile.ssl_key_password = get("ssl.key.password").map(str::to_string);
-        for jks in ["ssl.truststore.location", "ssl.keystore.location"] {
-            if get(jks).is_some() {
+        // Java client stores (librdkafka's PKCS#12 keystore uses the same
+        // keys): JKS or PKCS#12 files are read as they are; PEM content
+        // inline in the properties is not taken over.
+        for (role, location, password) in [
+            (
+                "truststore",
+                &mut profile.ssl_truststore_location,
+                &mut profile.ssl_truststore_password,
+            ),
+            (
+                "keystore",
+                &mut profile.ssl_keystore_location,
+                &mut profile.ssl_keystore_password,
+            ),
+        ] {
+            let kind = get(&format!("ssl.{role}.type")).unwrap_or("JKS");
+            if kind.eq_ignore_ascii_case("PEM") {
                 notes.push(format!(
-                    "{jks} is a Java keystore; export it to PEM and set ssl_ca_location / \
-                     ssl_certificate_location instead"
+                    "ssl.{role}.type=PEM is not taken over; save the PEM to a file and set \
+                     ssl_ca_location / ssl_certificate_location / ssl_key_location"
                 ));
+                continue;
+            }
+            if !["JKS", "PKCS12"]
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(kind))
+            {
+                notes.push(format!(
+                    "ssl.{role}.type={kind} is not supported (JKS and PKCS12 are)"
+                ));
+                continue;
+            }
+            *location = get(&format!("ssl.{role}.location")).map(str::to_string);
+            if location.is_some() {
+                *password = get(&format!("ssl.{role}.password")).map(str::to_string);
             }
         }
         if let Some(ms) = get("request.timeout.ms").and_then(|v| v.parse().ok()) {
@@ -1172,6 +1251,82 @@ mod tests {
             store.profiles["dev"].sasl_password.as_deref(),
             Some("new-password")
         );
+    }
+
+    #[test]
+    fn java_store_settings_roundtrip_and_count_as_secrets() {
+        let mut p = ClusterProfile::new("jks", "b:9093");
+        p.security_protocol = SecurityProtocol::Ssl;
+        p.ssl_truststore_location = Some("/etc/kafka/truststore.jks".into());
+        p.ssl_truststore_password = Some("hunter2-trust".into());
+        p.ssl_keystore_location = Some("/etc/kafka/keystore.p12".into());
+        p.ssl_keystore_password = Some("hunter2-store".into());
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("truststore.jks"), "{shown}");
+        let config = p.to_kafka_config();
+        assert_eq!(
+            config.ssl_truststore_password.as_deref(),
+            Some("hunter2-trust")
+        );
+        assert_eq!(
+            config.ssl_keystore_location.as_deref(),
+            Some("/etc/kafka/keystore.p12")
+        );
+        let back = ClusterProfile::from_kafka_config("jks", &config);
+        assert_eq!(back.ssl_truststore_location, p.ssl_truststore_location);
+        assert_eq!(back.ssl_keystore_password, p.ssl_keystore_password);
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<ClusterProfile>(&json).unwrap(), p);
+        // Unset store settings are not written.
+        let json = serde_json::to_string(&ClusterProfile::new("x", "b:1")).unwrap();
+        assert!(!json.contains("store"), "{json}");
+
+        // The passwords are secret fields: the OS credential store keeps them.
+        let mut store = ProfileStore::default();
+        p.ssl_keystore_password = None;
+        store.add(p.clone(), false);
+        assert_eq!(store.plaintext_secret_profiles(), vec!["jks".to_string()]);
+        p.ssl_truststore_password = None;
+        p.ssl_keystore_password = Some("x".into());
+        store.add(p, false);
+        assert_eq!(store.plaintext_secret_profiles(), vec!["jks".to_string()]);
+    }
+
+    #[test]
+    fn imports_java_keystore_properties() {
+        let java = "bootstrap.servers=b:9093\nsecurity.protocol=SSL\n\
+                    ssl.truststore.location=/etc/kafka/client.truststore.jks\n\
+                    ssl.truststore.password=trust-pw\n\
+                    ssl.keystore.type=PKCS12\n\
+                    ssl.keystore.location=/etc/kafka/client.keystore.p12\n\
+                    ssl.keystore.password=store-pw\nssl.key.password=key-pw\n";
+        let (p, notes) = ClusterProfile::from_properties("j", java).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            p.ssl_truststore_location.as_deref(),
+            Some("/etc/kafka/client.truststore.jks")
+        );
+        assert_eq!(p.ssl_truststore_password.as_deref(), Some("trust-pw"));
+        assert_eq!(
+            p.ssl_keystore_location.as_deref(),
+            Some("/etc/kafka/client.keystore.p12")
+        );
+        assert_eq!(p.ssl_keystore_password.as_deref(), Some("store-pw"));
+        assert_eq!(p.ssl_key_password.as_deref(), Some("key-pw"));
+        assert_eq!(p.ssl_ca_location, None);
+
+        let pem = "bootstrap.servers=b:9093\nssl.truststore.type=PEM\n\
+                   ssl.truststore.certificates=-----BEGIN...\n\
+                   ssl.keystore.type=BCFKS\nssl.keystore.location=/k.bcfks\n";
+        let (p, notes) = ClusterProfile::from_properties("p", pem).unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].contains("PEM") && notes[1].contains("BCFKS"),
+            "{notes:?}"
+        );
+        assert_eq!(p.ssl_truststore_location, None);
+        assert_eq!(p.ssl_keystore_location, None);
     }
 
     #[test]
@@ -1324,7 +1479,12 @@ ssl.truststore.location=/etc/truststore.jks
             p.schema_registry_url.as_deref(),
             Some("https://SR:p%40s%2Fs@psrc-1.confluent.cloud")
         );
-        assert_eq!(notes.len(), 1);
+        // The truststore is taken over, not just noted.
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(
+            p.ssl_truststore_location.as_deref(),
+            Some("/etc/truststore.jks")
+        );
         assert!(ClusterProfile::from_properties("x", "security.protocol=SSL").is_err());
         let props = parse_properties("a\\:b=c\\\\\nd=x\\u0041\\=");
         assert_eq!(props.get("a:b").map(String::as_str), Some("c\\"));
@@ -1493,5 +1653,32 @@ ssl.truststore.location=/etc/truststore.jks
 
         // Cleanup
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn protobuf_section_round_trips_and_is_optional() {
+        use crate::codec::proto_local::{ProtoTopicRule, ProtobufDecoding, WireHeader};
+        let old: ClusterProfile =
+            serde_json::from_str(r#"{"name":"a","bootstrap_servers":"b:9092"}"#).unwrap();
+        assert_eq!(old.protobuf, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("protobuf"));
+
+        let mut p = ClusterProfile::new("a", "b:9092");
+        p.protobuf = Some(ProtobufDecoding {
+            proto_files: vec!["/protos/shop/v1/order.proto".into()],
+            include_paths: vec!["/protos".into()],
+            descriptor_sets: vec![],
+            topics: vec![ProtoTopicRule {
+                topic: "orders.*".into(),
+                key_type: None,
+                value_type: Some("shop.v1.Order".into()),
+                skip_bytes: 0,
+                wire_header: WireHeader::Confluent,
+            }],
+        });
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(text.contains(r#""wire_header":"confluent""#), "{text}");
+        assert_eq!(serde_json::from_str::<ClusterProfile>(&text).unwrap(), p);
+        assert!(format!("{p:?}").contains("shop.v1.Order"));
     }
 }

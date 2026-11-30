@@ -22,6 +22,7 @@ use jiff::Timestamp;
 use ferrika_core::model::policy::{
     CopyDownRule, Environment, ExpiryRule, ExportRule, MaskingRule, PolicyAction, PolicyPayload,
     PolicyRules, SignedPolicy, UnmaskRule, WatermarkRule, POLICY_FORMAT_V1, POLICY_FORMAT_V2,
+    POLICY_FORMAT_V3,
 };
 
 /// How long before `expires_at` Ferrika starts warning.
@@ -45,7 +46,7 @@ pub enum PolicyError {
     #[error("policy file is not valid JSON: {0}")]
     Format(String),
     #[error(
-        "unsupported policy format {0} (this build reads formats {POLICY_FORMAT_V1} and {POLICY_FORMAT_V2})"
+        "unsupported policy format {0} (this build reads formats {POLICY_FORMAT_V1} to {POLICY_FORMAT_V3}); update Ferrika to use this policy"
     )]
     Version(u32),
     #[error("public key is not a 32-byte Ed25519 key in hex")]
@@ -143,12 +144,15 @@ pub fn parse_payload(payload: &str) -> Result<PolicyPayload, PolicyError> {
     if let Some(reason) = parsed.rules.environment_rules_error() {
         return Err(PolicyError::Rules(reason));
     }
+    ferrika_core::codec::pii::MaskRules::compile(&parsed.rules.mask_rules)
+        .map_err(PolicyError::Rules)?;
     Ok(parsed)
 }
 
 /// Signs `payload` (exact bytes) with a PKCS#8 Ed25519 key.
-/// The file is format 1 unless the payload uses a format 2 field, so
-/// binaries that only read format 1 keep accepting it.
+/// The file is format 1 unless the payload uses a format 2 field (format 2)
+/// or `mask_rules` (format 3), so binaries that only read the older formats
+/// keep accepting it.
 pub fn sign(pkcs8: &[u8], payload: &str) -> Result<SignedPolicy, PolicyError> {
     let format = parse_payload(payload)?.format();
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8).map_err(|_| PolicyError::PrivateKey)?;
@@ -178,7 +182,7 @@ pub fn verify_with(
 ) -> Result<(PolicyPayload, String), PolicyError> {
     let signed: SignedPolicy =
         serde_json::from_str(policy_text).map_err(|e| PolicyError::Format(e.to_string()))?;
-    if signed.format != POLICY_FORMAT_V1 && signed.format != POLICY_FORMAT_V2 {
+    if ![POLICY_FORMAT_V1, POLICY_FORMAT_V2, POLICY_FORMAT_V3].contains(&signed.format) {
         return Err(PolicyError::Version(signed.format));
     }
     let candidates: Vec<&TrustedKey> = keys.iter().filter(|k| k.key_id == signed.key_id).collect();
@@ -219,6 +223,10 @@ pub fn verify_with(
              copy_down) need format 2"
                 .to_string(),
         ));
+    }
+    // Formats 1 and 2 stay what the builds before mask rules read.
+    if signed.format < POLICY_FORMAT_V3 && payload.uses_v3() {
+        return Err(PolicyError::Rules("mask_rules need format 3".to_string()));
     }
     Ok((payload, signed.key_id))
 }
@@ -1289,6 +1297,77 @@ pub fn load_from(dir: &Path) -> EffectivePolicy {
             ..EffectivePolicy::invalid(dir.to_path_buf(), e)
         },
     }
+}
+
+/// The custom masking rules `policy` puts in force now: its `mask_rules`
+/// while it is verified and current (or expired with `on_expiry: warn`);
+/// those without the `keep` rules once it expired with `on_expiry:
+/// strictest` (strictly more masking than the policy itself); none without
+/// a policy or when it cannot be verified (its rules cannot be trusted).
+pub fn mask_rules_of(policy: &EffectivePolicy) -> ferrika_core::codec::pii::MaskRules {
+    let rules = verified_mask_rules(policy);
+    if policy.expiry_state_at(Timestamp::now()) == ExpiryState::ExpiredStrictest {
+        rules.without_keep()
+    } else {
+        rules
+    }
+}
+
+/// The verified policy's rules, `keep` included; none otherwise.
+fn verified_mask_rules(policy: &EffectivePolicy) -> ferrika_core::codec::pii::MaskRules {
+    if !matches!(policy.status, PolicyStatus::Verified { .. }) || policy.rules.mask_rules.is_empty()
+    {
+        return ferrika_core::codec::pii::MaskRules::default();
+    }
+    // `verify` compiled them already; a failure here cannot happen, but
+    // would leave the built-in detection alone in force.
+    ferrika_core::codec::pii::MaskRules::compile(&policy.rules.mask_rules).unwrap_or_else(
+        |reason| {
+            tracing::warn!(%reason, "Company policy mask_rules could not be compiled");
+            ferrika_core::codec::pii::MaskRules::default()
+        },
+    )
+}
+
+/// When `policy`'s `keep` rules stop applying: its `expires_at` when it
+/// expires into the strictest mode.
+fn keep_rules_until(policy: &EffectivePolicy) -> Option<std::time::SystemTime> {
+    match (&policy.status, &policy.expiry) {
+        (PolicyStatus::Verified { .. }, Some(expiry))
+            if expiry.on_expiry == ExpiryRule::Strictest =>
+        {
+            Some(system_time(expiry.at))
+        }
+        _ => None,
+    }
+}
+
+/// `at` as a [`std::time::SystemTime`]; a time before 1970 is the epoch
+/// (long past either way).
+fn system_time(at: Timestamp) -> std::time::SystemTime {
+    let after_epoch = u64::try_from(at.as_second())
+        .ok()
+        .map(|secs| {
+            let nanos = u32::try_from(at.subsec_nanosecond()).unwrap_or(0);
+            std::time::Duration::new(secs, nanos)
+        })
+        .unwrap_or_default();
+    std::time::SystemTime::UNIX_EPOCH
+        .checked_add(after_epoch)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+}
+
+/// Installs `policy`'s custom masking rules for every `mask_*` function of
+/// this process ([`ferrika_core::codec::pii::install_rules_until`]). Front
+/// ends call it once the policy is loaded (the CLI at startup, the MCP
+/// server when it starts serving, the desktop app when it loads the
+/// policy). With `on_expiry: strictest` the `keep` rules stop applying at
+/// `expires_at`, also in a process that is already running.
+pub fn install_mask_rules(policy: &EffectivePolicy) {
+    ferrika_core::codec::pii::install_rules_until(
+        std::sync::Arc::new(verified_mask_rules(policy)),
+        keep_rules_until(policy),
+    );
 }
 
 static CURRENT: OnceLock<EffectivePolicy> = OnceLock::new();
@@ -2987,13 +3066,195 @@ mod tests {
         let v2 = payload_with(r#""on_expiry":"strictest""#);
         assert_eq!(sign(&private, &v2).unwrap().format, 2);
 
-        // Formats other than 1 and 2 are refused.
+        // Formats this build does not know are refused.
         let mut signed = sign(&private, PAYLOAD).unwrap();
-        signed.format = 3;
-        assert!(matches!(
-            verify(&serde_json::to_string(&signed).unwrap(), &public),
-            Err(PolicyError::Version(3))
-        ));
+        signed.format = 4;
+        let err = verify(&serde_json::to_string(&signed).unwrap(), &public).unwrap_err();
+        assert!(matches!(err, PolicyError::Version(4)));
+        assert!(
+            err.to_string()
+                .contains("unsupported policy format 4 (this build reads formats 1 to 3)"),
+            "{err}"
+        );
+    }
+
+    const MASK_RULES: &str = r#""mask_rules":[{"id":"mail","field":"$.customer.email","action":"email_domain_only"},{"id":"ok","field":"$.support","action":"keep"}]"#;
+
+    fn with_mask_rules(payload: &str, rules: &str) -> String {
+        payload.replacen("\"read_only\"", &format!("{rules},\"read_only\""), 1)
+    }
+
+    #[test]
+    fn mask_rules_sign_as_format_3_and_round_trip() {
+        let (private, public) = generate_keypair().unwrap();
+        let payload = with_mask_rules(PAYLOAD, MASK_RULES);
+        let signed = sign(&private, &payload).unwrap();
+        assert_eq!(signed.format, POLICY_FORMAT_V3);
+        assert_eq!(signed.payload, payload);
+        let text = serde_json::to_string(&signed).unwrap();
+        let verified = verify(&text, &public).unwrap();
+        assert_eq!(verified.rules.mask_rules.len(), 2);
+        assert_eq!(verified.rules.mask_rules[0].id, "mail");
+        // Formats 1 and 2 stay byte for byte what they were.
+        let v1 = sign(&private, PAYLOAD).unwrap();
+        assert_eq!(v1.format, POLICY_FORMAT_V1);
+        assert_eq!(v1.payload, PAYLOAD);
+        let v2 = payload_with(r#""expires_at":"2027-01-01T00:00:00Z""#);
+        let signed_v2 = sign(&private, &v2).unwrap();
+        assert_eq!(signed_v2.format, POLICY_FORMAT_V2);
+        assert_eq!(signed_v2.payload, v2);
+        let verified = verify(&serde_json::to_string(&signed_v2).unwrap(), &public).unwrap();
+        let rules = serde_json::to_string(&verified.rules).unwrap();
+        assert!(!rules.contains("mask_rules"), "{rules}");
+        // Format 2 fields together with mask rules: format 3.
+        let both = with_mask_rules(&v2, MASK_RULES);
+        assert_eq!(sign(&private, &both).unwrap().format, POLICY_FORMAT_V3);
+    }
+
+    #[test]
+    fn mask_rules_relabelled_as_an_older_format_are_refused() {
+        let (private, public) = generate_keypair().unwrap();
+        for format in [POLICY_FORMAT_V1, POLICY_FORMAT_V2] {
+            let mut signed = sign(&private, &with_mask_rules(PAYLOAD, MASK_RULES)).unwrap();
+            // The signature covers only the payload.
+            signed.format = format;
+            let err = verify(&serde_json::to_string(&signed).unwrap(), &public).unwrap_err();
+            assert!(
+                err.to_string().contains("mask_rules need format 3"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_without_format_3_refuses_it_fail_closed() {
+        // What a build before mask rules does with a format 3 file: its
+        // format check refuses it, and the policy loads as invalid, so the
+        // strictest mode applies. Simulated with a format this build does
+        // not read either.
+        let dir = temp_dir("future-format");
+        let (private, public) = generate_keypair().unwrap();
+        let mut signed = sign(&private, &with_mask_rules(PAYLOAD, MASK_RULES)).unwrap();
+        signed.format = POLICY_FORMAT_V3 + 1;
+        std::fs::write(dir.join(PUBLIC_KEY_FILE), to_hex(&public)).unwrap();
+        std::fs::write(
+            dir.join(POLICY_FILE),
+            serde_json::to_string(&signed).unwrap(),
+        )
+        .unwrap();
+        let policy = load_from(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(policy.is_invalid());
+        assert_eq!(policy.rules, PolicyRules::strictest());
+        let PolicyStatus::Invalid { reason } = &policy.status else {
+            unreachable!()
+        };
+        assert!(reason.contains("unsupported policy format 4"), "{reason}");
+        assert!(mask_rules_of(&policy).is_empty());
+    }
+
+    #[test]
+    fn bad_mask_rules_are_refused_when_signing_and_verifying() {
+        let (private, public) = generate_keypair().unwrap();
+        for (rules, why) in [
+            (
+                r#"[{"id":"a","field":"$.x","action":"mask"},{"id":"a","field":"$.y","action":"mask"}]"#,
+                "used twice",
+            ),
+            (
+                r#"[{"id":"a","pattern":"(","action":"mask"}]"#,
+                "regular expression",
+            ),
+            (
+                r#"[{"id":"a","field":"customer.email","action":"mask"}]"#,
+                "must start with",
+            ),
+            (
+                r#"[{"id":"a","pattern":"x","action":"keep"}]"#,
+                "needs a `field`",
+            ),
+            (r#"[{"id":"a","action":"mask"}]"#, "needs `field`"),
+        ] {
+            let payload = with_mask_rules(PAYLOAD, &format!("\"mask_rules\":{rules}"));
+            let err = sign(&private, &payload).unwrap_err().to_string();
+            assert!(err.contains(why), "{rules}: {err}");
+            // Signed by a tool that did not check: invalid on verify.
+            let pair = Ed25519KeyPair::from_pkcs8(&private).unwrap();
+            let forged = SignedPolicy {
+                format: POLICY_FORMAT_V3,
+                key_id: key_id(&public),
+                signature: to_hex(pair.sign(payload.as_bytes()).as_ref()),
+                payload,
+            };
+            let err = verify(&serde_json::to_string(&forged).unwrap(), &public).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_installed_rules_follow_the_policy_status_and_expiry() {
+        let policy = load_signed("mask-rules", &with_mask_rules(PAYLOAD, MASK_RULES));
+        assert!(matches!(policy.status, PolicyStatus::Verified { .. }));
+        let rules = mask_rules_of(&policy);
+        assert_eq!(rules.ids().collect::<Vec<_>>(), ["mail", "ok"]);
+        let expired = load_signed(
+            "mask-rules-expired",
+            &with_mask_rules(
+                &payload_with(r#""expires_at":"2020-01-01T00:00:00Z","on_expiry":"strictest""#),
+                MASK_RULES,
+            ),
+        );
+        assert!(expired.is_strictest());
+        // Expired into the strictest mode: the rules without `keep`, so the
+        // fallback never masks less than the policy did.
+        assert_eq!(mask_rules_of(&expired).ids().collect::<Vec<_>>(), ["mail"]);
+        assert!(keep_rules_until(&expired).is_some());
+        // Expired with `warn`: the rules as they are.
+        let warned = load_signed(
+            "mask-rules-warn",
+            &with_mask_rules(
+                &payload_with(r#""expires_at":"2020-01-01T00:00:00Z","on_expiry":"warn""#),
+                MASK_RULES,
+            ),
+        );
+        assert_eq!(
+            mask_rules_of(&warned).ids().collect::<Vec<_>>(),
+            ["mail", "ok"]
+        );
+        assert!(keep_rules_until(&warned).is_none());
+        // Not yet expired: `keep` applies until `expires_at`.
+        let later = load_signed(
+            "mask-rules-later",
+            &with_mask_rules(
+                &payload_with(r#""expires_at":"2999-01-01T00:00:00Z","on_expiry":"strictest""#),
+                MASK_RULES,
+            ),
+        );
+        assert_eq!(
+            mask_rules_of(&later).ids().collect::<Vec<_>>(),
+            ["mail", "ok"]
+        );
+        assert_eq!(
+            keep_rules_until(&later),
+            Some(
+                std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(
+                        "2999-01-01T00:00:00Z"
+                            .parse::<Timestamp>()
+                            .unwrap()
+                            .as_second() as u64
+                    )
+            )
+        );
+        // Invalid (here: tampered after signing): no custom rules at all.
+        let mut tampered = later.clone();
+        tampered.status = PolicyStatus::Invalid {
+            reason: "signature".to_string(),
+        };
+        assert!(mask_rules_of(&tampered).is_empty());
+        assert!(keep_rules_until(&tampered).is_none());
+        let absent = EffectivePolicy::absent(std::path::PathBuf::from("x"));
+        assert!(mask_rules_of(&absent).is_empty());
     }
 
     #[test]

@@ -86,18 +86,81 @@ impl ConsumerState {
             .collect();
         match normalized.as_str() {
             "stable" => ConsumerState::Stable,
-            "rebalancing" | "preparingrebalance" | "completingrebalance" => {
-                ConsumerState::Rebalancing
-            }
+            // Classic groups rebalance; consumer-protocol groups (KIP-848)
+            // assign and reconcile instead.
+            "rebalancing"
+            | "preparingrebalance"
+            | "completingrebalance"
+            | "assigning"
+            | "reconciling" => ConsumerState::Rebalancing,
             "empty" => ConsumerState::Empty,
             _ => ConsumerState::Dead,
         }
     }
 }
 
+/// Which group protocol a group uses, as Kafka 4 reports it (ListGroups v5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupType {
+    /// The classic consumer group protocol (JoinGroup/SyncGroup), and every
+    /// group on a broker that does not report group types.
+    #[default]
+    Classic,
+    /// The consumer group protocol of KIP-848 (`group.protocol=consumer`).
+    Consumer,
+    /// A share group (KIP-932): members share partitions and acknowledge
+    /// records one by one; there are no committed offsets.
+    Share,
+    /// A Kafka Streams group (KIP-1071).
+    Streams,
+    /// A type this version of Ferrika does not know.
+    Unknown,
+}
+
+impl GroupType {
+    /// Parses the `GroupType` of a ListGroups v5 response (`classic`,
+    /// `consumer`, `share`, `streams`), ignoring case.
+    pub fn from_broker(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "classic" => GroupType::Classic,
+            "consumer" => GroupType::Consumer,
+            "share" => GroupType::Share,
+            "streams" => GroupType::Streams,
+            _ => GroupType::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GroupType::Classic => "classic",
+            GroupType::Consumer => "consumer",
+            GroupType::Share => "share",
+            GroupType::Streams => "streams",
+            GroupType::Unknown => "unknown",
+        }
+    }
+
+    /// Whether the group tracks its progress in committed offsets, so lag
+    /// and offset resets apply. Share groups keep a start offset per
+    /// partition instead.
+    pub fn has_committed_offsets(self) -> bool {
+        !matches!(self, GroupType::Share)
+    }
+}
+
+impl std::fmt::Display for GroupType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsumerGroupSummary {
     pub group_id: String,
+    /// The group's protocol; `classic` when the broker does not say.
+    #[serde(default)]
+    pub group_type: GroupType,
     pub state: ConsumerState,
     pub active_members: usize,
     pub target_topics: Vec<String>,
@@ -386,6 +449,7 @@ impl ClusterSnapshot {
 
         let consumers = vec![
             ConsumerGroupSummary {
+                group_type: GroupType::Classic,
                 group_id: "order-processor-v1".into(),
                 state: ConsumerState::Stable,
                 active_members: 3,
@@ -398,6 +462,7 @@ impl ClusterSnapshot {
                 partitions: Vec::new(),
             },
             ConsumerGroupSummary {
+                group_type: GroupType::Classic,
                 group_id: "notification-dispatch-group".into(),
                 state: ConsumerState::Stable,
                 active_members: 6,
@@ -410,6 +475,7 @@ impl ClusterSnapshot {
                 partitions: Vec::new(),
             },
             ConsumerGroupSummary {
+                group_type: GroupType::Classic,
                 group_id: "analytics-etl-pipeline".into(),
                 state: ConsumerState::Rebalancing,
                 active_members: 2,
@@ -422,6 +488,7 @@ impl ClusterSnapshot {
                 partitions: Vec::new(),
             },
             ConsumerGroupSummary {
+                group_type: GroupType::Classic,
                 group_id: "audit-logging-worker".into(),
                 state: ConsumerState::Stable,
                 active_members: 1,
@@ -693,5 +760,28 @@ mod tests {
         assert_eq!(ConsumerState::from_broker_state("Empty"), Empty);
         assert_eq!(ConsumerState::from_broker_state("Dead"), Dead);
         assert_eq!(ConsumerState::from_broker_state("Unknown"), Dead);
+        // KIP-848 consumer groups.
+        assert_eq!(ConsumerState::from_broker_state("Assigning"), Rebalancing);
+        assert_eq!(ConsumerState::from_broker_state("Reconciling"), Rebalancing);
+    }
+
+    #[test]
+    fn group_types_parse_and_round_trip() {
+        assert_eq!(GroupType::from_broker("Classic"), GroupType::Classic);
+        assert_eq!(GroupType::from_broker("consumer"), GroupType::Consumer);
+        assert_eq!(GroupType::from_broker("share"), GroupType::Share);
+        assert_eq!(GroupType::from_broker("streams"), GroupType::Streams);
+        assert_eq!(GroupType::from_broker("future"), GroupType::Unknown);
+        assert!(!GroupType::Share.has_committed_offsets());
+        assert!(GroupType::Consumer.has_committed_offsets());
+        assert_eq!(
+            serde_json::to_value(GroupType::Share).unwrap(),
+            serde_json::json!("share")
+        );
+        // Summaries saved before group types existed read as classic.
+        let mut old = serde_json::to_value(&ClusterSnapshot::demo().consumers[0]).unwrap();
+        old.as_object_mut().unwrap().remove("group_type");
+        let summary: ConsumerGroupSummary = serde_json::from_value(old).unwrap();
+        assert_eq!(summary.group_type, GroupType::Classic);
     }
 }

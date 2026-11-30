@@ -65,6 +65,13 @@ pub(crate) struct TransformArgs {
     #[arg(long, value_name = "MS", conflicts_with_all = ["from_beginning", "group"])]
     pub from_timestamp: Option<i64>,
 
+    /// Copy records up to this epoch millisecond: each partition stops at
+    /// its first record after it, and the run ends once all have stopped
+    /// (when it is already past, a partition also stops at the end it has
+    /// when the run starts). Records after it are not committed with --group
+    #[arg(long, value_name = "MS")]
+    pub to_timestamp: Option<i64>,
+
     /// Stop once every partition is read up to the end it had when the run
     /// started, instead of waiting for new records
     #[arg(long)]
@@ -265,7 +272,54 @@ fn check_args(args: &TransformArgs) -> Result<(), String> {
             OptionsProblem::RateLimitNotPositive => "--rate-limit must be greater than 0",
         }
         .to_string()
-    })
+    })?;
+    match (args.from_timestamp, args.to_timestamp) {
+        (Some(from), Some(to)) if to < from => {
+            Err("--to-timestamp is before --from-timestamp: there is nothing to copy".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a filter expression names `decode_error` or
+/// `decode_error_message` as a record field (not inside a quoted string,
+/// nor as a part of a path such as `$.decode_error`).
+fn mentions_decode_error(expr: &str) -> bool {
+    let mut chars = expr.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            // Skip the quoted text; only the quote and `\` are escaped.
+            while let Some(q) = chars.next() {
+                if q == '\\' {
+                    chars.next();
+                } else if q == c {
+                    break;
+                }
+            }
+            previous = c;
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            let mut word = String::from(c);
+            while let Some(&n) = chars.peek() {
+                if !(n.is_ascii_alphanumeric() || n == '_') {
+                    break;
+                }
+                word.push(n);
+                chars.next();
+            }
+            let field = !matches!(previous, '.' | '$');
+            if field
+                && (word.eq_ignore_ascii_case("decode_error")
+                    || word.eq_ignore_ascii_case("decode_error_message"))
+            {
+                return true;
+            }
+            previous = 'a';
+        } else if !c.is_whitespace() {
+            previous = c;
+        }
+    }
+    false
 }
 
 /// The summary of a run of `args`.
@@ -375,6 +429,18 @@ pub(crate) async fn run(args: TransformArgs, global: &GlobalOpts) -> KafkaResult
     )
     .map_err(KafkaError::config)?;
     let digest = pipeline.digest();
+    if args
+        .steps
+        .0
+        .iter()
+        .any(|(kind, text)| *kind == StepKind::Filter && mentions_decode_error(text))
+    {
+        eprintln!(
+            "{} transform does not report decode failures: decode_error is always false and \
+             decode_error_message always missing here. Use consume -D --where to find poison records.",
+            "warning:".yellow().bold()
+        );
+    }
     let policy = crate::governance::policy::current();
     // A writing run was checked in `main` (`authorize`); a dry run prints
     // records, so it must mask them first just the same.
@@ -438,6 +504,7 @@ pub(crate) async fn run(args: TransformArgs, global: &GlobalOpts) -> KafkaResult
     let config = MirrorConfig::new(&args.src_topic, &args.dst_topic)
         .with_from_beginning(args.from_beginning)
         .with_from_timestamp(args.from_timestamp)
+        .with_to_timestamp(args.to_timestamp)
         .with_until_end(args.until_end)
         .with_partition(args.partition)
         .with_max_messages(limit)
@@ -616,6 +683,7 @@ mod tests {
         assert!(args.steps.0.is_empty());
         assert_eq!(args.max_records, None);
         assert!(!args.from_beginning && !args.until_end);
+        assert_eq!(args.to_timestamp, None);
         // --max-messages is accepted like mirror's.
         assert_eq!(parse(&["--max-messages", "5"]).max_records, Some(5));
     }
@@ -647,6 +715,57 @@ mod tests {
         assert!(check_args(&parse(&["--until-end", "-g", "g"])).is_err());
         assert!(check_args(&parse(&["-r", "0"])).is_err());
         assert!(check_args(&parse(&["-r", "50"])).is_ok());
+    }
+
+    #[test]
+    fn to_timestamp_bounds_the_run_and_follows_the_start() {
+        let args = parse(&["--from-timestamp", "100", "--to-timestamp", "200"]);
+        assert_eq!(args.to_timestamp, Some(200));
+        assert!(check_args(&args).is_ok());
+        assert!(check_args(&parse(&[
+            "--from-timestamp",
+            "100",
+            "--to-timestamp",
+            "100"
+        ]))
+        .is_ok());
+        assert!(
+            check_args(&parse(&["--from-timestamp", "100", "--to-timestamp", "99"]))
+                .is_err_and(|e| e.contains("--to-timestamp is before --from-timestamp"))
+        );
+        // It works with any start, a group included.
+        assert!(check_args(&parse(&["-b", "--to-timestamp", "5"])).is_ok());
+        assert!(check_args(&parse(&["-g", "g", "--execute", "--to-timestamp", "5"])).is_ok());
+        // The audit detail does not change with it.
+        let plain = parse(&["--execute", "-b"]);
+        let bounded = parse(&["--execute", "-b", "--to-timestamp", "5"]);
+        let pipeline = || Pipeline::parse(std::iter::empty()).unwrap();
+        let transform = DecodingTransform::new(pipeline(), "orders-copy");
+        let stats = MirrorStats::new();
+        assert_eq!(
+            run_summary(&plain, &stats, &transform, pipeline().digest()).audit_detail(),
+            run_summary(&bounded, &stats, &transform, pipeline().digest()).audit_detail()
+        );
+    }
+
+    #[test]
+    fn filters_naming_decode_error_are_found() {
+        for (expr, found) in [
+            ("decode_error", true),
+            ("not decode_error", true),
+            ("!DECODE_ERROR", true),
+            ("$.amount > 1 && decode_error_message contains \"x\"", true),
+            ("(decode_error)", true),
+            ("$.decode_error == true", false),
+            ("headers.decode_error exists", false),
+            (r#"$.note == "decode_error""#, false),
+            (r#"key == 'it''s decode_error'"#, false),
+            (r#"$.a == "say \"decode_error\"" "#, false),
+            ("$.decode_errors > 0", false),
+            ("decode_errors", false),
+        ] {
+            assert_eq!(mentions_decode_error(expr), found, "{expr}");
+        }
     }
 
     #[test]

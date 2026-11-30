@@ -300,6 +300,7 @@ pub async fn snapshot(
             topics.sort();
             topics.dedup();
             ConsumerGroupSummary {
+                group_type: g.group_type,
                 state: ConsumerState::from_broker_state(&g.state),
                 active_members: g.members.len(),
                 target_topics: topics,
