@@ -42,6 +42,10 @@ regex = "1.11"
 # Only to measure a compiled pattern's size (the NFA regex builds too), so
 # one filter expression's patterns stay within a total budget.
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "nfa-thompson", "unicode"] }
+# YAML for importing connection profiles from other Kafka tools (kaf,
+# Kafka-King, AKHQ, Kafbat UI). Deserialize only; it has input budgets
+# (depth, aliases) against hostile files.
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 
 # TLS for the native clients: the Schema Registry and Kafka Connect REST
 # clients, OAuth token requests, audit forwarding and the native admin

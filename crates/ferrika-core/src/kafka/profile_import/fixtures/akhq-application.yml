@@ -1,0 +1,50 @@
+micronaut:
+  server:
+    port: 8080
+
+defaults: &secured
+  security.protocol: SASL_SSL
+  sasl.mechanism: SCRAM-SHA-256
+
+akhq:
+  connections:
+    docker-kafka-server:
+      properties:
+        bootstrap.servers: "kafka:29092"
+      schema-registry:
+        url: "http://schema-registry:8085"
+      connect:
+        - name: "connect"
+          url: "http://connect:8083"
+    prod:
+      properties:
+        <<: *secured
+        bootstrap.servers: "b1.prod.example.com:9093,b2.prod.example.com:9093"
+        sasl.jaas.config: org.apache.kafka.common.security.scram.ScramLoginModule required username="akhq" password="${KAFKA_PASSWORD}";
+        ssl.truststore.location: /app/truststore.jks
+        ssl.truststore.password: ${TRUSTSTORE_PASSWORD}
+      schema-registry:
+        url: "https://sr.prod.example.com"
+        type: "confluent"
+        basic-auth-username: sr-user
+        basic-auth-password: ${SR_PASSWORD}
+      connect:
+        - name: connect-a
+          url: "https://connect-a.prod.example.com"
+          basic-auth-username: connect-user
+          basic-auth-password: connect-pass
+        - name: connect-b
+          url: "https://connect-b.prod.example.com"
+      ksqldb:
+        - name: ksql
+          url: "https://ksql.prod.example.com"
+    glue:
+      properties:
+        bootstrap.servers: "${GLUE_BOOTSTRAP:b-1.msk.example.com:9098}"
+      schema-registry:
+        type: "glue"
+        glue-schema-registry-name: registry
+        aws-region: eu-west-1
+    no-brokers:
+      properties:
+        security.protocol: PLAINTEXT

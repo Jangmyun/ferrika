@@ -1,0 +1,35 @@
+server:
+  port: 8080
+kafka:
+  clusters:
+    - name: local
+      bootstrapServers: localhost:9092
+      schemaRegistry: http://localhost:8081
+      kafkaConnect:
+        - name: first
+          address: http://localhost:8083
+    - name: prod
+      bootstrapServers: b1.prod.example.com:9093
+      readOnly: true
+      properties:
+        security.protocol: SASL_SSL
+        sasl.mechanism: PLAIN
+        sasl.jaas.config: 'org.apache.kafka.common.security.plain.PlainLoginModule required username="ui" password="ui-secret";'
+      ssl:
+        truststoreLocation: /etc/kafkaui/truststore.jks
+        truststorePassword: changeit
+      schemaRegistry: https://sr1.prod.example.com,https://sr2.prod.example.com
+      schemaRegistryAuth:
+        username: sr-user
+        password: '****'
+      kafkaConnect:
+        - name: c1
+          address: https://connect.prod.example.com
+          username: connect-user
+          password: connect-pass
+        - name: c2
+          address: https://connect2.prod.example.com
+      ksqldbServer: https://ksql.prod.example.com
+      ksqldbServerAuth:
+        username: ksql-user
+        password: ksql-pass

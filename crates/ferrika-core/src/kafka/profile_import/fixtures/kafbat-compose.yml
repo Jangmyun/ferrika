@@ -1,0 +1,7 @@
+services:
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    environment:
+      KAFKA_CLUSTERS_0_NAME: compose
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: broker1.example.com:9092
+      KAFKA_CLUSTERS_0_KSQLDBSERVER: http://ksqldb.example.com:8088

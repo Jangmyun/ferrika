@@ -67,17 +67,9 @@ pub enum ProfileSubcommands {
         off: bool,
     },
     /// Create or update a profile from a Kafka client .properties file
-    /// (bootstrap.servers, security.protocol, sasl.*, ssl.*, schema.registry.*)
-    Import {
-        /// Profile name
-        name: String,
-        /// The .properties file
-        #[arg(short = 'f', long)]
-        file: String,
-        /// Make it the active profile
-        #[arg(long = "use")]
-        set_active: bool,
-    },
+    /// (NAME -f FILE), or import the connections of another tool: Java
+    /// .properties files, kcat, kaf, Kafka-King, AKHQ, Kafbat UI (--from KIND)
+    Import(Box<crate::cli::profile_import::ProfileImportArgs>),
     /// Remove a cluster profile from the configuration store
     Remove {
         /// Name of the profile to remove
@@ -577,45 +569,8 @@ pub async fn run(args: ProfileArgs, global: &GlobalOpts) -> anyhow::Result<()> {
             handle_remove(&mut store, &name, json)?;
             Ok(())
         }
-        ProfileSubcommands::Import {
-            name,
-            file,
-            set_active,
-        } => {
-            let text = std::fs::read_to_string(&file)
-                .map_err(|e| anyhow::anyhow!("Cannot read '{file}': {e}"))?;
-            let (mut profile, notes) = ClusterProfile::from_properties(&name, &text)?;
-            if let Some(existing) = store.profiles.get(&name) {
-                report_replaced(&name, &carry_over(existing, &mut profile));
-            }
-            let summary = format!(
-                "{} · {}{}",
-                profile.bootstrap_servers,
-                profile.security_protocol.as_str(),
-                profile
-                    .sasl_mechanism
-                    .map(|m| format!(" ({})", m.as_str()))
-                    .unwrap_or_default()
-            );
-            store.add(profile, set_active);
-            store.save()?;
-            if json {
-                let mut value = change_json(&name, "imported");
-                value["file"] = file.clone().into();
-                value["active"] = set_active.into();
-                value["notes"] = json!(notes);
-                output::print_json(&value)?;
-                return Ok(());
-            }
-            println!(
-                "{} Imported profile '{}' from {file}: {summary}",
-                "✔".green().bold(),
-                name.cyan().bold()
-            );
-            for note in notes {
-                println!("  {} {note}", "!".yellow());
-            }
-            Ok(())
+        ProfileSubcommands::Import(import_args) => {
+            crate::cli::profile_import::run(&mut store, *import_args, global)
         }
         ProfileSubcommands::Secure => {
             if !crate::kafka::secrets::enabled() {
@@ -1411,7 +1366,7 @@ fn print_added(name: &str, is_new: bool, set_active: bool) {
 /// The JSON a changing `profile` subcommand prints: the profile and what
 /// happened to it (`created`, `updated`, `imported`, `activated`,
 /// `removed`). Never carries settings or secrets.
-fn change_json(name: &str, result: &str) -> serde_json::Value {
+pub(crate) fn change_json(name: &str, result: &str) -> serde_json::Value {
     json!({ "profile": name, "result": result })
 }
 
@@ -1423,7 +1378,7 @@ fn secure_json(moved: &[String], left: &[String]) -> serde_json::Value {
 
 /// What replacing `existing` with `new` (same name) keeps and drops.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Replaced {
+pub(crate) struct Replaced {
     /// `existing` was read-only, so `new` stays read-only.
     kept_read_only: bool,
     /// Settings `existing` had and `new` does not.
@@ -1434,7 +1389,7 @@ struct Replaced {
 /// `profile read-only --off` lifts it) and the passwords of key and store
 /// files that stay the same when no new one is given. Lists the other
 /// settings the new profile leaves out, which `add` and `import` replace.
-fn carry_over(existing: &ClusterProfile, new: &mut ClusterProfile) -> Replaced {
+pub(crate) fn carry_over(existing: &ClusterProfile, new: &mut ClusterProfile) -> Replaced {
     let mut replaced = Replaced::default();
     if existing.read_only && !new.read_only {
         new.read_only = true;
@@ -1722,7 +1677,7 @@ fn print_store_check(profile: &ClusterProfile) {
     }
 }
 
-fn report_replaced(name: &str, replaced: &Replaced) {
+pub(crate) fn report_replaced(name: &str, replaced: &Replaced) {
     if replaced.kept_read_only {
         eprintln!(
             "  {} '{name}' stays read-only (`ferrika profile read-only {name} --off` lifts it).",

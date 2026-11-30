@@ -410,6 +410,43 @@ Additive library API (the CLI's behaviour is unchanged):
   in equal-width bins; `numeric_value` reads a number from a JSON number or
   a numeric string.
 
+### Import connection profiles from other Kafka tools
+
+Command line:
+
+- `ferrika profile import --from KIND [PATH...]` creates profiles from
+  Java `.properties` files (several at once, or pasted text with `-`), kcat
+  configuration, kaf (`~/.kaf/config`), Kafka-King
+  (`~/.kafka-king/config.yaml`), AKHQ (`application.yml`) and Kafbat UI
+  (`application.yml` or `KAFKA_CLUSTERS_<n>_*` variables). Without PATH it
+  reads the tool's usual file. Options: `--only`, `--prefix`, `--dry-run`,
+  `--overwrite` / `--skip-existing`, `--expand-env`, `--use`, `--json`.
+  Secrets are shown as `(set)` and saved through the credential store;
+  empty, masked or `${VAR}` secrets are reported as missing, and settings a
+  profile cannot hold (Kerberos, SSH tunnels, Java key stores of REST
+  servers, turned-off verification, extra Connect/ksqlDB/Schema Registry
+  URLs) as warnings. The cluster's Java truststore and keystore are taken
+  over (see Java keystores above).
+  SASL settings under a PLAINTEXT or SSL protocol, several JAAS login
+  modules and REST logins that cannot go into their URL are warned about.
+  Input files are limited to 1 MiB; a leading `~` in PATH means the home
+  folder (also on Windows). `profile import NAME -f FILE` works as before.
+- `profile import NAME -f FILE` reads `sasl.jaas.config` the way the Java
+  client does: `//` and `/* */` comments, escapes (`\"`, `\\`, `\n`, octal),
+  single-quoted and bare values, the last of a repeated option, whole option
+  names (`password` no longer matches `truststorepassword`), the
+  `KafkaClient` section of a pasted JAAS file, and the SASL mechanism from
+  the login module when the file names none. Its JSON output adds
+  `missing_secrets`, and imported profiles get a description naming the
+  file.
+
+Library (`ferrika-core`):
+
+- New `kafka::profile_import` (parsers that return profile candidates with
+  warnings and missing secrets, without saving), `kafka::jaas` (JAAS option
+  parsing) and `ClusterProfile::from_property_map`. New dependency
+  `serde-saphyr` for YAML.
+
 ### RabbitMQ: paged listings, TLS with a private CA, quorum-queue peeks
 
 Command line:

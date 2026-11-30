@@ -32,6 +32,7 @@ pub(crate) mod preset;
 pub(crate) mod probe;
 pub(crate) mod produce;
 pub(crate) mod profile;
+pub(crate) mod profile_import;
 pub(crate) mod profile_protobuf;
 pub(crate) mod quota;
 /// `ferrika rabbit`: public because GUI front ends route their RabbitMQ
