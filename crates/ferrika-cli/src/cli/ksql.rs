@@ -392,12 +392,23 @@ pub(crate) async fn run(args: KsqlArgs, global: &GlobalOpts) -> anyhow::Result<(
         KsqlSubcommands::Queries => {
             let queries = client.queries().await?;
             output::emit(json, &queries, |queries| {
-                let mut table = output::table(vec!["ID", "STATE", "SINKS", "QUERY"]);
+                let mut table = output::table(vec![
+                    "ID",
+                    "STATE",
+                    "SOURCES",
+                    "SOURCE TOPICS",
+                    "SINKS",
+                    "SINK TOPICS",
+                    "QUERY",
+                ]);
                 for q in queries {
                     table.add_row(vec![
                         Cell::new(&q.id),
                         Cell::new(q.state.as_deref().unwrap_or_default()),
+                        Cell::new(q.sources.join(", ")),
+                        Cell::new(q.source_kafka_topics.join(", ")),
                         Cell::new(q.sinks.join(", ")),
+                        Cell::new(q.sink_kafka_topics.join(", ")),
                         Cell::new(crate::codec::pii::ellipsize(
                             &q.query_string.replace('\n', " "),
                             TABLE_QUERY_CHARS,

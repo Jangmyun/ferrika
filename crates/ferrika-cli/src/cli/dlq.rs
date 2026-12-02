@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use comfy_table::{Cell, CellAlignment, Color};
@@ -9,9 +8,9 @@ use crate::error::{KafkaError, KafkaResult};
 use crate::kafka::bounded_read::{
     read_ranges, read_topic, topic_watermarks, BoundedReadOptions, PartitionRange, TopicMarks,
 };
-use crate::kafka::producer::{KafkaProducerClient, OwnedProducerRecord};
+use crate::kafka::producer::KafkaProducerClient;
 use crate::ops::dlq::{
-    build_redrive_plan_from, DlqAnalysis, DlqMessage, RedrivePlanItem, RedriveStart,
+    build_redrive_plan_from, DlqAnalysis, DlqMessage, RedriveOutcome, RedrivePlanItem, RedriveStart,
 };
 
 #[derive(Debug, Args)]
@@ -546,29 +545,6 @@ async fn run_redrive(args: RedriveDlqArgs, global: &GlobalOpts) -> KafkaResult<(
     outcome.into_result()
 }
 
-/// Result of publishing a redrive plan.
-struct RedriveOutcome {
-    published: usize,
-    failed: usize,
-    first_error: Option<String>,
-    /// DLQ `(partition, offset)` of every record that failed to publish
-    failed_positions: Vec<(i32, i64)>,
-}
-
-impl RedriveOutcome {
-    /// A partly failed redrive is an error, so scripts notice it.
-    fn into_result(self) -> KafkaResult<()> {
-        match self.first_error {
-            Some(reason) if self.failed > 0 => Err(KafkaError::Check(format!(
-                "{} of {} redrive messages failed to publish; first error: {reason}",
-                self.failed,
-                self.failed + self.published
-            ))),
-            _ => Ok(()),
-        }
-    }
-}
-
 /// The note for a live redrive without `-g`: nothing records how far it
 /// got, so running it again sends the same records again. Left out when the
 /// run already continues from `--from-offset` (the caller tracks progress)
@@ -653,101 +629,26 @@ impl GroupCommit {
     }
 }
 
-/// Records sent between two progress commits of `dlq redrive -g`.
-const COMMIT_EVERY: usize = 50;
-
-/// What a redrive with a group commits as it goes: per partition, the
-/// offset after the last record that is delivered (or needed no sending)
-/// with every record before it, never past a record that failed (the
-/// mirror's [`crate::ops::mirror::CommitTracker`] rule).
-#[derive(Default)]
-struct RedriveProgress {
-    tracker: crate::ops::mirror::CommitTracker,
-    /// Next offsets not committed yet.
-    uncommitted: std::collections::BTreeMap<i32, i64>,
-}
-
-impl RedriveProgress {
-    /// The record at `(partition, offset)` is finished: `sent` when it was
-    /// handed to the producer, `done` when it was delivered or needed no
-    /// sending.
-    fn finished(&mut self, (partition, offset): (i32, i64), sent: bool, done: bool) {
-        if sent {
-            self.tracker.sent(partition, offset);
-        }
-        if let Some(last) = self.tracker.finished(partition, offset, done) {
-            self.uncommitted.insert(partition, last + 1);
-        }
-    }
-}
-
-/// Publishes every planned message to its destination topic, in the order
-/// the DLQ records were read (`examined`). With `commit`, the group's
-/// offsets follow the deliveries (see [`RedriveProgress`]).
 async fn publish_redrive(
     plan_items: Vec<RedrivePlanItem>,
     examined: &[(i32, i64)],
     commit: Option<&GroupCommit>,
     global: &GlobalOpts,
 ) -> KafkaResult<RedriveOutcome> {
-    let config = global.to_kafka_config();
-    let producer = KafkaProducerClient::new(&config)?;
-    let mut outcome = RedriveOutcome {
-        published: 0,
-        failed: 0,
-        first_error: None,
-        failed_positions: Vec::new(),
-    };
-    let mut planned: std::collections::HashMap<(i32, i64), RedrivePlanItem> = plan_items
-        .into_iter()
-        .map(|item| ((item.source_partition, item.source_offset), item))
-        .collect();
-    let mut progress = RedriveProgress::default();
-    let mut since_commit = 0usize;
-
-    for &position in examined {
-        // Skipped records (already redriven, no destination) need no
-        // sending; they are finished as they are.
-        let Some(item) = planned.remove(&position) else {
-            progress.finished(position, false, true);
-            continue;
-        };
-        let mut record = OwnedProducerRecord::new(&item.target_topic);
-        record.key = item.key;
-        record.payload = item.payload;
-        for (hk, hv) in item.headers {
-            record = record.with_header(hk, hv);
-        }
-
-        let delivered = match producer.send(&record, Some(Duration::from_secs(5))).await {
-            Ok(_) => {
-                outcome.published += 1;
-                true
-            }
-            Err(e) => {
-                outcome.failed += 1;
-                outcome.first_error.get_or_insert_with(|| e.to_string());
-                outcome.failed_positions.push(position);
-                false
-            }
-        };
-        progress.finished(position, true, delivered);
-        since_commit += 1;
-        if let Some(commit) = commit {
-            if since_commit >= COMMIT_EVERY {
-                // A failed commit is retried with the next one.
-                match commit.commit(&progress.uncommitted) {
-                    Ok(()) => progress.uncommitted.clear(),
-                    Err(e) => tracing::warn!("{e}"),
-                }
-                since_commit = 0;
-            }
-        }
-    }
-    if let Some(commit) = commit {
-        commit.commit(&progress.uncommitted)?;
-    }
-    Ok(outcome)
+    let producer = KafkaProducerClient::new(&global.to_kafka_config())?;
+    crate::ops::dlq::publish_redrive(
+        &producer,
+        plan_items,
+        examined,
+        commit.is_some(),
+        |offsets| match commit {
+            Some(commit) => commit.commit(offsets),
+            None => Ok(()),
+        },
+        || false,
+        |_| {},
+    )
+    .await
 }
 
 /// `dlq export` under `-f json`: the topic, the file and the record count.
@@ -903,22 +804,6 @@ mod tests {
         assert_eq!(start.offset_for(0), Some(7));
         assert_eq!(start.offset_for(1), None);
         assert_eq!(start.offset_for(2), Some(3));
-    }
-
-    #[test]
-    fn redrive_progress_commits_only_delivered_records() {
-        let mut progress = RedriveProgress::default();
-        // 0 skipped, 1 delivered: next read starts at 2.
-        progress.finished((0, 0), false, true);
-        progress.finished((0, 1), true, true);
-        assert_eq!(progress.uncommitted.get(&0), Some(&2));
-        // 2 fails: nothing from 2 on is committed, even after 3 is delivered.
-        progress.finished((0, 2), true, false);
-        progress.finished((0, 3), true, true);
-        assert_eq!(progress.uncommitted.get(&0), Some(&2));
-        // Partitions are kept apart.
-        progress.finished((1, 5), true, true);
-        assert_eq!(progress.uncommitted.get(&1), Some(&6));
     }
 
     #[test]
