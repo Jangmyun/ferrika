@@ -287,4 +287,35 @@ mod tests {
         assert!(Columns::parse("key,,offset").unwrap_err().contains("byte"));
         assert!(Columns::parse("key as x, offset as x").is_err());
     }
+
+    #[test]
+    fn record_fields_aliases_and_error_positions() {
+        let c =
+            Columns::parse("key, partition, offset as off, timestamp, $.user.id as user").unwrap();
+        let headers: Vec<_> = c.0.iter().map(|c| c.header.as_str()).collect();
+        assert_eq!(headers, ["key", "partition", "off", "timestamp", "user"]);
+        let r = RecordView {
+            key: Some("k"),
+            value: Some(r#"{"user":{"id":9}}"#),
+            headers: &[],
+            partition: 2,
+            offset: 5,
+            timestamp_ms: 77,
+            decode_error: None,
+        };
+        let v = c.evaluate(&r, 0);
+        assert_eq!(v[0], Some(Value::from("k")));
+        assert_eq!(v[1], Some(Value::from(2)));
+        assert_eq!(v[2], Some(Value::from(5)));
+        assert_eq!(v[3], Some(Value::from(77)));
+        assert_eq!(v[4], Some(Value::from(9)));
+        let err = Columns::parse("key, $.a as ").unwrap_err();
+        assert!(err.contains("byte"), "{err}");
+        assert!(Columns::parse("key, 'open").unwrap_err().contains("byte"));
+        let c = Columns::parse("$.a as a").unwrap();
+        assert!(c
+            .sort_spec("nope")
+            .unwrap_err()
+            .contains("unknown sort column"));
+    }
 }
