@@ -223,6 +223,20 @@ ISOLATED = {
 
 
 def scenarios():
+    # --- multi-topic selection -------------------------------------------
+    selected = [topic(f"multi-{i}") for i in range(3)]
+    for i, name in enumerate(selected):
+        run(["produce", name, "-m", f"multi-record-{i}"])
+    group = f"{RUN}multi-group"
+    rc, out = run(["consume", *selected, "-b", "-n", "3", "-t", "10000", "-g", group], timeout=40)
+    check("multi-topic named read and group commit", rc == 0 and all(f"multi-record-{i}" in out for i in range(3)), f"rc={rc} {tail(out)}")
+    for label, selector in (("regex", ["--topics-regex", "^" + re.escape(RUN) + "multi-[0-2]$"]),
+                            ("group", ["--topics-of-group", group])):
+        rc, out = run(["-f", "json", "consume", *selector, "-b", "-n", "3", "-t", "10000"], timeout=40)
+        records = jsonl_lines(out)
+        check(f"multi-topic {label} selects records from all topics",
+              rc == 0 and {r.get("topic") for r in records} == set(selected), f"rc={rc} {tail(out)}")
+
     # --- hostile decoder input ------------------------------------------
     for sid, label in ((1, "avro fan-out bomb"), (2, "protobuf deep nesting")):
         t = topic(f"dec{sid}")

@@ -14,6 +14,21 @@ versions, and 0.2.0 made it crate-internal.
 - The operations crate exposes reusable dump, restore and DLQ redrive loops with progress and cancellation, as well as the DLQ reason classifier and health webhook sender.
 - `health --webhook`: a webhook that answers with an error is reported by its HTTP status only, and an invalid webhook URL is no longer echoed, since incoming-webhook URLs carry their secret and some servers echo the request path.
 
+### Multi-topic consumption
+
+- `consume` reads several topics at once: `consume TOPIC...`,
+  `--topics-regex REGEX`, or `--topics-of-group GROUP` (the topics the group
+  has committed offsets on or is assigned). The selection is made once at
+  the start, holds at most 50 topics, and leaves out internal topics unless
+  they are named. Text output prefixes each record with `[topic]`; JSON
+  records carry their topic. `--partition` and `--offset` need a single
+  topic, and a group whose offsets or assignments cannot be read is an error.
+- The export policy is checked for every selected topic before any record is
+  read; an audited export records one result line naming all of them.
+- The MCP `peek_messages` tool takes `topics`, `topics_regex` or
+  `topics_of_group` in place of `topic`, with the same rules; records then
+  carry their topic.
+
 ### Apicurio Registry
 
 - `profile add --schema-registry-flavor apicurio` marks a profile's

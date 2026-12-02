@@ -12,6 +12,7 @@ keywords = ["kafka", "mcp", "ai-agents", "llm", "model-context"]
 categories = ["development-tools", "network-programming"]
 
 [dependencies]
+regex.workspace = true
 ferrika-core.workspace = true
 ferrika-governance.workspace = true
 ferrika-ops.workspace = true

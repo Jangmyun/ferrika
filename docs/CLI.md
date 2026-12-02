@@ -1089,6 +1089,11 @@ still reach the topic.
 
 ### 4. Message Consumer (`ferrika consume`)
 ```bash
+# Read several topics, or select topics once by regex or consumer group
+ferrika consume orders-eu orders-us -b -n 10
+ferrika consume --topics-regex '^orders-' -b -n 10
+ferrika consume --topics-of-group billing -b -n 10
+
 # Consume from latest offsets
 ferrika consume orders-v1
 
@@ -1136,6 +1141,14 @@ ferrika consume telemetry-v1 -b --proto-file telemetry.proto --value-proto-type 
 # Inspect raw binary payloads with canonical 16-byte hexdump
 ferrika consume telemetry-v1 -b --hex
 ```
+
+  A selector is resolved once at the start and may select up to 50 topics.
+  Regex and group selectors omit internal topics; name one explicitly to read
+  it. The group selector includes committed offsets and active assignments.
+  `--partition` and `--offset` require a single selected topic. Multi-topic
+  text output identifies each record's topic; JSON records include it too.
+  MCP `peek_messages` accepts `topics`, `topics_regex`, or `topics_of_group`
+  in place of `topic`, with the same limit and selection rules.
 
 Filter expressions (`-W`/`--where`, expressions that start with
 `$` or `?`, with a record field followed by an operator, such as
