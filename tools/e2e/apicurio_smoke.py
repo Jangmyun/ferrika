@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix='ferrika-apicurio-') as tmp:
         run('-p', 'apicurio', 'topics', 'create', topic)
         raw = Path(tmp) / 'records.jsonl'
         records = [
-            {'topic': topic, 'partition': 0, 'offset': 0, 'payload_base64': base64.b64encode(bytes([84])).decode(), 'headers_base64': {'apicurio.value.globalId': base64.b64encode(global_id.to_bytes(8, 'big')).decode()}},
+            {'topic': topic, 'partition': 0, 'offset': 0, 'payload_base64': base64.b64encode(bytes([84])).decode(), 'header_list': [{'key': 'apicurio.value.globalId', 'value_base64': base64.b64encode(global_id.to_bytes(8, 'big')).decode()}]},
             {'topic': topic, 'partition': 0, 'offset': 1, 'payload_base64': base64.b64encode(bytes([0]) + content_id.to_bytes(4, 'big') + bytes([84])).decode()},
         ]
         raw.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
