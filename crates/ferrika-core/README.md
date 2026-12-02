@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/Jangmyun/ferrika/main/assets/ferrika-logo.png" alt="Ferrika logo" width="96" align="right">
+
 # ferrika-core
 
 The engine behind the [Ferrika](https://github.com/Jangmyun/ferrika) Kafka

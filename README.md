@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/ferrika-logo.png" alt="Ferrika logo: a pelican with a small crab on its beak" width="160">
+</p>
+
 # Ferrika
 
 **A single-binary Kafka command-line client, written in Rust. No JVM.**
