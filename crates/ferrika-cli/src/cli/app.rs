@@ -25,7 +25,7 @@ pub(crate) enum Commands {
     /// Send records to a topic
     Produce(cli::produce::ProduceArgs),
     /// Read records from a topic, with key, header and field filters
-    Consume(cli::consume::ConsumeArgs),
+    Consume(Box<cli::consume::ConsumeArgs>),
     /// Show consumer group lag and broker status; serve Prometheus metrics
     Monitor(cli::monitor::MonitorArgs),
     /// Manage saved cluster connection profiles
@@ -544,7 +544,7 @@ pub fn run(mut cli: Cli) {
     match cli.command {
         Some(Commands::Topics(args)) => run_async(cli::topics::run(args, global)),
         Some(Commands::Produce(args)) => run_async(cli::produce::run(args, global)),
-        Some(Commands::Consume(args)) => run_async(cli::consume::run(args, global)),
+        Some(Commands::Consume(args)) => run_async(cli::consume::run(*args, global)),
         Some(Commands::Monitor(args)) => run_async(cli::monitor::run(args, global)),
         Some(Commands::Profile(args)) => run_async(cli::profile::run(args, global)),
         Some(Commands::Bench(args)) => run_async(cli::bench::run(args, global)),
