@@ -75,6 +75,7 @@ pub enum OutputFormat {
     #[default]
     Table,
     Json,
+    Csv,
 }
 
 /// `--timeout` when neither it nor the profile sets one.
@@ -111,7 +112,7 @@ pub struct GlobalOpts {
     #[arg(short = 'b', long, env = "KAFKA_BOOTSTRAP_SERVERS")]
     pub bootstrap_servers: Option<String>,
 
-    /// Output format (table or json)
+    /// Output format (csv requires consume --columns)
     #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Table)]
     pub format: OutputFormat,
 

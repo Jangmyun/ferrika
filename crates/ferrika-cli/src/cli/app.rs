@@ -25,7 +25,7 @@ pub(crate) enum Commands {
     /// Send records to a topic
     Produce(cli::produce::ProduceArgs),
     /// Read records from a topic, with key, header and field filters
-    Consume(cli::consume::ConsumeArgs),
+    Consume(Box<cli::consume::ConsumeArgs>),
     /// Show consumer group lag and broker status; serve Prometheus metrics
     Monitor(cli::monitor::MonitorArgs),
     /// Manage saved cluster connection profiles
@@ -260,6 +260,11 @@ pub fn run(mut cli: Cli) {
     // "differences found"), from the first check on.
     if cli.command.as_ref().is_some_and(wants_diff_exit_codes) {
         cli::use_diff_exit_codes();
+    }
+    if cli.global_opts.format == cli::OutputFormat::Csv
+        && !matches!(&cli.command, Some(Commands::Consume(_)))
+    {
+        cli::exit_with_error(&"--format csv is supported only for consume --columns");
     }
     // Reads nothing and changes nothing: no policy, profile or audit.
     if let Some(Commands::Completions { shell }) = &cli.command {
@@ -539,7 +544,7 @@ pub fn run(mut cli: Cli) {
     match cli.command {
         Some(Commands::Topics(args)) => run_async(cli::topics::run(args, global)),
         Some(Commands::Produce(args)) => run_async(cli::produce::run(args, global)),
-        Some(Commands::Consume(args)) => run_async(cli::consume::run(args, global)),
+        Some(Commands::Consume(args)) => run_async(cli::consume::run(*args, global)),
         Some(Commands::Monitor(args)) => run_async(cli::monitor::run(args, global)),
         Some(Commands::Profile(args)) => run_async(cli::profile::run(args, global)),
         Some(Commands::Bench(args)) => run_async(cli::bench::run(args, global)),

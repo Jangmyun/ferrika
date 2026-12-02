@@ -66,6 +66,14 @@ pub struct ConsumeArgs {
     #[arg(short = 't', long)]
     pub timeout: Option<u64>,
 
+    /// Comma-separated value expressions and optional aliases
+    #[arg(long)]
+    pub columns: Option<String>,
+
+    /// Sort selected columns (requires --columns and a bounded -n)
+    #[arg(long)]
+    pub sort_by: Option<String>,
+
     /// Pretty-print JSON payloads
     #[arg(long)]
     pub pretty_json: bool,
@@ -303,6 +311,35 @@ fn where_now<K>(ends: &std::collections::HashMap<K, i64>, start_ms: i64) -> Opti
     (!ends.is_empty()).then_some(start_ms)
 }
 
+fn column_value(value: &Option<serde_json::Value>) -> String {
+    match value {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    }
+}
+
+fn column_line<'a>(cells: impl Iterator<Item = &'a str>, csv: bool) -> String {
+    cells
+        .map(|cell| {
+            if !csv {
+                return cell.replace(['\t', '\n', '\r'], " ");
+            }
+            let safe = if cell.trim_start().starts_with(['=', '+', '-', '@']) {
+                format!("'{cell}")
+            } else {
+                cell.to_string()
+            };
+            if safe.contains([',', '"', '\r', '\n']) {
+                format!("\"{}\"", safe.replace('"', "\"\""))
+            } else {
+                safe
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(if csv { "," } else { "\t" })
+}
+
 /// Executes the consumer CLI command.
 pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<()> {
     // Normally resolved by `resolve_topics` before the policy gates.
@@ -312,6 +349,24 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         }
         args.resolved_topics = vec![args.topic.clone()];
     }
+    let columns = args
+        .columns
+        .as_deref()
+        .map(crate::model::columns::Columns::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let sort = match (args.sort_by.as_deref(), &columns) {
+        (Some(_), _) if args.max_messages.is_none_or(|n| n == 0) => {
+            anyhow::bail!("--sort-by requires a bounded -n greater than zero")
+        }
+        (Some(text), Some(columns)) => columns.sort_spec(text).map_err(anyhow::Error::msg)?,
+        (Some(_), None) => anyhow::bail!("--sort-by requires --columns"),
+        (None, _) => Vec::new(),
+    };
+    if global.format == OutputFormat::Csv && columns.is_none() {
+        anyhow::bail!("--format csv requires --columns");
+    }
+    let column_now = crate::model::expr::now_ms();
     let mut kafka_config = global.to_kafka_config();
     let policy = crate::governance::policy::current();
     let mask = args.mask_pii || policy.masking_enforced();
@@ -711,6 +766,21 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
     // `--format json` prints one JSON object per record (JSON Lines, the same
     // shape as --save); status lines go to stderr in every mode.
     let json_lines = global.format == OutputFormat::Json;
+    let mut buffered_columns = Vec::new();
+    let mut sorted_offsets = std::collections::BTreeMap::new();
+    if let Some(columns) = &columns {
+        if !json_lines {
+            let header = column_line(
+                (topics.len() > 1)
+                    .then_some("topic")
+                    .into_iter()
+                    .chain(columns.0.iter().map(|c| c.header.as_str())),
+                global.format == OutputFormat::Csv,
+            );
+            ledger.queued += header.len() as u64 + 1;
+            keep_open_output(writeln!(out, "{header}"), &mut closed)?;
+        }
+    }
     let mut unflushed = false;
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -767,7 +837,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         };
                         if !filter.matches(filtered) {
                             // Done with: stored once what came before reached stdout.
-                            ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0);
+                            if sort.is_empty() { ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0); } else { record_sorted_offset(&mut sorted_offsets, (msg.topic.clone(), msg.partition), msg.offset, false); }
                             stats.record_skip();
                             continue;
                         }
@@ -812,14 +882,14 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         };
                         if let Some(tf) = &text_filter {
                             if !tf.matches(&decoded_view(filtered, decoded.as_ref(), decoded_key.as_ref())) {
-                                ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0);
+                                if sort.is_empty() { ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0); } else { record_sorted_offset(&mut sorted_offsets, (msg.topic.clone(), msg.partition), msg.offset, false); }
                                 stats.record_skip();
                                 continue;
                             }
                         }
                         if let Some(expr) = &where_expr {
                             if !crate::kafka::filter::expression_matches_at(expr, filtered, decoded.as_ref(), decoded_key.as_ref(), where_now) {
-                                ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0);
+                                if sort.is_empty() { ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0); } else { record_sorted_offset(&mut sorted_offsets, (msg.topic.clone(), msg.partition), msg.offset, false); }
                                 stats.record_skip();
                                 continue;
                             }
@@ -837,10 +907,15 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                             writeln!(writer, "{}", jsonl_record(&msg))?;
                         }
 
+                        let values = columns.as_ref().map(|columns| crate::kafka::filter::evaluate_columns(columns, &msg, decoded.as_ref(), decoded_key.as_ref(), column_now));
                         let line = if json_lines {
                             let mut record = jsonl_record(&msg);
                             add_decoded(&mut record, decoded.as_ref(), decoded_key.as_ref(), args.value_format.is_some() || args.key_format.is_some());
+                            if let (Some(columns), Some(values)) = (&columns, &values) { record["columns"] = columns.object(values); }
                             record.to_string()
+                        } else if let Some(values) = &values {
+                            let cells = values.iter().map(column_value).collect::<Vec<_>>();
+                            column_line((topics.len() > 1).then_some(msg.topic.as_str()).into_iter().chain(cells.iter().map(String::as_str)), global.format == OutputFormat::Csv)
                         } else {
                             let shown;
                             let msg_ref = match decoded_key {
@@ -871,6 +946,11 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                                 formatted
                             }
                         };
+                        if !sort.is_empty() {
+                            record_sorted_offset(&mut sorted_offsets, (msg.topic.clone(), msg.partition), msg.offset, true);
+                            buffered_columns.push((values.unwrap_or_default(), line));
+                            continue;
+                        }
                         // The line and its newline.
                         ledger.add((msg.topic.clone(), msg.partition), msg.offset, line.len() as u64 + 1);
                         keep_open_output(writeln!(out, "{line}"), &mut closed)?;
@@ -916,6 +996,21 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         }
     }
 
+    if !sort.is_empty() {
+        buffered_columns.sort_by(|a, b| crate::model::columns::compare_rows(&a.0, &b.0, &sort));
+        for (_, line) in &buffered_columns {
+            keep_open_output(writeln!(out, "{line}"), &mut closed)?;
+            if closed.is_some() {
+                break;
+            }
+        }
+        // Every offset is held until the whole sorted batch reaches stdout.
+        // Keep each partition's latest processed offset, independent of output order.
+        if closed.is_none() {
+            let end = out.get_ref().delivered + out.buffer().len() as u64;
+            ledger.add_batch(sorted_offsets, end);
+        }
+    }
     if closed.is_none() {
         keep_open_output(out.flush(), &mut closed)?;
     }
@@ -1091,6 +1186,19 @@ impl<W: Write> Write for DeliveredBytes<W> {
     }
 }
 
+/// Keep only the latest processed offset per partition while a sorted batch
+/// is being assembled. The matched count is bounded by `-n`.
+fn record_sorted_offset<K: Ord>(
+    offsets: &mut std::collections::BTreeMap<K, (i64, usize)>,
+    key: K,
+    offset: i64,
+    printed: bool,
+) {
+    let entry = offsets.entry(key).or_insert((offset, 0));
+    entry.0 = offset;
+    entry.1 += usize::from(printed);
+}
+
 /// Records handed to the output, in order, and how far into the output each
 /// one ends, so that the records fully written can be told from the ones
 /// still buffered when the reader goes away.
@@ -1111,6 +1219,20 @@ impl<K: Ord + Clone> OutputLedger<K> {
         self.queued += bytes;
         self.pending
             .push_back((partition, offset, self.queued, bytes > 0));
+    }
+
+    /// A sorted batch is committed only after every output byte is delivered.
+    fn add_batch(&mut self, records: std::collections::BTreeMap<K, (i64, usize)>, end: u64) {
+        self.queued = end;
+        for (key, (offset, printed)) in records {
+            if printed == 0 {
+                self.pending.push_back((key, offset, end, false));
+            } else {
+                for _ in 0..printed {
+                    self.pending.push_back((key.clone(), offset, end, true));
+                }
+            }
+        }
     }
 
     /// Settles the records whose output lies within the first `delivered`
@@ -1762,6 +1884,32 @@ mod tests {
         assert!(read_outcome(3, 10).is_ok());
         // An empty topic read without errors is fine.
         assert!(read_outcome(0, 0).is_ok());
+    }
+
+    #[test]
+    fn sorted_batch_commits_only_after_complete_delivery_in_read_order() {
+        let mut ledger = OutputLedger::default();
+        let mut offsets = std::collections::BTreeMap::new();
+        record_sorted_offset(&mut offsets, 0, 1, true);
+        record_sorted_offset(&mut offsets, 0, 2, false);
+        record_sorted_offset(&mut offsets, 0, 3, true);
+        assert_eq!(offsets.len(), 1);
+        ledger.add_batch(offsets, 20);
+        assert!(ledger.settle(19).is_empty());
+        assert_eq!(ledger.settle(20).get(&0), Some(&3));
+        assert_eq!(ledger.written, 2);
+    }
+
+    #[test]
+    fn column_rendering_escapes_csv_and_table_cells() {
+        assert_eq!(
+            column_line(["a,b", "=1+1", "a\"b"].into_iter(), true),
+            "\"a,b\",'=1+1,\"a\"\"b\""
+        );
+        assert_eq!(
+            column_line(["one\ttwo", "three\nfour"].into_iter(), false),
+            "one two\tthree four"
+        );
     }
 
     #[test]

@@ -267,7 +267,7 @@ pub async fn run(args: GenerateArgs, global: &GlobalOpts) -> KafkaResult<()> {
                 "average_eps": avg_eps,
             }))?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             println!("\n");
             let mut table = output::table(vec![
                 Cell::new("METRIC").fg(Color::Cyan),

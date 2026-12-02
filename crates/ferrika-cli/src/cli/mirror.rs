@@ -505,7 +505,7 @@ pub async fn run(args: MirrorArgs, global: &GlobalOpts) -> KafkaResult<()> {
                 "average_mbps": stats.average_mbps,
             }))?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             println!("\n");
             let mut table = output::table(vec![
                 Cell::new("PIPELINE STATISTIC").fg(Color::Cyan),

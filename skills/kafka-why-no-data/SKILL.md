@@ -104,6 +104,10 @@ A filtered read over the whole topic:
 ferrika -f json consume TOPIC -b -n 20 -t 5000 --mask-pii -W '$.order_id == "A-1001"'
 ```
 
+For a compact bounded view, add `--columns 'key,$.order_id as order'` to
+consume. JSON output includes a `columns` object; sorting with `--sort-by
+order:asc` requires `-n`. Keep masking enabled.
+
 ### 6. The consumer group's view
 
 ```bash

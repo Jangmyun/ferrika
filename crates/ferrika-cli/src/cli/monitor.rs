@@ -164,7 +164,7 @@ async fn handle_brokers(global: &GlobalOpts) -> anyhow::Result<()> {
     match admin.list_brokers(None) {
         Ok(brokers) => {
             match global.format {
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Csv => {
                     let table_str = render_broker_table(&brokers);
                     println!("{table_str}");
                     println!(
@@ -351,7 +351,7 @@ async fn handle_lag(
             .collect();
 
         match global.format {
-            OutputFormat::Table => {
+            OutputFormat::Table | OutputFormat::Csv => {
                 println!(
                     "{} {}",
                     "Consumer Group:".bright_black(),
@@ -419,7 +419,7 @@ async fn handle_lag(
         }
 
         match global.format {
-            OutputFormat::Table => {
+            OutputFormat::Table | OutputFormat::Csv => {
                 let table_str = render_group_list_table(&group_summaries);
                 println!("{table_str}");
                 println!(
@@ -461,7 +461,7 @@ async fn print_share_group_lag(
         .unwrap_or_default();
 
     match global.format {
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             println!(
                 "{} {} {}",
                 "Share Group:".bright_black(),

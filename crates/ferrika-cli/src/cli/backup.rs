@@ -349,7 +349,7 @@ pub async fn run_dump(args: DumpArgs, global: &GlobalOpts) -> KafkaResult<()> {
                 "average_eps": stats.average_eps,
             }))?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             println!("\n");
             let mut table = output::table(vec![
                 Cell::new("DUMP SUMMARY").fg(Color::Cyan),
@@ -502,7 +502,7 @@ pub async fn run_restore(args: RestoreArgs, global: &GlobalOpts) -> KafkaResult<
                 "average_eps": stats.average_eps,
             }))?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             println!("\n");
             let mut table = output::table(vec![
                 Cell::new("RESTORE SUMMARY").fg(Color::Cyan),
