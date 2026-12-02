@@ -435,7 +435,7 @@ mod public_api_tests {
                 vec![
                     ("GET /subjects/s/versions ", "200 OK", "[1]"),
                     (
-                        "POST /compatibility/subjects/s/versions ",
+                        "POST /compatibility/subjects/s/versions?verbose=true ",
                         "200 OK",
                         r#"{"is_compatible":true}"#,
                     ),
@@ -446,7 +446,7 @@ mod public_api_tests {
                 vec![
                     ("GET /subjects/s/versions ", "200 OK", "[1]"),
                     (
-                        "POST /compatibility/subjects/s/versions ",
+                        "POST /compatibility/subjects/s/versions?verbose=true ",
                         "200 OK",
                         r#"{"is_compatible":false,"messages":["reader field removed","x"]}"#,
                     ),
@@ -474,7 +474,7 @@ mod public_api_tests {
                 vec![
                     ("GET /subjects/s/versions ", "200 OK", "[1]"),
                     (
-                        "POST /compatibility/subjects/s/versions ",
+                        "POST /compatibility/subjects/s/versions?verbose=true ",
                         "500 Error",
                         "{}",
                     ),
@@ -494,9 +494,13 @@ mod public_api_tests {
         for status in ["404 Not Found", "405 Method Not Allowed"] {
             let (url, task) = serve(vec![
                 ("GET /subjects/s/versions ", "200 OK", "[1]"),
-                ("POST /compatibility/subjects/s/versions ", status, "{}"),
                 (
-                    "POST /compatibility/subjects/s/versions/latest ",
+                    "POST /compatibility/subjects/s/versions?verbose=true ",
+                    status,
+                    "{}",
+                ),
+                (
+                    "POST /compatibility/subjects/s/versions/latest?verbose=true ",
                     "200 OK",
                     r#"{"is_compatible":true}"#,
                 ),
