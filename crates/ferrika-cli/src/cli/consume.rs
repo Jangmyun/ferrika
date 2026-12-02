@@ -128,12 +128,12 @@ pub struct ConsumeArgs {
     pub decode_wire_format: bool,
 
     /// Decode the value as auto, json, msgpack, xml, text or hex
-    #[arg(long, value_parser = ["auto", "json", "msgpack", "xml", "text", "hex"])]
-    pub value_format: Option<String>,
+    #[arg(long)]
+    pub value_format: Option<crate::codec::formats::Format>,
 
     /// Decode the key as auto, json, msgpack, xml, text or hex
-    #[arg(long, value_parser = ["auto", "json", "msgpack", "xml", "text", "hex"])]
-    pub key_format: Option<String>,
+    #[arg(long)]
+    pub key_format: Option<crate::codec::formats::Format>,
 
     /// Display payload as canonical 16-byte hexdump
     #[arg(long = "hex")]
@@ -779,7 +779,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         let decode = !args.hex;
                         let decoded = match (&mut decoder, msg.payload.as_deref()) {
                             (Some(decoder), Some(payload)) if decode => {
-                                if let Some(format) = args.value_format.as_deref().and_then(|f| f.parse().ok()) {
+                                if let Some(format) = args.value_format {
                                     Some(decoder.decode_format(&msg.topic, RecordPart::Value, payload, &msg.headers, format).await)
                                 } else if args.decode_wire_format { decoder.decode_record_with_headers(&msg.topic, RecordPart::Value, payload, &msg.headers).await } else { None }
                             }
@@ -788,7 +788,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         // Schema-encoded keys are shown decoded too.
                         let decoded_key = match (&mut decoder, msg.key.as_deref()) {
                             (Some(decoder), Some(key)) if decode => {
-                                if let Some(format) = args.key_format.as_deref().and_then(|f| f.parse().ok()) {
+                                if let Some(format) = args.key_format {
                                     Some(decoder.decode_format(&msg.topic, RecordPart::Key, key, &msg.headers, format).await)
                                 } else if args.decode_wire_format { decoder.decode_record_with_headers(&msg.topic, RecordPart::Key, key, &msg.headers).await } else { None }
                             }
@@ -2063,6 +2063,10 @@ mod tests {
             "1000",
             "--pretty-json",
             "--show-headers",
+            "--value-format",
+            "auto",
+            "--key-format",
+            "msgpack",
         ])
         .unwrap();
 
@@ -2073,6 +2077,15 @@ mod tests {
         assert_eq!(cli.args.timeout, Some(1000));
         assert!(cli.args.pretty_json);
         assert!(cli.args.show_headers);
+        assert_eq!(
+            cli.args.value_format,
+            Some(crate::codec::formats::Format::Auto)
+        );
+        assert_eq!(
+            cli.args.key_format,
+            Some(crate::codec::formats::Format::Msgpack)
+        );
+        assert!(TestCli::try_parse_from(["test", "orders", "--value-format", "unknown"]).is_err());
     }
 
     #[test]
