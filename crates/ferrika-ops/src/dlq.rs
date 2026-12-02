@@ -1176,7 +1176,7 @@ impl RedriveProgress {
 
 /// Publishes every planned message to its destination topic, in the order
 /// the DLQ records were read (`examined`). With `commit`, the group's
-/// offsets follow the deliveries (see [`RedriveProgress`]).
+/// offsets follow the deliveries, and commits never pass an undelivered record.
 /// Publishes a redrive plan, preserving its order and committing only safely
 /// delivered offsets. `cancel` is checked before each source record; the
 /// progress callback runs after each attempted delivery. Already delivered
