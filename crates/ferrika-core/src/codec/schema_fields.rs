@@ -763,6 +763,7 @@ mod tests {
         Expr::parse(&format!("{path} exists"))
             .unwrap()
             .matches(&RecordView {
+                detected_format: None,
                 key: None,
                 value: Some(&text),
                 headers: &[],
@@ -1026,6 +1027,7 @@ mod tests {
                 && Expr::parse(&format!("{parent} == null"))
                     .unwrap()
                     .matches(&RecordView {
+                        detected_format: None,
                         key: None,
                         value: Some(&decoded.to_string()),
                         headers: &[],

@@ -478,6 +478,24 @@ def scenarios():
     rc, out = run(["--partitioner", "java", "topics", "list"])
     check("unknown --partitioner is a usage error (2)", rc == 2 and "murmur2_random" in out, f"rc={rc} {tail(out)}")
 
+    # --- Opt-in automatic MessagePack and XML decoding -------------------
+    import base64
+    fmt_topic = topic("formats")
+    fmt_raw = tmp / "formats.jsonl"
+    fmt_payloads = [bytes([0x81, 0xa1, 0x61, 0x01]), b"<order><id>1</id></order>"]
+    fmt_raw.write_text("".join(json.dumps({"topic": fmt_topic, "partition": 0, "offset": i,
+                                         "payload_base64": base64.b64encode(payload).decode()}) + "\n"
+                               for i, payload in enumerate(fmt_payloads)))
+    rc, out = run(["restore", fmt_topic, "-i", str(fmt_raw)], timeout=40)
+    check("formats: restore binary and XML records", rc == 0, f"rc={rc} {tail(out)}")
+    rc, out = run(["-f", "json", "consume", fmt_topic, "-b", "-n", "2", "-t", "8000",
+                   "--value-format", "auto"], timeout=40)
+    recs = jsonl_lines(out)
+    check("formats: auto detects MessagePack and XML", rc == 0 and len(recs) == 2
+          and recs[0].get("detected_format") == "msgpack" and recs[0].get("decoded") == {"a": 1}
+          and recs[1].get("detected_format") == "xml" and recs[1].get("decoded") == fmt_payloads[1].decode(),
+          f"rc={rc} {tail(out, 600)}")
+
     # --- Protobuf from local .proto files, no Schema Registry ------------
     import base64
     protos = tmp / "protos"

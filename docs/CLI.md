@@ -1150,6 +1150,8 @@ ferrika consume telemetry-v1 -b --hex
   MCP `peek_messages` accepts `topics`, `topics_regex`, or `topics_of_group`
   in place of `topic`, with the same limit and selection rules.
 
+`consume --value-format auto` and `--key-format auto` opt in to format detection. With a configured registry, its Confluent or configured Apicurio wire format is tried first, followed by JSON, a complete MessagePack map or array (not plain text), well-formed XML, plain UTF-8 text and hex (bytes that are not valid UTF-8 or hold control characters). Without a format option nothing changes. The same options accept `json`, `msgpack`, `xml`, `text` and `hex` to select a format explicitly. MCP `peek_messages` accepts `value_format` and `key_format` with the same values. JSON output includes `detected_format` and `detected_key_format` (and `decode_error` / `key_decode_error` on failure) when a format option is set; expressions can read it as `detected_format`. MessagePack converts to JSON: binary and extension data use base64, extension values have `type` and `data`, and non-string map keys become strings. XML is text: `$` sees the document string and XML paths are not available in `--where`. An explicit format that does not fit shows a bounded hex preview (128 bytes) and the reason in text, JSON and MCP output, and counts as a poison record (`decode_error`); transient registry lookup failures are not poison records.
+
 Filter expressions (`-W`/`--where`, expressions that start with
 `$` or `?`, with a record field followed by an operator, such as
 `key =~ "^eu-"`, or with a function call such as `lower(key) == "eu-1"`, and

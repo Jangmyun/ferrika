@@ -312,6 +312,7 @@ pub fn expression_matches_at(
     let poison = is_poison(decoded);
     expr.matches_now(
         &crate::model::expr::RecordView {
+            detected_format: decoded.and_then(|d| d.detected_format()),
             key: key.as_deref(),
             value: value.as_deref(),
             headers: &headers,
