@@ -78,7 +78,10 @@ impl Columns {
         }
         Ok(Self(columns))
     }
+
     /// Evaluate every column independently, preserving missing values and errors.
+    /// A cell is `Ok(None)` when the record lacks the value and `Err` when the
+    /// expression cannot be computed; [`Self::evaluate`] reports both as `None`.
     pub fn try_evaluate(
         &self,
         record: &RecordView,
@@ -91,6 +94,7 @@ impl Columns {
             .collect()
     }
 
+    /// Evaluate every column; a missing value or an error is `None`.
     pub fn evaluate(&self, record: &RecordView, now: i64) -> Vec<Option<Value>> {
         let parsed = record.value.and_then(|v| serde_json::from_str(v).ok());
         self.0

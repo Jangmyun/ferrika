@@ -2462,6 +2462,104 @@ mod tests {
     }
 
     #[test]
+    fn try_eval_matches_the_legacy_evaluation_and_classifies_more_errors() {
+        let record = RecordView {
+            detected_format: None,
+            key: Some("k"),
+            value: Some("{}"),
+            headers: &[],
+            partition: 0,
+            offset: 0,
+            timestamp_ms: 0,
+            decode_error: None,
+        };
+        let json = serde_json::json!({
+            "n": 4, "s": "text", "f": 1.5, "nul": null, "arr": [1, 2], "big": "99999999999999999999"
+        });
+        let mut errors = 0;
+        let mut missing = 0;
+        for expression in [
+            "$.n + $.s",
+            "$.n * 2",
+            "-$.s",
+            "-$.absent",
+            "-$.n",
+            "-18446744073709551615",
+            "$.n / 0",
+            "$.f % 0",
+            "$.n % 0.0",
+            "$.absent / 0",
+            "1e308 * 10",
+            "$.big + 1",
+            "lower($.n)",
+            "lower($.nul)",
+            "lower($.arr)",
+            "len($.n)",
+            "len($.arr)",
+            "abs($.s)",
+            "int($.s)",
+            "int(1e30)",
+            "number($.s)",
+            "ts($.f)",
+            "starts_with($.s, $.arr)",
+            "contains($.arr, 2)",
+            "string($.arr)",
+            "now()",
+            "matches($.absent, \"x\")",
+            "matches($.n, \"4\")",
+            "matches($.arr, \"1\")",
+            "coalesce($.absent, 1 / 0, $.n)",
+            "coalesce($.absent, 1 / 0)",
+            "coalesce($.nul, $.s)",
+            "coalesce(1 / 0)",
+            "lower($.s) + 1",
+            "1 + $.absent / 0",
+            "upper(1 / 0)",
+            "upper($.absent)",
+            "$.n + 1 + $.s",
+            "key",
+            "$.arr[1]",
+            "$.arr[5]",
+        ] {
+            let expr = Expr::parse_value(expression).unwrap();
+            let legacy = Ctx::new(&record, Some(Some(&json)), Some(7)).value(&expr.0);
+            let result = expr.try_eval(&record, Some(&json), 7);
+            assert_eq!(result.clone().ok().flatten(), legacy, "{expression}");
+            assert_eq!(expr.eval(&record, Some(&json), 7), legacy, "{expression}");
+            match result {
+                Err(_) => errors += 1,
+                Ok(None) => missing += 1,
+                Ok(Some(_)) => {}
+            }
+        }
+        assert!(errors > 10 && missing > 3, "{errors} {missing}");
+        let message = |expression: &str| {
+            Expr::parse_value(expression)
+                .unwrap()
+                .try_eval(&record, Some(&json), 0)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(message("-$.s"), "expected a number");
+        assert_eq!(
+            message("-9223372036854775808 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 2"),
+            "numeric overflow"
+        );
+        assert_eq!(message("1e308 * 10"), "numeric overflow");
+        assert_eq!(message("$.n % 0.0"), "division by zero");
+        assert_eq!(message("abs($.s)"), "invalid function argument");
+        assert_eq!(message("int(1e30)"), "invalid function argument");
+        assert_eq!(message("1 + $.s"), "expected a number");
+        // A bad regex is rejected when the expression is parsed, not evaluated.
+        assert!(Expr::parse_value("matches($.s, \"(\")").is_err());
+        let all_errors = Expr::parse_value("coalesce(1 / 0, -$.s)").unwrap();
+        assert_eq!(all_errors.try_eval(&record, Some(&json), 0), Ok(None));
+        // Without JSON, paths are missing rather than errors.
+        let path = Expr::parse_value("$.n + 1").unwrap();
+        assert_eq!(path.try_eval(&record, None, 0), Ok(None));
+    }
+
+    #[test]
     fn value_expressions_compute_columns() {
         assert_eq!(value_of("$.price * $.qty", NUMS), Some(50.0.into()));
         assert_eq!(value_of("$.a * $.qty", NUMS), Some(20.into()));
