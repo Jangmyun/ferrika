@@ -12,6 +12,7 @@ versions, and 0.2.0 made it crate-internal.
 - `connect topics NAME` shows tracked topics; `--reset --execute` clears the tracking state under `connect.change`. MCP exposes the read as `connect_topics`.
 - `ksql queries` includes source and sink streams and Kafka topics when supplied by the server.
 - The operations crate exposes reusable dump, restore and DLQ redrive loops with progress and cancellation, as well as the DLQ reason classifier and health webhook sender.
+- `health --webhook`: a webhook that answers with an error is reported by its HTTP status only, and an invalid webhook URL is no longer echoed, since incoming-webhook URLs carry their secret and some servers echo the request path.
 
 ### Agent Skills for coding agents
 

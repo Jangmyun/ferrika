@@ -339,7 +339,6 @@ async fn watch(args: &HealthArgs, global: &GlobalOpts, every: Duration) -> Kafka
     }
 }
 
-/// The webhook body: a readable `text` plus the findings as data.
 /// Reads what the health checks need from the cluster; see
 /// [`crate::ops::health::snapshot`].
 pub(crate) async fn snapshot(global: &GlobalOpts) -> KafkaResult<ClusterSnapshot> {

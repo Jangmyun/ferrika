@@ -254,15 +254,24 @@ pub async fn run(args: ConnectArgs, global: &GlobalOpts) -> KafkaResult<()> {
                     &serde_json::json!({"connector": name, "topics": topics, "reset": *reset && *execute, "preview": *reset && !*execute}),
                 );
             }
+            if topics.is_empty() {
+                println!("Connector '{name}' has no tracked topics.");
+            }
             for topic in &topics {
                 println!("{topic}");
             }
             if *reset {
                 if *execute {
-                    println!("Tracked topics reset.");
+                    println!(
+                        "{} Reset the tracked topics of '{}'.",
+                        "✔".green().bold(),
+                        name.cyan()
+                    );
                 } else {
                     println!(
-                        "[DRY-RUN MODE] Tracked topics were not reset. Re-run with --execute."
+                        "
+{} Tracked topics were NOT reset. Re-run with '--execute' to reset them.",
+                        "[DRY-RUN MODE]".yellow().bold()
                     );
                 }
             }

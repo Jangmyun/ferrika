@@ -346,6 +346,87 @@ pub fn lag_warnings(failed: &[&str], listed: bool) -> Vec<String> {
         .collect()
 }
 
+/// The webhook body: a readable `text` (Slack, Mattermost) plus the
+/// findings as data.
+fn webhook_body(cluster: &str, appeared: &[HealthIssue], cleared: &[HealthIssue]) -> String {
+    let mut lines = vec![format!(
+        "Ferrika health — {cluster}: {} new, {} cleared",
+        appeared.len(),
+        cleared.len()
+    )];
+    for issue in appeared {
+        let tag = match issue.severity {
+            Severity::Critical => "CRITICAL",
+            Severity::Warning => "WARNING",
+            Severity::Info => "INFO",
+        };
+        lines.push(format!("• {tag}: {}", issue.message));
+    }
+    for issue in cleared {
+        lines.push(format!("• CLEARED: {}", issue.message));
+    }
+    serde_json::json!({
+        "text": lines.join("\n"),
+        "cluster": cluster,
+        "new": appeared,
+        "cleared": cleared,
+    })
+    .to_string()
+}
+
+/// Puts a `/` between host and query (`https://host?token=x`), so the query
+/// is not read as part of the host.
+fn with_path(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[start..];
+    match (rest.find('?'), rest.find('/')) {
+        (Some(q), slash) if slash.is_none_or(|s| s > q) => {
+            format!("{}/{}", &url[..start + q], &url[start + q..])
+        }
+        _ => url.to_string(),
+    }
+}
+
+/// Posts health changes (`appeared` and `cleared` findings of `cluster`) to
+/// an incoming webhook (Slack, Mattermost or any endpoint taking JSON).
+///
+/// Incoming-webhook URLs carry their secret in the path or query, so no
+/// error names the URL, and an error answer is reported by its status only
+/// (some servers echo the request path in the body).
+pub async fn post_webhook(
+    url: &str,
+    timeout: Duration,
+    cluster: &str,
+    appeared: &[HealthIssue],
+    cleared: &[HealthIssue],
+) -> KafkaResult<()> {
+    let url = with_path(url);
+    let endpoint = ferrika_core::kafka::http::Endpoint::parse(&url, 80)
+        .map_err(|_| ferrika_core::error::KafkaError::config("Invalid webhook URL"))?
+        .with_timeout(timeout);
+    let path = if url
+        .trim_end_matches('/')
+        .split("://")
+        .nth(1)
+        .is_some_and(|r| r.contains('/'))
+    {
+        ""
+    } else {
+        "/"
+    };
+    let body = webhook_body(cluster, appeared, cleared);
+    let response = endpoint
+        .send("POST", path, "application/json", Some(&body))
+        .await?;
+    if !response.is_success() {
+        return Err(ferrika_core::error::KafkaError::Io(format!(
+            "Webhook returned HTTP {}",
+            response.status
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,100 +569,35 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("topics could not be listed"), "{w:?}");
     }
-}
-
-fn webhook_body(cluster: &str, appeared: &[HealthIssue], cleared: &[HealthIssue]) -> String {
-    let mut lines = vec![format!(
-        "Ferrika health — {cluster}: {} new, {} cleared",
-        appeared.len(),
-        cleared.len()
-    )];
-    for issue in appeared {
-        let tag = match issue.severity {
-            Severity::Critical => "CRITICAL",
-            Severity::Warning => "WARNING",
-            Severity::Info => "INFO",
-        };
-        lines.push(format!("• {tag}: {}", issue.message));
-    }
-    for issue in cleared {
-        lines.push(format!("• CLEARED: {}", issue.message));
-    }
-    serde_json::json!({
-        "text": lines.join("\n"),
-        "cluster": cluster,
-        "new": appeared,
-        "cleared": cleared,
-    })
-    .to_string()
-}
-
-/// Puts a `/` between host and query (`https://host?token=x`), so the query
-/// is not read as part of the host.
-fn with_path(url: &str) -> String {
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let rest = &url[start..];
-    match (rest.find('?'), rest.find('/')) {
-        (Some(q), slash) if slash.is_none_or(|s| s > q) => {
-            format!("{}/{}", &url[..start + q], &url[start + q..])
-        }
-        _ => url.to_string(),
-    }
-}
-
-/// Posts health changes to an incoming webhook.
-///
-/// The URL may contain credentials and must be kept private by the caller.
-pub async fn post_webhook(
-    url: &str,
-    timeout: Duration,
-    cluster: &str,
-    appeared: &[HealthIssue],
-    cleared: &[HealthIssue],
-) -> KafkaResult<()> {
-    let url = with_path(url);
-    let endpoint = ferrika_core::kafka::http::Endpoint::parse(&url, 80)
-        .map_err(|_| ferrika_core::error::KafkaError::config("Invalid webhook URL"))?
-        .with_timeout(timeout);
-    let path = if url
-        .trim_end_matches('/')
-        .split("://")
-        .nth(1)
-        .is_some_and(|r| r.contains('/'))
-    {
-        ""
-    } else {
-        "/"
-    };
-    let body = webhook_body(cluster, appeared, cleared);
-    let response = endpoint
-        .send("POST", path, "application/json", Some(&body))
-        .await?;
-    if !response.is_success() {
-        return Err(ferrika_core::error::KafkaError::Io(format!(
-            "Webhook returned HTTP {}",
-            response.status
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod webhook_tests {
-    use super::*;
 
     #[test]
-    fn webhook_payload_and_url_path() {
+    fn webhook_query_without_path_gets_one() {
         assert_eq!(with_path("https://h.io?t=1"), "https://h.io/?t=1");
         assert_eq!(with_path("https://h.io/a?t=1"), "https://h.io/a?t=1");
-        let issue = HealthIssue {
-            severity: Severity::Critical,
-            message: "offline".into(),
+        assert_eq!(with_path("http://h:80"), "http://h:80");
+    }
+
+    #[test]
+    fn webhook_body_has_slack_text_and_data() {
+        let issue = |severity, message: &str| HealthIssue {
+            severity,
+            message: message.into(),
             target: None,
         };
-        let value: serde_json::Value =
-            serde_json::from_str(&webhook_body("prod", &[issue], &[])).unwrap();
-        assert_eq!(value["new"][0]["message"], "offline");
+        let body = webhook_body(
+            "prod",
+            &[issue(Severity::Critical, "Broker offline: node 2")],
+            &[issue(Severity::Warning, "orders: no members, lag 5")],
+        );
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json["text"],
+            "Ferrika health — prod: 1 new, 1 cleared
+• CRITICAL: Broker offline: node 2
+• CLEARED: orders: no members, lag 5"
+        );
+        assert_eq!(json["new"][0]["severity"], "Critical");
+        assert_eq!(json["cleared"][0]["message"], "orders: no members, lag 5");
     }
 
     #[tokio::test]
