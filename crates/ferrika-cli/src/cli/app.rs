@@ -875,6 +875,12 @@ fn write_action(command: &Commands) -> Option<&'static str> {
             cli::connect::ConnectSubcommands::Apply { .. } => Some("connect apply"),
             cli::connect::ConnectSubcommands::Delete { .. } => Some("connect delete"),
             cli::connect::ConnectSubcommands::Stop { .. } => Some("connect stop"),
+            cli::connect::ConnectSubcommands::Topics {
+                reset: true,
+                execute: true,
+                ..
+            } => Some("connect topics --reset"),
+            cli::connect::ConnectSubcommands::Topics { .. } => None,
             // Connector offsets are `connect.change`: they are the
             // connector's own state, changed through the Connect REST API
             // like its config (which can point it at other topics too).
@@ -1219,6 +1225,7 @@ fn write_target(command: &Commands) -> String {
             | cli::connect::ConnectSubcommands::RestartTask { name, .. }
             | cli::connect::ConnectSubcommands::Stop { name }
             | cli::connect::ConnectSubcommands::Offsets { name, .. }
+            | cli::connect::ConnectSubcommands::Topics { name, .. }
             | cli::connect::ConnectSubcommands::Delete { name, .. } => format!("connector {name}"),
             cli::connect::ConnectSubcommands::Apply { file, name } => match name {
                 Some(name) => format!("connector {name} from {file}"),
@@ -1270,6 +1277,7 @@ mod tests {
         "connect resume",
         "connect status",
         "connect stop",
+        "connect topics",
         "connect validate",
         "crypto audit",
         "diff",
@@ -1697,6 +1705,10 @@ mod tests {
         for (args, action) in [
             (&["connect", "stop", "s3"][..], "connect stop"),
             (
+                &["connect", "topics", "s3", "--reset", "--execute"][..],
+                "connect topics --reset",
+            ),
+            (
                 &["connect", "offsets", "s3", "--reset", "--execute"][..],
                 "connect offsets --reset",
             ),
@@ -1715,6 +1727,8 @@ mod tests {
         }
         // Showing offsets and previewing a change write nothing.
         for args in [
+            &["connect", "topics", "s3"][..],
+            &["connect", "topics", "s3", "--reset"][..],
             &["connect", "offsets", "s3"][..],
             &["connect", "offsets", "s3", "--reset"][..],
             &["connect", "offsets", "s3", "--set", "{}"][..],

@@ -245,6 +245,34 @@ impl ConnectClient {
         feature_body(response, name, NEEDS_ALTER).map(|body| response_message(&body))
     }
 
+    /// Returns the topics tracked for a connector (KIP-558).
+    pub async fn connector_topics(&self, name: &str) -> KafkaResult<Vec<String>> {
+        let response = self
+            .send("GET", &format!("{}/topics", connector_path(name)), None)
+            .await?;
+        let body = topics_body(response, name)?;
+        let value: Value = serde_json::from_str(&body)
+            .map_err(|e| err(format!("Unexpected connector topics response: {e}")))?;
+        let topics = value
+            .get(name)
+            .and_then(|v| v.get("topics"))
+            .ok_or_else(|| err("Unexpected connector topics response: missing topics"))?;
+        serde_json::from_value(topics.clone())
+            .map_err(|e| err(format!("Unexpected connector topics response: {e}")))
+    }
+
+    /// Clears the connector's tracked topics (KIP-558).
+    pub async fn reset_connector_topics(&self, name: &str) -> KafkaResult<()> {
+        let response = self
+            .send(
+                "PUT",
+                &format!("{}/topics/reset", connector_path(name)),
+                None,
+            )
+            .await?;
+        topics_body(response, name).map(|_| ())
+    }
+
     /// The state of connector `name` (RUNNING, PAUSED, STOPPED, ...), `None` when
     /// there is no such connector.
     pub async fn status(&self, name: &str) -> KafkaResult<Option<String>> {
@@ -300,6 +328,23 @@ fn success_body(response: crate::kafka::http::Response) -> KafkaResult<String> {
             response.error_message()
         )))
     }
+}
+
+fn topics_body(response: crate::kafka::http::Response, name: &str) -> KafkaResult<String> {
+    if response.status == 404 {
+        let message = response.error_message();
+        if unknown_connector(&message, name) {
+            return Err(err(format!("No connector named '{name}'")));
+        }
+        return Err(err("Connector topic tracking is unavailable; the worker may not support it or topic.tracking.enable=false"));
+    }
+    if response.status == 403 || response.status == 400 {
+        let message = response.error_message();
+        if message.to_ascii_lowercase().contains("tracking") {
+            return Err(err("Connector topic tracking is disabled or reset is not permitted; check topic.tracking.enable and topic.tracking.allow.reset"));
+        }
+    }
+    success_body(response)
 }
 
 /// The body of a 2xx answer to a request older workers do not know.
@@ -736,6 +781,57 @@ mod tests {
             }
         });
         (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn connector_topic_endpoints_and_unavailable_tracking() {
+        let (url, seen) = fake_connect(vec![
+            (
+                "GET",
+                "/connectors/a%2Fb/topics",
+                200,
+                r#"{"a/b":{"topics":["one","two"]}}"#.to_string(),
+            ),
+            ("PUT", "/connectors/a%2Fb/topics/reset", 204, String::new()),
+            (
+                "GET",
+                "/connectors/ghost/topics",
+                404,
+                r#"{"error_code":404,"message":"Connector ghost not found"}"#.to_string(),
+            ),
+            (
+                "PUT",
+                "/connectors/disabled/topics/reset",
+                403,
+                r#"{"error_code":403,"message":"Topic tracking is disabled"}"#.to_string(),
+            ),
+        ])
+        .await;
+        let client = ConnectClient::new(&url).unwrap();
+        assert_eq!(
+            client.connector_topics("a/b").await.unwrap(),
+            ["one", "two"]
+        );
+        client.reset_connector_topics("a/b").await.unwrap();
+        assert!(client
+            .connector_topics("old")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("topic.tracking.enable=false"));
+        assert!(client
+            .connector_topics("ghost")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("No connector named"));
+        assert!(client
+            .reset_connector_topics("disabled")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("topic.tracking.enable"));
+        assert_eq!(seen.lock().unwrap().len(), 5);
     }
 
     #[tokio::test]

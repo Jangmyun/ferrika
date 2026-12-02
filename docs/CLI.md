@@ -1817,3 +1817,9 @@ ferrika diff orders-v1 orders-v2 --exit-code || echo "topics differ (1) or the d
 A reader that closes the pipe (`ferrika consume ... | head`) ends the command
 quietly with exit 0; with `-g` the offsets of the records it was given are
 committed first.
+
+### Connector topic tracking
+
+`ferrika connect topics NAME` lists a connector's tracked topics. Add `--reset` to preview clearing that list and `--reset --execute` to clear it. Reset requires the `connect.change` policy category and is audited. Topic tracking must be enabled on the worker; reset also requires `topic.tracking.allow.reset`. The MCP read tool `connect_topics` returns the tracked topics.
+
+`ferrika ksql queries` shows source and sink streams and Kafka topics when the server supplies them.

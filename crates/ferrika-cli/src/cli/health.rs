@@ -11,7 +11,7 @@ use crate::cli::{output, GlobalOpts, OutputFormat};
 use crate::error::{KafkaError, KafkaResult};
 use crate::kafka::admin::KafkaAdminClient;
 use crate::model::cluster::ClusterSnapshot;
-use crate::ops::health::{health_checks, HealthIssue, Severity};
+use crate::ops::health::{health_checks, post_webhook, HealthIssue, Severity};
 
 /// `Debug` is written by hand: an incoming-webhook URL carries its secret in
 /// the path.
@@ -340,78 +340,6 @@ async fn watch(args: &HealthArgs, global: &GlobalOpts, every: Duration) -> Kafka
 }
 
 /// The webhook body: a readable `text` plus the findings as data.
-fn webhook_body(cluster: &str, appeared: &[HealthIssue], cleared: &[HealthIssue]) -> String {
-    let mut lines = vec![format!(
-        "Ferrika health — {cluster}: {} new, {} cleared",
-        appeared.len(),
-        cleared.len()
-    )];
-    for issue in appeared {
-        let tag = match issue.severity {
-            Severity::Critical => "CRITICAL",
-            Severity::Warning => "WARNING",
-            Severity::Info => "INFO",
-        };
-        lines.push(format!("• {tag}: {}", issue.message));
-    }
-    for issue in cleared {
-        lines.push(format!("• CLEARED: {}", issue.message));
-    }
-    serde_json::json!({
-        "text": lines.join("\n"),
-        "cluster": cluster,
-        "new": appeared,
-        "cleared": cleared,
-    })
-    .to_string()
-}
-
-/// Puts a `/` between host and query (`https://host?token=x`), so the query
-/// is not read as part of the host.
-fn with_path(url: &str) -> String {
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let rest = &url[start..];
-    match (rest.find('?'), rest.find('/')) {
-        (Some(q), slash) if slash.is_none_or(|s| s > q) => {
-            format!("{}/{}", &url[..start + q], &url[start + q..])
-        }
-        _ => url.to_string(),
-    }
-}
-
-async fn post_webhook(
-    url: &str,
-    timeout: Duration,
-    cluster: &str,
-    appeared: &[HealthIssue],
-    cleared: &[HealthIssue],
-) -> KafkaResult<()> {
-    let url = with_path(url);
-    let endpoint = crate::kafka::http::Endpoint::parse(&url, 80)?.with_timeout(timeout);
-    let path = if url
-        .trim_end_matches('/')
-        .split("://")
-        .nth(1)
-        .is_some_and(|r| r.contains('/'))
-    {
-        ""
-    } else {
-        "/"
-    };
-    let body = webhook_body(cluster, appeared, cleared);
-    let response = endpoint
-        .send("POST", path, "application/json", Some(&body))
-        .await?;
-    if !response.is_success() {
-        return Err(KafkaError::Io(format!(
-            "Webhook returned {}: {}",
-            response.status,
-            response.error_message()
-        )));
-    }
-    Ok(())
-}
-
 /// Reads what the health checks need from the cluster; see
 /// [`crate::ops::health::snapshot`].
 pub(crate) async fn snapshot(global: &GlobalOpts) -> KafkaResult<ClusterSnapshot> {
@@ -580,27 +508,5 @@ mod tests {
         let (appeared, cleared) = diff_findings(&now, &BTreeMap::new());
         assert!(appeared.is_empty());
         assert_eq!(cleared.len(), 2);
-    }
-
-    #[test]
-    fn webhook_query_without_path_gets_one() {
-        assert_eq!(with_path("https://h.io?t=1"), "https://h.io/?t=1");
-        assert_eq!(with_path("https://h.io/a?t=1"), "https://h.io/a?t=1");
-        assert_eq!(with_path("http://h:80"), "http://h:80");
-    }
-
-    #[test]
-    fn webhook_body_has_slack_text_and_data() {
-        let body = webhook_body(
-            "prod",
-            &[issue(Severity::Critical, "Broker offline: node 2")],
-            &[issue(Severity::Warning, "orders: no members, lag 5")],
-        );
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            json["text"],
-            "Ferrika health — prod: 1 new, 1 cleared\n• CRITICAL: Broker offline: node 2\n• CLEARED: orders: no members, lag 5"
-        );
-        assert_eq!(json["new"][0]["severity"], "Critical");
     }
 }

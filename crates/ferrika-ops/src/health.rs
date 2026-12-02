@@ -489,3 +489,125 @@ mod tests {
         assert!(w[0].contains("topics could not be listed"), "{w:?}");
     }
 }
+
+fn webhook_body(cluster: &str, appeared: &[HealthIssue], cleared: &[HealthIssue]) -> String {
+    let mut lines = vec![format!(
+        "Ferrika health — {cluster}: {} new, {} cleared",
+        appeared.len(),
+        cleared.len()
+    )];
+    for issue in appeared {
+        let tag = match issue.severity {
+            Severity::Critical => "CRITICAL",
+            Severity::Warning => "WARNING",
+            Severity::Info => "INFO",
+        };
+        lines.push(format!("• {tag}: {}", issue.message));
+    }
+    for issue in cleared {
+        lines.push(format!("• CLEARED: {}", issue.message));
+    }
+    serde_json::json!({
+        "text": lines.join("\n"),
+        "cluster": cluster,
+        "new": appeared,
+        "cleared": cleared,
+    })
+    .to_string()
+}
+
+/// Puts a `/` between host and query (`https://host?token=x`), so the query
+/// is not read as part of the host.
+fn with_path(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[start..];
+    match (rest.find('?'), rest.find('/')) {
+        (Some(q), slash) if slash.is_none_or(|s| s > q) => {
+            format!("{}/{}", &url[..start + q], &url[start + q..])
+        }
+        _ => url.to_string(),
+    }
+}
+
+/// Posts health changes to an incoming webhook.
+///
+/// The URL may contain credentials and must be kept private by the caller.
+pub async fn post_webhook(
+    url: &str,
+    timeout: Duration,
+    cluster: &str,
+    appeared: &[HealthIssue],
+    cleared: &[HealthIssue],
+) -> KafkaResult<()> {
+    let url = with_path(url);
+    let endpoint = ferrika_core::kafka::http::Endpoint::parse(&url, 80)
+        .map_err(|_| ferrika_core::error::KafkaError::config("Invalid webhook URL"))?
+        .with_timeout(timeout);
+    let path = if url
+        .trim_end_matches('/')
+        .split("://")
+        .nth(1)
+        .is_some_and(|r| r.contains('/'))
+    {
+        ""
+    } else {
+        "/"
+    };
+    let body = webhook_body(cluster, appeared, cleared);
+    let response = endpoint
+        .send("POST", path, "application/json", Some(&body))
+        .await?;
+    if !response.is_success() {
+        return Err(ferrika_core::error::KafkaError::Io(format!(
+            "Webhook returned HTTP {}",
+            response.status
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod webhook_tests {
+    use super::*;
+
+    #[test]
+    fn webhook_payload_and_url_path() {
+        assert_eq!(with_path("https://h.io?t=1"), "https://h.io/?t=1");
+        assert_eq!(with_path("https://h.io/a?t=1"), "https://h.io/a?t=1");
+        let issue = HealthIssue {
+            severity: Severity::Critical,
+            message: "offline".into(),
+            target: None,
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&webhook_body("prod", &[issue], &[])).unwrap();
+        assert_eq!(value["new"][0]["message"], "offline");
+    }
+
+    #[tokio::test]
+    async fn posts_webhook_and_reports_status_without_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("POST /hook HTTP/1.1"));
+            socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret").await.unwrap();
+        });
+        let error = post_webhook(
+            &format!("http://{address}/hook"),
+            Duration::from_secs(5),
+            "prod",
+            &[],
+            &[],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("403"));
+        assert!(!error.contains("secret"));
+        task.await.unwrap();
+    }
+}
