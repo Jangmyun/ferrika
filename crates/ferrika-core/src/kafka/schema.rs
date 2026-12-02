@@ -309,6 +309,43 @@ impl SchemaRegistryClient {
         references: &[SchemaReference],
         all_versions: bool,
     ) -> KafkaResult<bool> {
+        self.compatibility_request(
+            subject,
+            schema,
+            schema_type,
+            references,
+            all_versions,
+            false,
+        )
+        .await
+        .map(|(compatible, _)| compatible)
+    }
+
+    /// Like [`Self::check_compatibility`], and asks the registry to explain an
+    /// incompatibility (`?verbose=true`). The messages are empty when the
+    /// schema is compatible or the registry gives none (registries that do
+    /// not know the parameter ignore it).
+    pub async fn check_compatibility_verbose(
+        &self,
+        subject: &str,
+        schema: &str,
+        schema_type: &str,
+        references: &[SchemaReference],
+        all_versions: bool,
+    ) -> KafkaResult<(bool, Vec<String>)> {
+        self.compatibility_request(subject, schema, schema_type, references, all_versions, true)
+            .await
+    }
+
+    async fn compatibility_request(
+        &self,
+        subject: &str,
+        schema: &str,
+        schema_type: &str,
+        references: &[SchemaReference],
+        all_versions: bool,
+        verbose: bool,
+    ) -> KafkaResult<(bool, Vec<String>)> {
         let body = schema_body(schema, schema_type, references);
         let path = if all_versions {
             format!("/compatibility/subjects/{}/versions", path_segment(subject))
@@ -318,11 +355,27 @@ impl SchemaRegistryClient {
                 path_segment(subject)
             )
         };
+        let path = if verbose {
+            format!("{path}?verbose=true")
+        } else {
+            path
+        };
         let response = self.http("POST", &path, Some(&body)).await?;
-        serde_json::from_str::<serde_json::Value>(&response)
-            .ok()
+        let value = serde_json::from_str::<serde_json::Value>(&response).ok();
+        let compatible = value
+            .as_ref()
             .and_then(|v| v.get("is_compatible").and_then(|b| b.as_bool()))
-            .ok_or_else(|| KafkaError::schema("Unexpected compatibility check response"))
+            .ok_or_else(|| KafkaError::schema("Unexpected compatibility check response"))?;
+        let messages = value
+            .as_ref()
+            .and_then(|v| v.get("messages").and_then(|m| m.as_array()))
+            .map(|m| {
+                m.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((compatible, messages))
     }
 
     /// Replaces every `latest` version (`-1`) in `references` with the

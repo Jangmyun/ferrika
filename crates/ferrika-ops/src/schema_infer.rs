@@ -247,8 +247,13 @@ pub enum SubjectVerdict {
     New,
     /// The schema is compatible with the checked versions.
     Compatible,
-    /// The schema is incompatible with the checked versions.
-    Incompatible,
+    /// The schema is incompatible with the checked versions. `messages` holds
+    /// the registry's explanation when it gave one (`verbose=true`); it may be
+    /// empty.
+    Incompatible {
+        /// Reasons reported by the registry.
+        messages: Vec<String>,
+    },
 }
 
 /// Checks subject existence and compatibility, falling back to the latest version
@@ -267,8 +272,8 @@ pub async fn check_subject(
     if !exists {
         return Ok(SubjectVerdict::New);
     }
-    let compatible = match client
-        .check_compatibility(subject, schema, schema_type, &[], true)
+    let (compatible, messages) = match client
+        .check_compatibility_verbose(subject, schema, schema_type, &[], true)
         .await
     {
         Ok(value) => value,
@@ -278,7 +283,7 @@ pub async fn check_subject(
                 .any(|code| e.to_string().contains(code)) =>
         {
             client
-                .check_compatibility(subject, schema, schema_type, &[], false)
+                .check_compatibility_verbose(subject, schema, schema_type, &[], false)
                 .await?
         }
         Err(e) => return Err(e),
@@ -286,7 +291,7 @@ pub async fn check_subject(
     Ok(if compatible {
         SubjectVerdict::Compatible
     } else {
-        SubjectVerdict::Incompatible
+        SubjectVerdict::Incompatible { messages }
     })
 }
 
@@ -443,10 +448,38 @@ mod public_api_tests {
                     (
                         "POST /compatibility/subjects/s/versions ",
                         "200 OK",
+                        r#"{"is_compatible":false,"messages":["reader field removed","x"]}"#,
+                    ),
+                ],
+                Some(SubjectVerdict::Incompatible {
+                    messages: vec!["reader field removed".into(), "x".into()],
+                }),
+            ),
+            (
+                vec![
+                    ("GET /subjects/s/versions ", "200 OK", "[1]"),
+                    (
+                        "POST /compatibility/subjects/s/versions?verbose=true ",
+                        "200 OK",
                         r#"{"is_compatible":false}"#,
                     ),
                 ],
-                Some(SubjectVerdict::Incompatible),
+                Some(SubjectVerdict::Incompatible { messages: vec![] }),
+            ),
+            (
+                vec![("GET /subjects/s/versions ", "200 OK", "[]")],
+                Some(SubjectVerdict::New),
+            ),
+            (
+                vec![
+                    ("GET /subjects/s/versions ", "200 OK", "[1]"),
+                    (
+                        "POST /compatibility/subjects/s/versions ",
+                        "500 Error",
+                        "{}",
+                    ),
+                ],
+                None,
             ),
             (vec![("GET /subjects/s/versions ", "500 Error", "{}")], None),
         ] {

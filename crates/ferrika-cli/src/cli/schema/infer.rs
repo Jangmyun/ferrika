@@ -338,7 +338,7 @@ async fn register(
     let exists = match check_subject(&client, subject, &inferred.schema, schema_type).await? {
         SubjectVerdict::New => false,
         SubjectVerdict::Compatible => true,
-        SubjectVerdict::Incompatible => {
+        SubjectVerdict::Incompatible { .. } => {
             return Err(KafkaError::Check(format!(
                 "The inferred schema is not compatible with '{subject}' under its compatibility \
              level; nothing registered. Compare with `ferrika schema check {subject} -f FILE` \

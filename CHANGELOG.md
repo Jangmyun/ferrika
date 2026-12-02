@@ -9,7 +9,7 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
-- Library API: profile replacement and import selection helpers, and schema inference policy, wire-format hints and subject compatibility checks are available to callers.
+- Library API: `kafka::profile::{carry_over, Replaced}`, `kafka::profile_import::{select, active_choice}`, and `ops::schema_infer::{enums_allowed, encoded_hint, check_subject, SubjectVerdict}` are public; `SchemaRegistryClient::check_compatibility_verbose` returns the registry's incompatibility messages.
 
 - Consume and MCP peek can project record expressions into named columns and sort bounded results.
 - Opt-in automatic record format detection and MessagePack and XML decoding for consume and MCP reads.
