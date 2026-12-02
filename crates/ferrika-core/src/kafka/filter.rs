@@ -312,6 +312,7 @@ pub fn expression_matches_at(
     let poison = is_poison(decoded);
     expr.matches_now(
         &crate::model::expr::RecordView {
+            detected_format: decoded.and_then(|d| d.detected_format()),
             key: key.as_deref(),
             value: value.as_deref(),
             headers: &headers,
@@ -355,6 +356,7 @@ pub fn evaluate_columns(
     let error = decode_error_message(decoded, decoded_key);
     columns.evaluate(
         &crate::model::expr::RecordView {
+            detected_format: decoded.and_then(|d| d.detected_format()),
             key: key.as_deref(),
             value: value.as_deref(),
             headers: &headers,
@@ -440,6 +442,28 @@ mod tests {
         let masked = evaluate_columns(&columns, &msg.masked(), None, None, 0);
         assert_ne!(raw, masked);
         assert!(!columns.object(&masked).to_string().contains("secret"));
+    }
+
+    #[test]
+    fn columns_read_format_decoded_values_and_detected_format() {
+        // A MessagePack value (fixmap {"a": 1}) decoded to JSON text by --value-format.
+        let mut msg = make_test_message(None, None, &[], None);
+        msg.payload = Some(vec![0x81, 0xa1, b'a', 0x01]);
+        let decoded = crate::codec::schema::DecodedPayload {
+            text: r#"{"a":1}"#.into(),
+            label: "format:msgpack".into(),
+            schema_ref: None,
+            error: None,
+        };
+        let columns = crate::model::columns::Columns::parse("$.a, detected_format as fmt").unwrap();
+        let values = evaluate_columns(&columns, &msg, Some(&decoded), None, 0);
+        assert_eq!(
+            columns.object(&values),
+            serde_json::json!({"$.a": 1, "fmt": "msgpack"})
+        );
+        // Without a format option nothing is decoded or detected.
+        let values = evaluate_columns(&columns, &msg, None, None, 0);
+        assert_eq!(values, vec![None, None]);
     }
 
     #[test]

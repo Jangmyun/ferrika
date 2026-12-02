@@ -167,6 +167,8 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
                     "columns": { "type": "string", "description": "Comma-separated value expressions with optional as aliases" },
                     "sort_by": { "type": "string", "description": "Columns to sort by, optionally followed by :asc or :desc" },
                     "scan_limit": { "type": "integer", "minimum": 1, "maximum": SCAN_MAX, "default": SCAN_DEFAULT, "description": "With where: most records to examine" },
+                    "value_format": { "type": "string", "enum": ["auto", "json", "msgpack", "xml", "text", "hex"] },
+                    "key_format": { "type": "string", "enum": ["auto", "json", "msgpack", "xml", "text", "hex"] },
                     "mask_pii": { "type": "boolean", "default": true, "description": "Mask emails, card numbers, SSNs and tokens" }
                 }
             },
@@ -767,7 +769,11 @@ fn where_matches(
     }
     let mask = |d: &ferrika_core::codec::schema::DecodedPayload| {
         ferrika_core::codec::schema::DecodedPayload {
-            text: mask_payload(&d.text, MaskStrategy::Partial),
+            text: if d.hex_failure() {
+                "<masked>".to_string()
+            } else {
+                mask_payload(&d.text, MaskStrategy::Partial)
+            },
             ..d.clone()
         }
     };
@@ -942,6 +948,18 @@ async fn peek_messages(
     // Protobuf records with the profile's local types, for both `where` and
     // the returned text.
     let (mut decoder, note) = peek_decoder(context);
+    let value_format = str_arg(args, "value_format")
+        .map(str::parse::<ferrika_core::codec::formats::Format>)
+        .transpose()
+        .map_err(KafkaError::config)?;
+    let key_format = str_arg(args, "key_format")
+        .map(str::parse::<ferrika_core::codec::formats::Format>)
+        .transpose()
+        .map_err(KafkaError::config)?;
+    if decoder.is_none() && (value_format.is_some() || key_format.is_some()) {
+        decoder = Some(ferrika_core::kafka::schema::PayloadDecoder::new(None));
+    }
+
     let mut selected = Vec::new();
     for topic in topics {
         let topic = topic.as_str();
@@ -1024,19 +1042,41 @@ async fn peek_messages(
             let (mut value, mut key) = (None, None);
             if let Some(decoder) = decoder.as_mut() {
                 if let Some(payload) = m.payload.as_deref() {
-                    value = decoder
-                        .decode_record_with_headers(
-                            &m.topic,
-                            RecordPart::Value,
-                            payload,
-                            &m.headers,
+                    value = if let Some(format) = value_format {
+                        Some(
+                            decoder
+                                .decode_format(
+                                    &m.topic,
+                                    RecordPart::Value,
+                                    payload,
+                                    &m.headers,
+                                    format,
+                                )
+                                .await,
                         )
-                        .await;
+                    } else {
+                        decoder
+                            .decode_record_with_headers(
+                                &m.topic,
+                                RecordPart::Value,
+                                payload,
+                                &m.headers,
+                            )
+                            .await
+                    };
                 }
                 if let Some(k) = m.key.as_deref() {
-                    key = decoder
-                        .decode_record_with_headers(&m.topic, RecordPart::Key, k, &m.headers)
-                        .await;
+                    key = if let Some(format) = key_format {
+                        Some(
+                            decoder
+                                .decode_format(&m.topic, RecordPart::Key, k, &m.headers, format)
+                                .await,
+                        )
+                    } else {
+                        decoder
+                            .decode_record_with_headers(&m.topic, RecordPart::Key, k, &m.headers)
+                            .await
+                    };
                 }
             }
             if filter.as_ref().is_none_or(|f| {
@@ -1072,10 +1112,12 @@ async fn peek_messages(
                 "offset": m.offset,
                 "timestamp": m.timestamp_ms.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).map(ferrika_core::model::time::rfc3339),
                 "key": match &key_text {
+                    Some(_) if mask && key.as_ref().is_some_and(|d| d.hex_failure()) => json!("<masked>"),
                     Some(k) => record_text(Some(k.as_bytes()), mask),
                     None => record_text(m.key.as_deref(), mask),
                 },
                 "value": match value {
+                    Some(v) if mask && v.hex_failure() => json!("<masked>"),
                     Some(v) => record_text(Some(v.text.as_bytes()), mask),
                     None => record_text(m.payload.as_deref(), mask),
                 },
@@ -1084,6 +1126,16 @@ async fn peek_messages(
             if topics.len() > 1 { record["topic"] = json!(m.topic); }
             if let Some(v) = value {
                 record["decoded"] = json!(v.label);
+                if value_format.is_some() {
+                    if let Some(format) = v.detected_format() { record["detected_format"] = json!(format); }
+                    if let Some(error) = v.error.as_ref().filter(|_| v.hex_failure()) { record["decode_error"] = json!(error.message); }
+                }
+            }
+            if let Some(k) = key {
+                if key_format.is_some() {
+                    if let Some(format) = k.detected_format() { record["detected_key_format"] = json!(format); }
+                    if let Some(error) = k.error.as_ref().filter(|_| k.hex_failure()) { record["key_decode_error"] = json!(error.message); }
+                }
             }
             let values = if let Some(columns) = &columns {
                 let visible = if mask { m.masked() } else { m.clone() };
@@ -1197,6 +1249,35 @@ mod tests {
             .await
             .is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peek_advertises_record_formats() {
+        let tools = tool_definitions(true);
+        let peek = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "peek_messages")
+            .unwrap();
+        let props = &peek["inputSchema"]["properties"];
+        for name in ["value_format", "key_format"] {
+            assert!(props[name]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "auto"));
+            assert!(props[name]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "msgpack"));
+            assert!(props[name]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "xml"));
+        }
     }
 
     #[test]

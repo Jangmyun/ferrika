@@ -164,3 +164,5 @@ times converted from epoch ms to UTC), and name the fix and who owns it.
 `describe_topic`, `message_histogram`, `peek_messages` (with `where`),
 `schema_fields`, `list_consumer_groups` and `consumer_group_lag` cover steps
 2 to 6.
+
+For mixed payloads, `consume --value-format auto` detects configured registry wire formats, JSON, MessagePack, XML, text, and hex. Filter with `detected_format` or JSON paths for MessagePack; XML is exposed as text.

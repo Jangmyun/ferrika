@@ -60,6 +60,7 @@ impl RecordFilter {
             Self::Text(q) => fields().any(|f| f.to_lowercase().contains(q)),
             Self::Pattern(re) => fields().any(|f| re.is_match(f)),
             Self::Expression(expr) => expr.matches(&RecordView {
+                detected_format: None,
                 key: message.key.as_deref(),
                 value: Some(&message.payload),
                 headers: &message.headers,

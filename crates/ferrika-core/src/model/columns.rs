@@ -237,6 +237,7 @@ mod tests {
     fn quoted_alias_and_missing() {
         let columns = Columns::parse(r#"$.as as "my field", $.missing"#).unwrap();
         let r = RecordView {
+            detected_format: None,
             key: None,
             value: Some(r#"{"as":1}"#),
             headers: &[],
@@ -271,6 +272,7 @@ mod tests {
     fn parse_evaluate_and_sort() {
         let c = Columns::parse(r#"key, coalesce($.a, 2) as amount, $["odd,key"] as x"#).unwrap();
         let r = RecordView {
+            detected_format: None,
             key: Some("k"),
             value: Some(r#"{"a":3,"odd,key":"v"}"#),
             headers: &[],
@@ -295,6 +297,7 @@ mod tests {
         let headers: Vec<_> = c.0.iter().map(|c| c.header.as_str()).collect();
         assert_eq!(headers, ["key", "partition", "off", "timestamp", "user"]);
         let r = RecordView {
+            detected_format: None,
             key: Some("k"),
             value: Some(r#"{"user":{"id":9}}"#),
             headers: &[],

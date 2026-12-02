@@ -259,6 +259,29 @@ impl std::fmt::Display for DecodeError {
 }
 
 impl DecodedPayload {
+    /// Name of the detected format when known.
+    pub fn detected_format(&self) -> Option<&str> {
+        self.label.strip_prefix("format:").or_else(|| {
+            if self.label.starts_with("AVRO schema ") {
+                Some("avro")
+            } else if self.label.starts_with("PROTOBUF schema ") {
+                Some("protobuf")
+            } else if self.label.starts_with("JSON schema ") {
+                Some("json")
+            } else if self.label.starts_with("schema ") {
+                Some("registry")
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Whether a format decode (`--value-format`) failed: `text` is then a
+    /// bounded `hex:` preview and `error` says why.
+    pub fn hex_failure(&self) -> bool {
+        self.failed() && self.text.starts_with("hex:")
+    }
+
     /// Whether decoding failed (see [`DecodedPayload::error`]).
     pub fn failed(&self) -> bool {
         self.error.is_some()

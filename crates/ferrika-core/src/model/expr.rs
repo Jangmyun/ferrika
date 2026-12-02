@@ -38,6 +38,8 @@ use serde_json::Value;
 
 /// The record fields an expression can read.
 pub struct RecordView<'a> {
+    /// Detected value format when decoding was requested.
+    pub detected_format: Option<&'a str>,
     pub key: Option<&'a str>,
     pub value: Option<&'a str>,
     pub headers: &'a [(String, String)],
@@ -115,6 +117,12 @@ impl fmt::Debug for RecordField {
 /// here makes it parse, evaluate, count as an expression start in
 /// [`is_expression`] and show in completion.
 pub const RECORD_FIELDS: &[RecordField] = &[
+    RecordField {
+        name: "detected_format",
+        kind: ValueKind::Text,
+        description: "detected value format",
+        read: |r| r.detected_format.map(|v| Value::String(v.to_string())),
+    },
     RecordField {
         name: "key",
         kind: ValueKind::Text,
@@ -1708,6 +1716,7 @@ mod tests {
     fn check(expr: &str, value: &str) -> bool {
         let (value, headers) = rec(value);
         let view = RecordView {
+            detected_format: None,
             key: Some("ord-17"),
             value: Some(&value),
             headers: &headers,
@@ -1775,6 +1784,7 @@ mod tests {
             ("x".to_string(), "last".to_string()),
         ];
         let view = RecordView {
+            detected_format: None,
             key: None,
             value: Some("{}"),
             headers: &headers,
@@ -1935,6 +1945,7 @@ mod tests {
     fn matches_parsed_reads_the_given_value_not_the_text() {
         let headers = Vec::new();
         let view = RecordView {
+            detected_format: None,
             key: Some("k"),
             value: Some(r#"{"amount":5}"#),
             headers: &headers,
@@ -1957,6 +1968,7 @@ mod tests {
     fn decode_error_fields() {
         let headers = Vec::new();
         let view = |decode_error| RecordView {
+            detected_format: None,
             key: None,
             value: Some("raw"),
             headers: &headers,
@@ -2013,6 +2025,7 @@ mod tests {
     /// A record with `value` and the usual key, headers and timestamp.
     fn view<'a>(value: &'a str, headers: &'a [(String, String)]) -> RecordView<'a> {
         RecordView {
+            detected_format: None,
             key: Some("ord-17"),
             value: Some(value),
             headers,
