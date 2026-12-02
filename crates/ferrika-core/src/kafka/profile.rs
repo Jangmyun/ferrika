@@ -74,6 +74,12 @@ pub struct ClusterProfile {
     /// Avro payloads in the GUI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_registry_url: Option<String>,
+    /// Registry flavour; omitted means Confluent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_registry_flavor: Option<String>,
+    /// Interpret headerless eight-byte Apicurio IDs as global or content IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apicurio_wire_id: Option<String>,
     /// Kafka Connect REST URL (http://host:8083).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_url: Option<String>,
@@ -153,6 +159,8 @@ impl ClusterProfile {
             request_timeout_ms: None,
             read_only: false,
             schema_registry_url: None,
+            schema_registry_flavor: None,
+            apicurio_wire_id: None,
             connect_url: None,
             ksql_url: None,
             ksql_ca_location: None,
@@ -213,6 +221,8 @@ impl ClusterProfile {
         config.ssl_keystore_password = self.ssl_keystore_password.clone();
         config.read_only = self.read_only;
         config.schema_registry_url = self.schema_registry_url.clone();
+        config.schema_registry_flavor = self.schema_registry_flavor.clone();
+        config.apicurio_wire_id = self.apicurio_wire_id.clone();
         config.connect_url = self.connect_url.clone();
         config.oauth = OAuthConfig {
             method: self.oauth_method,
@@ -255,6 +265,8 @@ impl ClusterProfile {
             request_timeout_ms: Some(config.request_timeout.as_millis() as u64),
             read_only: config.read_only,
             schema_registry_url: config.schema_registry_url.clone(),
+            schema_registry_flavor: config.schema_registry_flavor.clone(),
+            apicurio_wire_id: config.apicurio_wire_id.clone(),
             connect_url: config.connect_url.clone(),
             // The client config knows no ksqlDB server.
             ksql_url: None,
@@ -1134,6 +1146,20 @@ impl ClusterProfile {
         if let Some(ms) = get("request.timeout.ms").and_then(|v| v.parse().ok()) {
             profile.request_timeout_ms = Some(ms);
         }
+        if let Some(kind) = get("apicurio.wire.id") {
+            if matches!(kind, "global" | "content") {
+                profile.apicurio_wire_id = Some(kind.to_string());
+            } else {
+                notes.push(format!("apicurio.wire.id={kind} is not supported"));
+            }
+        }
+        if let Some(flavor) = get("schema.registry.flavor") {
+            if matches!(flavor, "confluent" | "apicurio") {
+                profile.schema_registry_flavor = Some(flavor.to_string());
+            } else {
+                notes.push(format!("schema.registry.flavor={flavor} is not supported"));
+            }
+        }
         if let Some(url) = get("schema.registry.url") {
             // Basic auth: "KEY:SECRET" goes into the URL, as Ferrika expects.
             let user_info =
@@ -1153,6 +1179,22 @@ impl ClusterProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_flavor_round_trips_and_imports() {
+        let (profile, _) = ClusterProfile::from_properties("test", "bootstrap.servers=localhost:9092\nschema.registry.url=http://localhost:8080/apis/ccompat/v7\nschema.registry.flavor=apicurio\napicurio.wire.id=content\n").unwrap();
+        assert_eq!(
+            profile.to_kafka_config().schema_registry_flavor.as_deref(),
+            Some("apicurio")
+        );
+        assert_eq!(
+            profile.to_kafka_config().apicurio_wire_id.as_deref(),
+            Some("content")
+        );
+        let encoded = serde_json::to_string(&profile).unwrap();
+        let restored: ClusterProfile = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.schema_registry_flavor.as_deref(), Some("apicurio"));
+    }
 
     #[test]
     fn partitioner_is_stored_only_when_set_and_reaches_the_client_config() {

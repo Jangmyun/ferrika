@@ -316,3 +316,8 @@ CycloneDX SBOM are in [docs/sbom/](docs/sbom/).
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE).
+
+Apicurio Registry 2.x and 3.x can be used for Schema Registry reads and
+record decoding. Point a profile at its Confluent compatibility API and set
+`--schema-registry-flavor apicurio`; see [the CLI guide](docs/CLI.md) for
+the native wire formats and their limitations.

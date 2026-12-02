@@ -9,6 +9,8 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+- Decode Apicurio Registry IDs in Kafka headers and legacy eight-byte wire headers, alongside its Confluent compatibility API.
+
 ### Agent Skills for coding agents
 
 - New `skills/` directory with eight Agent Skills (a `SKILL.md` each) that

@@ -673,7 +673,12 @@ impl RecordTransform for DecodingTransform {
             // A value that did not decode (no wire format, unknown
             // schema) is not JSON text and goes on as it was read.
             (Some(decoder), Some(payload)) => decoder
-                .decode(payload)
+                .decode_record_with_headers(
+                    &msg.topic,
+                    ferrika_core::codec::proto_local::RecordPart::Value,
+                    payload,
+                    &msg.headers,
+                )
                 .await
                 .and_then(|d| serde_json::from_str::<Value>(&d.text).ok()),
             _ => None,

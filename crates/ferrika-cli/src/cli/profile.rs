@@ -130,6 +130,12 @@ pub struct ProfileAddArgs {
     /// Schema Registry URL: `schema` commands, Avro/Protobuf/JSON Schema decoding (`consume -D`) and encoding (`produce --schema`), the GUI and MCP
     #[arg(long, value_name = "URL")]
     pub schema_registry: Option<String>,
+    /// Schema Registry flavour (default: confluent).
+    #[arg(long, value_parser = ["confluent", "apicurio"])]
+    pub schema_registry_flavor: Option<String>,
+    /// Interpret headerless eight-byte Apicurio IDs as global or content IDs.
+    #[arg(long, value_parser = ["global", "content"], requires = "schema_registry_flavor")]
+    pub apicurio_wire_id: Option<String>,
     /// Schema Registry basic-auth user (Confluent Cloud: the Schema Registry API key)
     #[arg(long, requires = "schema_registry")]
     pub schema_registry_user: Option<String>,
@@ -522,6 +528,8 @@ pub async fn run(args: ProfileArgs, global: &GlobalOpts) -> anyhow::Result<()> {
                 add_args.set_active,
                 add_args.read_only,
                 schema_registry,
+                add_args.schema_registry_flavor,
+                add_args.apicurio_wire_id,
                 add_args.connect,
                 ksql,
                 add_args.partitioner,
@@ -1290,6 +1298,8 @@ fn handle_add(
     set_active: bool,
     read_only: bool,
     schema_registry: Option<String>,
+    schema_registry_flavor: Option<String>,
+    apicurio_wire_id: Option<String>,
     connect: Option<String>,
     ksql: KsqlSettings,
     partitioner: Option<Partitioner>,
@@ -1326,6 +1336,8 @@ fn handle_add(
     profile.ssl_key_password = stores.key_password;
     profile.read_only = read_only;
     profile.schema_registry_url = schema_registry;
+    profile.schema_registry_flavor = schema_registry_flavor;
+    profile.apicurio_wire_id = apicurio_wire_id;
     profile.connect_url = connect;
     profile.ksql_url = ksql.url;
     profile.ksql_ca_location = ksql.ca_location;
@@ -1396,6 +1408,18 @@ pub(crate) fn carry_over(existing: &ClusterProfile, new: &mut ClusterProfile) ->
         replaced.kept_read_only = true;
     }
     let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+
+    if new.schema_registry_flavor.is_none()
+        && same(&new.schema_registry_url, &existing.schema_registry_url)
+    {
+        new.schema_registry_flavor = existing.schema_registry_flavor.clone();
+    }
+
+    if new.apicurio_wire_id.is_none()
+        && same(&new.schema_registry_url, &existing.schema_registry_url)
+    {
+        new.apicurio_wire_id = existing.apicurio_wire_id.clone();
+    }
 
     // No `add` option sets it.
     if new.protobuf.is_none() {

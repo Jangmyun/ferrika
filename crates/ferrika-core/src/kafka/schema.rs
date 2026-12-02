@@ -14,6 +14,7 @@ use crate::model::schema::{SchemaRef, SchemaReference};
 pub struct SchemaRegistryClient {
     base_url: String,
     cache: Arc<RwLock<HashMap<u32, SchemaDefinition>>>,
+    native_cache: Arc<RwLock<HashMap<DecodeId, SchemaDefinition>>>,
     /// Per-request limit; `None` keeps the HTTP client's default (30 s).
     timeout: Option<std::time::Duration>,
 }
@@ -24,6 +25,7 @@ impl SchemaRegistryClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            native_cache: Arc::new(RwLock::new(HashMap::new())),
             timeout: None,
         }
     }
@@ -42,6 +44,7 @@ impl SchemaRegistryClient {
         Self {
             base_url: self.base_url,
             cache: Arc::new(RwLock::new(map)),
+            native_cache: self.native_cache,
             timeout: self.timeout,
         }
     }
@@ -96,6 +99,80 @@ impl SchemaRegistryClient {
             cache.insert(id, def.clone());
         }
 
+        Ok(IdLookup::Found(def))
+    }
+
+    async fn lookup_decode_id(&self, id: DecodeId) -> KafkaResult<IdLookup> {
+        if let Some(def) = self.native_cache.read().await.get(&id) {
+            return Ok(IdLookup::Found(def.clone()));
+        }
+        let (kind, number) = match id {
+            DecodeId::Confluent(id) => return self.lookup_schema_by_id(id).await,
+            DecodeId::Global(id) => ("globalIds", id),
+            DecodeId::Content(id) => ("contentIds", id),
+        };
+        let (root, version) = if let Some(root) = self.base_url.strip_suffix("/apis/ccompat/v6") {
+            (root, 2)
+        } else if let Some(root) = self.base_url.strip_suffix("/apis/ccompat/v7") {
+            (root, 3)
+        } else {
+            (self.base_url.as_str(), 3)
+        };
+        let url = format!("{root}/apis/registry/v{version}");
+        let mut endpoint = crate::kafka::http::Endpoint::parse(&url, 8081)?;
+        if let Some(timeout) = self.timeout {
+            endpoint = endpoint.with_timeout(timeout);
+        }
+        let response = endpoint
+            .send(
+                "GET",
+                &format!("/ids/{kind}/{number}?returnArtifactType=true"),
+                "application/json",
+                None,
+            )
+            .await?;
+        if !response.is_success() {
+            return Err(registry_error(&response));
+        }
+        let header_type = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-registry-artifacttype"))
+            .map(|(_, value)| value.clone());
+        let schema_type = if let Some(kind) = header_type {
+            kind
+        } else {
+            let parameter = match id {
+                DecodeId::Global(_) => "globalId",
+                DecodeId::Content(_) => "contentId",
+                DecodeId::Confluent(_) => unreachable!(),
+            };
+            let metadata = endpoint
+                .send(
+                    "GET",
+                    &format!("/search/artifacts?{parameter}={number}&limit=1"),
+                    "application/json",
+                    None,
+                )
+                .await?;
+            if !metadata.is_success() {
+                return Err(registry_error(&metadata));
+            }
+            let value: serde_json::Value = serde_json::from_str(&metadata.body)
+                .map_err(|e| KafkaError::schema(format!("Invalid Apicurio metadata: {e}")))?;
+            value
+                .get("artifacts")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|a| a.get("artifactType").or_else(|| a.get("type")))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| KafkaError::schema("Apicurio artifact type unavailable"))?
+                .to_string()
+        };
+        let body =
+            serde_json::json!({"schema": response.body, "schemaType": schema_type}).to_string();
+        let def = parse_definition(&body, false).map_err(KafkaError::schema)?;
+        self.native_cache.write().await.insert(id, def.clone());
         Ok(IdLookup::Found(def))
     }
 
@@ -639,6 +716,31 @@ impl SchemaRegistryClient {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum DecodeId {
+    Confluent(u32),
+    Global(u64),
+    Content(u64),
+}
+
+impl std::fmt::Display for DecodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Confluent(id) => write!(f, "{id}"),
+            Self::Global(id) => write!(f, "global {id}"),
+            Self::Content(id) => write!(f, "content {id}"),
+        }
+    }
+}
+impl DecodeId {
+    fn schema_ref(self) -> Option<SchemaRef> {
+        match self {
+            Self::Confluent(id) => Some(SchemaRef::id(id)),
+            _ => None,
+        }
+    }
+}
+
 /// A parsed Avro schema with its referenced schemas, or why it is unusable.
 type AvroWithReferences =
     KafkaResult<(crate::codec::avro::Schema, Vec<crate::codec::avro::Schema>)>;
@@ -648,14 +750,16 @@ type AvroWithReferences =
 pub struct PayloadDecoder {
     registry: Option<SchemaRegistryClient>,
     /// Parsed Avro schemas (or why one could not be used), by schema id.
-    avro: HashMap<u32, AvroWithReferences>,
+    avro: HashMap<DecodeId, AvroWithReferences>,
     /// Parsed Protobuf schemas (or why one could not be used), by schema id.
-    proto: HashMap<u32, KafkaResult<crate::codec::proto_schema::ProtoSchema>>,
+    proto: HashMap<DecodeId, KafkaResult<crate::codec::proto_schema::ProtoSchema>>,
     /// Schema ids whose lookup failed, with the error, whether the registry
     /// answered that the id does not exist, and when: asked again only
     /// after [`LOOKUP_RETRY_AFTER`], so an unreachable registry does not
     /// cost a timeout on every record.
-    failed: HashMap<u32, (String, bool, std::time::Instant)>,
+    failed: HashMap<DecodeId, (String, bool, std::time::Instant)>,
+    apicurio: bool,
+    apicurio_wire_id: Option<String>,
     /// Protobuf message types from local files, by topic
     /// ([`Self::decode_record`]); they win over the registry.
     local: Option<crate::codec::proto_local::LocalProtobuf>,
@@ -698,7 +802,21 @@ impl PayloadDecoder {
             proto: HashMap::new(),
             failed: HashMap::new(),
             local: None,
+            apicurio: false,
+            apicurio_wire_id: None,
         }
+    }
+
+    /// Enable Apicurio native wire formats.
+    pub fn with_apicurio(mut self, enabled: bool) -> Self {
+        self.apicurio = enabled;
+        self
+    }
+
+    /// Select the kind of a headerless eight-byte Apicurio ID.
+    pub fn with_apicurio_wire_id(mut self, kind: Option<&str>) -> Self {
+        self.apicurio_wire_id = kind.map(str::to_owned);
+        self
     }
 
     /// Decodes the topics `local` has rules for with its message types
@@ -723,12 +841,50 @@ impl PayloadDecoder {
         part: crate::codec::proto_local::RecordPart,
         bytes: &[u8],
     ) -> Option<DecodedPayload> {
+        self.decode_record_with_headers(topic, part, bytes, &[])
+            .await
+    }
+
+    /// Decode using record headers when Apicurio serde places the ID there.
+    pub async fn decode_record_with_headers(
+        &mut self,
+        topic: &str,
+        part: crate::codec::proto_local::RecordPart,
+        bytes: &[u8],
+        headers: &[(String, Vec<u8>)],
+    ) -> Option<DecodedPayload> {
         if let Some(decoded) = self
             .local
             .as_ref()
             .and_then(|local| local.decode(topic, part, bytes))
         {
             return Some(decoded);
+        }
+        let prefix = match part {
+            crate::codec::proto_local::RecordPart::Key => "apicurio.key.",
+            crate::codec::proto_local::RecordPart::Value => "apicurio.value.",
+        };
+        if self.apicurio {
+            for (name, value) in headers.iter().rev() {
+                let kind = if name == &format!("{prefix}globalId") {
+                    1
+                } else if name == &format!("{prefix}contentId") {
+                    2
+                } else {
+                    continue;
+                };
+                let id = u64::from_be_bytes(value.as_slice().try_into().ok()?);
+                return self
+                    .decode_payload(
+                        if kind == 1 {
+                            DecodeId::Global(id)
+                        } else {
+                            DecodeId::Content(id)
+                        },
+                        bytes.to_vec(),
+                    )
+                    .await;
+            }
         }
         self.decode(bytes).await
     }
@@ -741,9 +897,26 @@ impl PayloadDecoder {
 
     /// `None` when `bytes` has no wire-format header.
     pub async fn decode(&mut self, bytes: &[u8]) -> Option<DecodedPayload> {
+        if self.apicurio
+            && bytes.len() >= 9
+            && bytes[0] == 0
+            && (self.apicurio_wire_id.is_some() || bytes[1..5] == [0, 0, 0, 0])
+        {
+            let id = u64::from_be_bytes(bytes[1..9].try_into().ok()?);
+            let key = if self.apicurio_wire_id.as_deref() == Some("content") {
+                DecodeId::Content(id)
+            } else {
+                DecodeId::Global(id)
+            };
+            return self.decode_payload(key, bytes[9..].to_vec()).await;
+        }
         let wire = parse_confluent_wire_format(bytes)?;
-        let id = wire.schema_id;
-        let text_body = || String::from_utf8_lossy(&wire.payload).into_owned();
+        self.decode_payload(DecodeId::Confluent(wire.schema_id), wire.payload)
+            .await
+    }
+
+    async fn decode_payload(&mut self, id: DecodeId, payload: Vec<u8>) -> Option<DecodedPayload> {
+        let text_body = || String::from_utf8_lossy(&payload).into_owned();
         let Some(registry) = &self.registry else {
             return Some(DecodedPayload {
                 text: text_body(),
@@ -768,7 +941,7 @@ impl PayloadDecoder {
                 return Some(failed(error, *not_found));
             }
         }
-        let lookup = match registry.lookup_schema_by_id(id).await {
+        let lookup = match registry.lookup_decode_id(id).await {
             Ok(IdLookup::Found(def)) => Ok(def),
             Ok(IdLookup::NotFound(e)) => Err((e, true)),
             Err(e) => Err((e, false)),
@@ -794,17 +967,17 @@ impl PayloadDecoder {
                     .or_insert_with(|| parse_avro_with_references(&def));
                 Some(match parsed {
                     Ok((schema, refs)) => {
-                        match crate::codec::avro::decode_with(schema, refs, &wire.payload) {
+                        match crate::codec::avro::decode_with(schema, refs, &payload) {
                             Ok(value) => DecodedPayload {
                                 text: value.to_string(),
                                 label: format!("AVRO schema {id}"),
-                                schema_ref: Some(SchemaRef::id(id)),
+                                schema_ref: id.schema_ref(),
                                 error: None,
                             },
                             Err(e) => DecodedPayload {
                                 text: text_body(),
                                 label: format!("AVRO schema {id} (decode failed: {e})"),
-                                schema_ref: Some(SchemaRef::id(id)),
+                                schema_ref: id.schema_ref(),
                                 error: Some(DecodeError {
                                     message: format!("decode failed: {e}"),
                                     poison: true,
@@ -815,7 +988,7 @@ impl PayloadDecoder {
                     Err(e) => DecodedPayload {
                         text: text_body(),
                         label: format!("AVRO schema {id} (unusable schema: {e})"),
-                        schema_ref: Some(SchemaRef::id(id)),
+                        schema_ref: id.schema_ref(),
                         error: Some(DecodeError {
                             message: format!("unusable schema: {e}"),
                             poison: true,
@@ -826,7 +999,7 @@ impl PayloadDecoder {
             "JSON" => Some(DecodedPayload {
                 text: text_body(),
                 label: format!("JSON schema {id}"),
-                schema_ref: Some(SchemaRef::id(id)),
+                schema_ref: id.schema_ref(),
                 error: None,
             }),
             "PROTOBUF" => {
@@ -837,7 +1010,7 @@ impl PayloadDecoder {
                     )
                 });
                 let typed = match parsed {
-                    Ok(schema) => crate::codec::proto_schema::read_message_indexes(&wire.payload)
+                    Ok(schema) => crate::codec::proto_schema::read_message_indexes(&payload)
                         .and_then(|(indexes, body)| {
                             let value = schema.decode(&indexes, body)?;
                             let name = schema.message_name(&indexes).unwrap_or_default();
@@ -850,27 +1023,27 @@ impl PayloadDecoder {
                     Ok((value, name)) => DecodedPayload {
                         text: value.to_string(),
                         label: format!("PROTOBUF schema {id} ({name})"),
-                        schema_ref: Some(SchemaRef {
-                            id,
-                            message: Some(name).filter(|n| !n.is_empty()),
+                        schema_ref: id.schema_ref().map(|mut r| {
+                            r.message = Some(name).filter(|n| !n.is_empty());
+                            r
                         }),
                         error: None,
                     },
                     // Fall back to field numbers.
                     Err(reason) => {
-                        match crate::codec::protobuf::skip_message_indexes(&wire.payload)
+                        match crate::codec::protobuf::skip_message_indexes(&payload)
                             .and_then(crate::codec::protobuf::decode_raw)
                         {
                             Ok(value) => DecodedPayload {
                                 text: value.to_string(),
                                 label: format!("PROTOBUF schema {id} (fields by number: {reason})"),
-                                schema_ref: Some(SchemaRef::id(id)),
+                                schema_ref: id.schema_ref(),
                                 error: None,
                             },
                             Err(e) => DecodedPayload {
                                 text: text_body(),
                                 label: format!("PROTOBUF schema {id} (decode failed: {e})"),
-                                schema_ref: Some(SchemaRef::id(id)),
+                                schema_ref: id.schema_ref(),
                                 error: Some(DecodeError {
                                     message: format!("decode failed: {e}"),
                                     poison: true,
@@ -883,7 +1056,7 @@ impl PayloadDecoder {
             other => Some(DecodedPayload {
                 text: text_body(),
                 label: format!("{other} schema {id} (not decoded)"),
-                schema_ref: Some(SchemaRef::id(id)),
+                schema_ref: id.schema_ref(),
                 error: None,
             }),
         }
@@ -926,6 +1099,119 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn apicurio_ids_in_headers_and_payload_use_native_api() {
+        use crate::codec::proto_local::RecordPart;
+        let schema = r#"{"type":"record","name":"Example","fields":[{"name":"n","type":"int"}]}"#;
+        let url = mock_registry(vec![
+            (
+                "/apis/registry/v2/search/artifacts?globalId=42&limit=1",
+                r#"{"artifacts":[{"type":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v2/search/artifacts?contentId=43&limit=1",
+                r#"{"artifacts":[{"type":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v3/search/artifacts?globalId=42&limit=1",
+                r#"{"artifacts":[{"artifactType":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v3/search/artifacts?contentId=43&limit=1",
+                r#"{"artifacts":[{"artifactType":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v3/ids/contentIds/4294967297?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v3/search/artifacts?contentId=4294967297&limit=1",
+                r#"{"artifacts":[{"artifactType":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v2/ids/globalIds/42?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v2/ids/contentIds/43?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v3/ids/globalIds/42?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v3/ids/contentIds/43?returnArtifactType=true",
+                schema.into(),
+            ),
+        ])
+        .await;
+        for version in [6, 7] {
+            let base = format!("{url}/apis/ccompat/v{version}");
+            let mut decoder = PayloadDecoder::new(Some(&base)).with_apicurio(true);
+            for (part, name, id) in [
+                (RecordPart::Value, "apicurio.value.globalId", 42u64),
+                (RecordPart::Key, "apicurio.key.contentId", 43),
+            ] {
+                let headers = vec![(name.to_string(), id.to_be_bytes().to_vec())];
+                let decoded = decoder
+                    .decode_record_with_headers("t", part, &[84], &headers)
+                    .await
+                    .unwrap();
+                assert_eq!(decoded.text, r#"{"n":42}"#);
+                assert!(decoded.error.is_none());
+            }
+            let mut wire = vec![0];
+            wire.extend_from_slice(&42u64.to_be_bytes());
+            wire.push(84);
+            assert_eq!(decoder.decode(&wire).await.unwrap().text, r#"{"n":42}"#);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicitly_selected_eight_byte_content_id_can_exceed_u32() {
+        let schema = r#"{"type":"record","name":"Example","fields":[{"name":"n","type":"int"}]}"#;
+        let url = mock_registry(vec![
+            (
+                "/apis/registry/v3/ids/contentIds/4294967297?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v3/search/artifacts?contentId=4294967297&limit=1",
+                r#"{"artifacts":[{"artifactType":"AVRO"}]}"#.into(),
+            ),
+        ])
+        .await;
+        let mut decoder = PayloadDecoder::new(Some(&url))
+            .with_apicurio(true)
+            .with_apicurio_wire_id(Some("content"));
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(&4294967297u64.to_be_bytes());
+        bytes.push(84);
+        assert_eq!(decoder.decode(&bytes).await.unwrap().text, r#"{"n":42}"#);
+    }
+
+    #[tokio::test]
+    async fn ccompat_base_path_is_used_for_subjects_and_ids() {
+        let url = mock_registry(vec![
+            ("/apis/ccompat/v7/subjects", r#"["orders-value"]"#.into()),
+            (
+                "/apis/ccompat/v7/schemas/ids/5",
+                r#"{"schema":"\"string\""}"#.into(),
+            ),
+        ])
+        .await;
+        let registry = SchemaRegistryClient::new(format!("{url}/apis/ccompat/v7/"));
+        assert_eq!(
+            registry.list_subjects().await.unwrap(),
+            vec!["orders-value"]
+        );
+        assert_eq!(
+            registry.get_schema_by_id(5).await.unwrap().schema,
+            r#""string""#
+        );
     }
 
     #[tokio::test]
@@ -1135,12 +1421,12 @@ mod decoder_tests {
         assert!(error.message.starts_with("lookup failed: "), "{error}");
         // An unreachable registry says nothing about the record.
         assert!(!error.poison);
-        let (_, _, at) = decoder.failed[&9].clone();
+        let (_, _, at) = decoder.failed[&DecodeId::Confluent(9)].clone();
         let second = decoder.decode(&bytes).await.unwrap();
         assert_eq!(second.label, first.label);
         assert_eq!(second.error, first.error);
         // Answered from the remembered failure, not a new request.
-        assert_eq!(decoder.failed[&9].2, at);
+        assert_eq!(decoder.failed[&DecodeId::Confluent(9)].2, at);
     }
 
     /// A registry answering every request with `status` and `body`.
@@ -1235,6 +1521,8 @@ mod decoder_tests {
             proto: HashMap::new(),
             failed: HashMap::new(),
             local: None,
+            apicurio: false,
+            apicurio_wire_id: None,
         };
         // zig-zag 21 = 42
         let bytes = encode_confluent_wire_format(7, &[84]);
@@ -1280,6 +1568,8 @@ mod decoder_tests {
             proto: HashMap::new(),
             failed: HashMap::new(),
             local: None,
+            apicurio: false,
+            apicurio_wire_id: None,
         };
         // Message index list [0], then field 1 = 42.
         let bytes = encode_confluent_wire_format(8, &[0x00, 0x08, 42]);

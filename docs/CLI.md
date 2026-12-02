@@ -1103,6 +1103,10 @@ ferrika consume orders-v1 -b --header-filter env=prod --header-filter trace_id:a
 # Limit message count or idle timeout
 ferrika consume orders-v1 -n 100 -t 5000
 
+# Apicurio Registry: use /apis/ccompat/v7 for 3.x, /apis/ccompat/v6 for 2.x
+ferrika profile add apicurio -b localhost:9092 --schema-registry http://localhost:8080/apis/ccompat/v7 --schema-registry-flavor apicurio
+ferrika -p apicurio consume orders -D
+
 # Decode Confluent Schema Registry wire-format headers (0x00 + 4-byte Schema ID)
 ferrika consume orders-v1 -b -D
 
@@ -1150,6 +1154,18 @@ audit -b | head -3`), only records whose whole line reached stdout count:
 their offsets are committed (per partition, the last such record + 1), the
 command exits 0, and the next run with the group starts after them. Records
 read but not written yet are read again by that run.
+
+Apicurio profiles use the compatibility API for schema commands and ordinary
+four-byte IDs. Native global and content IDs in Kafka key or value headers are
+looked up through the corresponding Registry API, as are legacy eight-byte
+global IDs after the magic byte. By default, headerless eight-byte global IDs are recognized when their high
+four bytes are zero. For larger IDs or eight-byte content IDs, set
+`--apicurio-wire-id global` or `--apicurio-wire-id content` on `profile add`;
+this selects eight-byte framing for that profile because it is ambiguous with
+four-byte framing. Native schema references and Apicurio-specific Protobuf framing are
+not resolved. Registry URL basic authentication and TLS use the same HTTP
+client as other Schema Registry profiles. Native lookups also require access to
+registry artifact search when the response does not identify the artifact type.
 
 Protobuf types without a Schema Registry can be kept in the profile, with
 rules that map topics (a name, a glob such as `orders.*` or a `/regex/`
