@@ -997,6 +997,40 @@ impl PayloadDecoder {
         self.decode(bytes).await
     }
 
+    /// Decode an explicitly selected format, trying configured registry wire formats first in auto mode.
+    pub async fn decode_format(
+        &mut self,
+        topic: &str,
+        part: crate::codec::proto_local::RecordPart,
+        bytes: &[u8],
+        headers: &[(String, Vec<u8>)],
+        format: crate::codec::formats::Format,
+    ) -> DecodedPayload {
+        if format == crate::codec::formats::Format::Auto && self.registry.is_some() {
+            // Local topic rules remain available through the existing -D path.
+            let decoded = if self.apicurio {
+                if let Some(id) = apicurio_header_id(part, headers) {
+                    self.decode_payload(id, bytes.to_vec()).await
+                } else {
+                    self.decode(bytes).await
+                }
+            } else {
+                self.decode(bytes).await
+            };
+            if let Some(mut decoded) = decoded {
+                if decoded.detected_format().is_none() {
+                    decoded.label.push_str(" [registry wire]");
+                }
+                if decoded.failed() {
+                    decoded.text = crate::codec::formats::hex(bytes);
+                }
+                return decoded;
+            }
+        }
+        let _ = topic;
+        crate::codec::formats::decode(format, bytes)
+    }
+
     /// Gives every Schema Registry request at most `timeout` (`--timeout`).
     pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.registry = self.registry.map(|r| r.with_timeout(timeout));
@@ -1678,6 +1712,27 @@ mod tests {
 mod decoder_tests {
     use super::*;
     use crate::codec::schema::encode_confluent_wire_format;
+
+    #[tokio::test]
+    async fn auto_tries_wire_only_with_registry_and_preserves_transient_failure() {
+        use crate::codec::formats::Format;
+        use crate::codec::proto_local::RecordPart;
+        let bytes = encode_confluent_wire_format(9, b"{}");
+        let mut no_registry = PayloadDecoder::new(None);
+        let plain = no_registry
+            .decode_format("t", RecordPart::Value, &bytes, &[], Format::Auto)
+            .await;
+        assert_ne!(plain.detected_format(), Some("registry"));
+        let mut registry = PayloadDecoder::new(Some("http://127.0.0.1:1"))
+            .with_timeout(std::time::Duration::from_secs(2));
+        let failed = registry
+            .decode_format("t", RecordPart::Value, &bytes, &[], Format::Auto)
+            .await;
+        assert_eq!(failed.detected_format(), Some("registry"));
+        assert!(failed.failed());
+        assert!(!failed.error.unwrap().poison);
+        assert!(failed.text.starts_with("hex:"));
+    }
 
     #[tokio::test]
     async fn a_failed_schema_lookup_is_not_repeated_for_every_record() {

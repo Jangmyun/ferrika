@@ -127,6 +127,14 @@ pub struct ConsumeArgs {
     #[arg(short = 'D', long = "decode-wire-format")]
     pub decode_wire_format: bool,
 
+    /// Decode the value as auto, json, msgpack, xml, text or hex
+    #[arg(long, value_parser = ["auto", "json", "msgpack", "xml", "text", "hex"])]
+    pub value_format: Option<String>,
+
+    /// Decode the key as auto, json, msgpack, xml, text or hex
+    #[arg(long, value_parser = ["auto", "json", "msgpack", "xml", "text", "hex"])]
+    pub key_format: Option<String>,
+
     /// Display payload as canonical 16-byte hexdump
     #[arg(long = "hex")]
     pub hex: bool,
@@ -349,7 +357,10 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
     }
     // With a registry, wire-format payloads are decoded (Avro/Protobuf to
     // JSON); with local Protobuf types, the topics they are mapped to.
-    let mut decoder = if args.decode_wire_format {
+    let mut decoder = if args.decode_wire_format
+        || args.value_format.is_some()
+        || args.key_format.is_some()
+    {
         let context = global.context();
         let profile_protobuf = context.profile.as_ref().and_then(|p| p.protobuf.as_ref());
         let local = match args.proto.decoding_for(&args.topic, profile_protobuf)? {
@@ -411,7 +422,8 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         if let Some(local) = local {
             decoder = decoder.with_local_protobuf(local);
         }
-        decoder.is_active().then_some(decoder)
+        (decoder.is_active() || args.value_format.is_some() || args.key_format.is_some())
+            .then_some(decoder)
     } else {
         if !args.proto.proto_file.is_empty() || !args.proto.proto_descriptor.is_empty() {
             eprintln!(
@@ -432,7 +444,9 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
     // With -D, --grep and -k look at the decoded text (an Avro or Protobuf
     // value is binary before decoding), so they run after the decode.
     let mut text_filter = None;
-    if args.decode_wire_format && (args.grep.is_some() || args.key_filter.is_some()) {
+    if (args.decode_wire_format || args.value_format.is_some() || args.key_format.is_some())
+        && (args.grep.is_some() || args.key_filter.is_some())
+    {
         let mut tf = MessageFilter::new().with_case_sensitive(args.case_sensitive);
         if let Some(ref g) = args.grep {
             tf = tf.with_grep(g)?;
@@ -765,21 +779,30 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         let decode = !args.hex;
                         let decoded = match (&mut decoder, msg.payload.as_deref()) {
                             (Some(decoder), Some(payload)) if decode => {
-                                decoder.decode_record_with_headers(&msg.topic, RecordPart::Value, payload, &msg.headers).await
+                                if let Some(format) = args.value_format.as_deref().and_then(|f| f.parse().ok()) {
+                                    Some(decoder.decode_format(&msg.topic, RecordPart::Value, payload, &msg.headers, format).await)
+                                } else if args.decode_wire_format { decoder.decode_record_with_headers(&msg.topic, RecordPart::Value, payload, &msg.headers).await } else { None }
                             }
                             _ => None,
                         };
                         // Schema-encoded keys are shown decoded too.
                         let decoded_key = match (&mut decoder, msg.key.as_deref()) {
                             (Some(decoder), Some(key)) if decode => {
-                                decoder.decode_record_with_headers(&msg.topic, RecordPart::Key, key, &msg.headers).await
+                                if let Some(format) = args.key_format.as_deref().and_then(|f| f.parse().ok()) {
+                                    Some(decoder.decode_format(&msg.topic, RecordPart::Key, key, &msg.headers, format).await)
+                                } else if args.decode_wire_format { decoder.decode_record_with_headers(&msg.topic, RecordPart::Key, key, &msg.headers).await } else { None }
                             }
                             _ => None,
                         };
+                        let failure_hex = |d: Option<crate::codec::schema::DecodedPayload>, bytes: Option<&[u8]>| {
+                            d.map(|mut d| { if d.failed() { d.text = crate::codec::formats::hex(bytes.unwrap_or_default()); } d })
+                        };
+                        let decoded = failure_hex(decoded, msg.payload.as_deref());
+                        let decoded_key = failure_hex(decoded_key, msg.key.as_deref());
                         let mask_decoded = |d: Option<crate::codec::schema::DecodedPayload>| {
                             if mask {
                                 d.map(|d| crate::codec::schema::DecodedPayload {
-                                    text: mask_payload(&d.text, MaskStrategy::Partial),
+                                    text: if d.failed() { "<masked>".to_string() } else { mask_payload(&d.text, MaskStrategy::Partial) },
                                     ..d
                                 })
                             } else {
@@ -828,9 +851,10 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                             let msg_ref = match decoded_key {
                                 Some(k) => {
                                     shown = ConsumedMessage {
-                                        key: Some(
-                                            crate::codec::schema::key_text(&k.text).into_bytes(),
-                                        ),
+                                        key: Some(match &k.error {
+                                            Some(error) => format!("{} ({})", k.text, error.message).into_bytes(),
+                                            None => crate::codec::schema::key_text(&k.text).into_bytes(),
+                                        }),
                                         ..msg.clone()
                                     };
                                     &shown
@@ -1184,8 +1208,7 @@ fn add_decoded(
         serde_json::from_str::<serde_json::Value>(&d.text)
             .ok()
             .or_else(|| {
-                d.schema_ref
-                    .is_some()
+                (d.schema_ref.is_some() || d.label.starts_with("format:") || d.failed())
                     .then(|| serde_json::Value::from(d.text.clone()))
             })
     };
@@ -1193,13 +1216,27 @@ fn add_decoded(
         return;
     };
     if let Some(d) = value {
+        if let Some(format) = d.detected_format() {
+            obj.insert("detected_format".into(), format.into());
+        }
+        if let Some(error) = &d.error {
+            obj.insert("decode_error".into(), error.message.clone().into());
+        }
         if let Some(v) = as_json(d) {
             obj.insert("decoded".into(), v);
             obj.insert("decoded_with".into(), d.label.clone().into());
         }
     }
-    if let Some(k) = key.and_then(as_json) {
-        obj.insert("decoded_key".into(), k);
+    if let Some(d) = key {
+        if let Some(k) = as_json(d) {
+            obj.insert("decoded_key".into(), k);
+        }
+        if let Some(format) = d.detected_format() {
+            obj.insert("detected_key_format".into(), format.into());
+        }
+        if let Some(error) = &d.error {
+            obj.insert("key_decode_error".into(), error.message.clone().into());
+        }
     }
 }
 
@@ -1464,7 +1501,13 @@ fn format_message(
             .then(|| serde_json::from_str::<serde_json::Value>(&decoded.text).ok())
             .flatten()
             .and_then(|v| serde_json::to_string_pretty(&v).ok());
-        out.push_str(pretty.as_deref().unwrap_or(&decoded.text));
+        if let Some(error) = &decoded.error {
+            out.push_str(&format!("{} ({})", decoded.text, error.message));
+        } else if decoded.detected_format() == Some("xml") {
+            out.push_str(&crate::codec::formats::pretty_xml(&decoded.text));
+        } else {
+            out.push_str(pretty.as_deref().unwrap_or(&decoded.text));
+        }
     } else if let Some(ref wire) = wire_format {
         if let Some(payload_str) = wire.payload_as_str() {
             if pretty_json && wire.is_json {
@@ -1744,7 +1787,8 @@ mod tests {
         assert_eq!(record["decoded"]["amount"], 42);
         assert_eq!(record["decoded_with"], "AVRO schema 12");
         assert_eq!(record["payload_base64"], "AAAA");
-        assert!(record.get("decoded_key").is_none(), "{record}");
+        assert_eq!(record["decoded_key"], "not decoded");
+        assert_eq!(record["key_decode_error"], "lookup failed: timeout");
     }
 
     #[test]

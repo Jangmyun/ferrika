@@ -4,6 +4,7 @@ pub mod avro;
 pub mod base64;
 pub mod expr_complete;
 pub mod field_infer;
+pub mod formats;
 pub mod json_schema;
 pub mod pii;
 pub mod proto_local;

@@ -165,6 +165,8 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": PEEK_MAX, "default": 10 },
                     "where": { "type": "string", "description": "Keep only records matching an expression, e.g. $.amount > 100 && $.status == \"PAID\". Fields: $.path (JSON value), key, partition, offset, timestamp, headers.<name>, decode_error (true for a poison record: the value has a Schema Registry schema id but its bytes do not decode, its schema is unusable or the registry has no schema with that id; key failures and transient lookup failures such as timeouts do not count; filter with decode_error or not decode_error), decode_error_message (why the value or key did not decode, transient failures included); operators == != > >= < <= =~ contains exists && || !. =~ (regex) and contains ignore case; a =~ pattern that starts with (?-i) matches case, e.g. $.status =~ \"(?-i)ERROR\". Arithmetic + - * / % (- subtracts only after an operand, so $.a-b is the field a-b; / gives a decimal; overflow, division by zero or a wrong type make the value missing) and durations 500ms 30s 5m 2h 1d in milliseconds, e.g. timestamp > now() - 5m. Functions: lower(text), upper(text), trim(text), len(text|array|object), starts_with(text, prefix), ends_with(text, suffix), contains(text|array, part), matches(text, \"regex\"), number(v), int(v), string(v), abs(n), coalesce(a, b, ...), now() (epoch ms), ts(\"2024-05-01T12:00:00Z\") (epoch ms), e.g. len($.items) > 2 && lower(key) == \"eu-1\"" },
                     "scan_limit": { "type": "integer", "minimum": 1, "maximum": SCAN_MAX, "default": SCAN_DEFAULT, "description": "With where: most records to examine" },
+                    "value_format": { "type": "string", "enum": ["auto", "json", "msgpack", "xml", "text", "hex"] },
+                    "key_format": { "type": "string", "enum": ["auto", "json", "msgpack", "xml", "text", "hex"] },
                     "mask_pii": { "type": "boolean", "default": true, "description": "Mask emails, card numbers, SSNs and tokens" }
                 }
             },
@@ -744,7 +746,7 @@ pub(super) fn record_text(bytes: Option<&[u8]>, mask: bool) -> Value {
         }
     };
     if text.chars().count() > PEEK_TEXT_MAX {
-        text = text.chars().take(PEEK_TEXT_MAX).collect::<String>() + "…";
+        text = text.chars().take(PEEK_TEXT_MAX).collect::<String>() + "?";
     }
     json!(text)
 }
@@ -765,7 +767,11 @@ fn where_matches(
     }
     let mask = |d: &ferrika_core::codec::schema::DecodedPayload| {
         ferrika_core::codec::schema::DecodedPayload {
-            text: mask_payload(&d.text, MaskStrategy::Partial),
+            text: if d.failed() {
+                "<masked>".to_string()
+            } else {
+                mask_payload(&d.text, MaskStrategy::Partial)
+            },
             ..d.clone()
         }
     };
@@ -931,6 +937,18 @@ async fn peek_messages(
     // Protobuf records with the profile's local types, for both `where` and
     // the returned text.
     let (mut decoder, note) = peek_decoder(context);
+    let value_format = str_arg(args, "value_format")
+        .map(str::parse::<ferrika_core::codec::formats::Format>)
+        .transpose()
+        .map_err(KafkaError::config)?;
+    let key_format = str_arg(args, "key_format")
+        .map(str::parse::<ferrika_core::codec::formats::Format>)
+        .transpose()
+        .map_err(KafkaError::config)?;
+    if decoder.is_none() && (value_format.is_some() || key_format.is_some()) {
+        decoder = Some(ferrika_core::kafka::schema::PayloadDecoder::new(None));
+    }
+
     let mut selected = Vec::new();
     for topic in topics {
         let topic = topic.as_str();
@@ -1013,19 +1031,51 @@ async fn peek_messages(
             let (mut value, mut key) = (None, None);
             if let Some(decoder) = decoder.as_mut() {
                 if let Some(payload) = m.payload.as_deref() {
-                    value = decoder
-                        .decode_record_with_headers(
-                            &m.topic,
-                            RecordPart::Value,
-                            payload,
-                            &m.headers,
+                    value = if let Some(format) = value_format {
+                        Some(
+                            decoder
+                                .decode_format(
+                                    &m.topic,
+                                    RecordPart::Value,
+                                    payload,
+                                    &m.headers,
+                                    format,
+                                )
+                                .await,
                         )
-                        .await;
+                    } else {
+                        decoder
+                            .decode_record_with_headers(
+                                &m.topic,
+                                RecordPart::Value,
+                                payload,
+                                &m.headers,
+                            )
+                            .await
+                    };
                 }
                 if let Some(k) = m.key.as_deref() {
-                    key = decoder
-                        .decode_record_with_headers(&m.topic, RecordPart::Key, k, &m.headers)
-                        .await;
+                    key = if let Some(format) = key_format {
+                        Some(
+                            decoder
+                                .decode_format(&m.topic, RecordPart::Key, k, &m.headers, format)
+                                .await,
+                        )
+                    } else {
+                        decoder
+                            .decode_record_with_headers(&m.topic, RecordPart::Key, k, &m.headers)
+                            .await
+                    };
+                }
+            }
+            for (decoded, bytes) in [
+                (&mut value, m.payload.as_deref()),
+                (&mut key, m.key.as_deref()),
+            ] {
+                if let Some(d) = decoded {
+                    if d.failed() {
+                        d.text = ferrika_core::codec::formats::hex(bytes.unwrap_or_default());
+                    }
                 }
             }
             if filter.as_ref().is_none_or(|f| {
@@ -1061,10 +1111,12 @@ async fn peek_messages(
                 "offset": m.offset,
                 "timestamp": m.timestamp_ms.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).map(ferrika_core::model::time::rfc3339),
                 "key": match &key_text {
+                    Some(_) if mask && key.as_ref().is_some_and(|d| d.failed()) => json!("<masked>"),
                     Some(k) => record_text(Some(k.as_bytes()), mask),
                     None => record_text(m.key.as_deref(), mask),
                 },
                 "value": match value {
+                    Some(v) if mask && v.failed() => json!("<masked>"),
                     Some(v) => record_text(Some(v.text.as_bytes()), mask),
                     None => record_text(m.payload.as_deref(), mask),
                 },
@@ -1073,6 +1125,12 @@ async fn peek_messages(
             if topics.len() > 1 { record["topic"] = json!(m.topic); }
             if let Some(v) = value {
                 record["decoded"] = json!(v.label);
+                if let Some(format) = v.detected_format() { record["detected_format"] = json!(format); }
+                if let Some(error) = &v.error { record["decode_error"] = json!(error.message); }
+            }
+            if let Some(k) = key {
+                if let Some(format) = k.detected_format() { record["detected_key_format"] = json!(format); }
+                if let Some(error) = &k.error { record["key_decode_error"] = json!(error.message); }
             }
             record
         })
@@ -1171,6 +1229,35 @@ mod tests {
             .await
             .is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peek_advertises_record_formats() {
+        let tools = tool_definitions(true);
+        let peek = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "peek_messages")
+            .unwrap();
+        let props = &peek["inputSchema"]["properties"];
+        for name in ["value_format", "key_format"] {
+            assert!(props[name]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "auto"));
+            assert!(props[name]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "msgpack"));
+            assert!(props[name]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "xml"));
+        }
     }
 
     #[test]

@@ -488,6 +488,7 @@ impl Working {
             ),
         };
         let view = RecordView {
+            detected_format: None,
             key: key.as_deref(),
             value: text.as_deref(),
             headers: &headers,
