@@ -276,6 +276,12 @@ impl DecodedPayload {
         })
     }
 
+    /// Whether a format decode (`--value-format`) failed: `text` is then a
+    /// bounded `hex:` preview and `error` says why.
+    pub fn hex_failure(&self) -> bool {
+        self.failed() && self.text.starts_with("hex:")
+    }
+
     /// Whether decoding failed (see [`DecodedPayload::error`]).
     pub fn failed(&self) -> bool {
         self.error.is_some()

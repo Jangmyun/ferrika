@@ -746,7 +746,7 @@ pub(super) fn record_text(bytes: Option<&[u8]>, mask: bool) -> Value {
         }
     };
     if text.chars().count() > PEEK_TEXT_MAX {
-        text = text.chars().take(PEEK_TEXT_MAX).collect::<String>() + "?";
+        text = text.chars().take(PEEK_TEXT_MAX).collect::<String>() + "…";
     }
     json!(text)
 }
@@ -767,7 +767,7 @@ fn where_matches(
     }
     let mask = |d: &ferrika_core::codec::schema::DecodedPayload| {
         ferrika_core::codec::schema::DecodedPayload {
-            text: if d.failed() {
+            text: if d.hex_failure() {
                 "<masked>".to_string()
             } else {
                 mask_payload(&d.text, MaskStrategy::Partial)
@@ -1068,16 +1068,6 @@ async fn peek_messages(
                     };
                 }
             }
-            for (decoded, bytes) in [
-                (&mut value, m.payload.as_deref()),
-                (&mut key, m.key.as_deref()),
-            ] {
-                if let Some(d) = decoded {
-                    if d.failed() {
-                        d.text = ferrika_core::codec::formats::hex(bytes.unwrap_or_default());
-                    }
-                }
-            }
             if filter.as_ref().is_none_or(|f| {
                 where_matches(
                     f,
@@ -1111,12 +1101,12 @@ async fn peek_messages(
                 "offset": m.offset,
                 "timestamp": m.timestamp_ms.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).map(ferrika_core::model::time::rfc3339),
                 "key": match &key_text {
-                    Some(_) if mask && key.as_ref().is_some_and(|d| d.failed()) => json!("<masked>"),
+                    Some(_) if mask && key.as_ref().is_some_and(|d| d.hex_failure()) => json!("<masked>"),
                     Some(k) => record_text(Some(k.as_bytes()), mask),
                     None => record_text(m.key.as_deref(), mask),
                 },
                 "value": match value {
-                    Some(v) if mask && v.failed() => json!("<masked>"),
+                    Some(v) if mask && v.hex_failure() => json!("<masked>"),
                     Some(v) => record_text(Some(v.text.as_bytes()), mask),
                     None => record_text(m.payload.as_deref(), mask),
                 },
@@ -1125,12 +1115,16 @@ async fn peek_messages(
             if topics.len() > 1 { record["topic"] = json!(m.topic); }
             if let Some(v) = value {
                 record["decoded"] = json!(v.label);
-                if let Some(format) = v.detected_format() { record["detected_format"] = json!(format); }
-                if let Some(error) = &v.error { record["decode_error"] = json!(error.message); }
+                if value_format.is_some() {
+                    if let Some(format) = v.detected_format() { record["detected_format"] = json!(format); }
+                    if let Some(error) = v.error.as_ref().filter(|_| v.hex_failure()) { record["decode_error"] = json!(error.message); }
+                }
             }
             if let Some(k) = key {
-                if let Some(format) = k.detected_format() { record["detected_key_format"] = json!(format); }
-                if let Some(error) = &k.error { record["key_decode_error"] = json!(error.message); }
+                if key_format.is_some() {
+                    if let Some(format) = k.detected_format() { record["detected_key_format"] = json!(format); }
+                    if let Some(error) = k.error.as_ref().filter(|_| k.hex_failure()) { record["key_decode_error"] = json!(error.message); }
+                }
             }
             record
         })

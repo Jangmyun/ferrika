@@ -794,15 +794,10 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                             }
                             _ => None,
                         };
-                        let failure_hex = |d: Option<crate::codec::schema::DecodedPayload>, bytes: Option<&[u8]>| {
-                            d.map(|mut d| { if d.failed() { d.text = crate::codec::formats::hex(bytes.unwrap_or_default()); } d })
-                        };
-                        let decoded = failure_hex(decoded, msg.payload.as_deref());
-                        let decoded_key = failure_hex(decoded_key, msg.key.as_deref());
                         let mask_decoded = |d: Option<crate::codec::schema::DecodedPayload>| {
                             if mask {
                                 d.map(|d| crate::codec::schema::DecodedPayload {
-                                    text: if d.failed() { "<masked>".to_string() } else { mask_payload(&d.text, MaskStrategy::Partial) },
+                                    text: if d.hex_failure() { "<masked>".to_string() } else { mask_payload(&d.text, MaskStrategy::Partial) },
                                     ..d
                                 })
                             } else {
@@ -844,14 +839,14 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
 
                         let line = if json_lines {
                             let mut record = jsonl_record(&msg);
-                            add_decoded(&mut record, decoded.as_ref(), decoded_key.as_ref());
+                            add_decoded(&mut record, decoded.as_ref(), decoded_key.as_ref(), args.value_format.is_some() || args.key_format.is_some());
                             record.to_string()
                         } else {
                             let shown;
                             let msg_ref = match decoded_key {
                                 Some(k) => {
                                     shown = ConsumedMessage {
-                                        key: Some(match &k.error {
+                                        key: Some(match k.error.as_ref().filter(|_| k.hex_failure()) {
                                             Some(error) => format!("{} ({})", k.text, error.message).into_bytes(),
                                             None => crate::codec::schema::key_text(&k.text).into_bytes(),
                                         }),
@@ -1203,12 +1198,13 @@ fn add_decoded(
     record: &mut serde_json::Value,
     value: Option<&crate::codec::schema::DecodedPayload>,
     key: Option<&crate::codec::schema::DecodedPayload>,
+    report_formats: bool,
 ) {
     let as_json = |d: &crate::codec::schema::DecodedPayload| {
         serde_json::from_str::<serde_json::Value>(&d.text)
             .ok()
             .or_else(|| {
-                (d.schema_ref.is_some() || d.label.starts_with("format:") || d.failed())
+                (d.schema_ref.is_some() || d.label.starts_with("format:") || d.hex_failure())
                     .then(|| serde_json::Value::from(d.text.clone()))
             })
     };
@@ -1216,11 +1212,13 @@ fn add_decoded(
         return;
     };
     if let Some(d) = value {
-        if let Some(format) = d.detected_format() {
-            obj.insert("detected_format".into(), format.into());
-        }
-        if let Some(error) = &d.error {
-            obj.insert("decode_error".into(), error.message.clone().into());
+        if report_formats {
+            if let Some(format) = d.detected_format() {
+                obj.insert("detected_format".into(), format.into());
+            }
+            if let Some(error) = d.error.as_ref().filter(|_| d.hex_failure()) {
+                obj.insert("decode_error".into(), error.message.clone().into());
+            }
         }
         if let Some(v) = as_json(d) {
             obj.insert("decoded".into(), v);
@@ -1231,11 +1229,13 @@ fn add_decoded(
         if let Some(k) = as_json(d) {
             obj.insert("decoded_key".into(), k);
         }
-        if let Some(format) = d.detected_format() {
-            obj.insert("detected_key_format".into(), format.into());
-        }
-        if let Some(error) = &d.error {
-            obj.insert("key_decode_error".into(), error.message.clone().into());
+        if report_formats {
+            if let Some(format) = d.detected_format() {
+                obj.insert("detected_key_format".into(), format.into());
+            }
+            if let Some(error) = d.error.as_ref().filter(|_| d.hex_failure()) {
+                obj.insert("key_decode_error".into(), error.message.clone().into());
+            }
         }
     }
 }
@@ -1501,7 +1501,7 @@ fn format_message(
             .then(|| serde_json::from_str::<serde_json::Value>(&decoded.text).ok())
             .flatten()
             .and_then(|v| serde_json::to_string_pretty(&v).ok());
-        if let Some(error) = &decoded.error {
+        if let Some(error) = decoded.error.as_ref().filter(|_| decoded.hex_failure()) {
             out.push_str(&format!("{} ({})", decoded.text, error.message));
         } else if decoded.detected_format() == Some("xml") {
             out.push_str(&crate::codec::formats::pretty_xml(&decoded.text));
@@ -1783,11 +1783,19 @@ mod tests {
             }),
         };
         let mut record = serde_json::json!({"payload_base64": "AAAA"});
-        add_decoded(&mut record, Some(&decoded), Some(&failed));
+        add_decoded(&mut record, Some(&decoded), Some(&failed), false);
         assert_eq!(record["decoded"]["amount"], 42);
         assert_eq!(record["decoded_with"], "AVRO schema 12");
         assert_eq!(record["payload_base64"], "AAAA");
-        assert_eq!(record["decoded_key"], "not decoded");
+        assert!(record.get("decoded_key").is_none(), "{record}");
+        assert!(record.get("detected_format").is_none(), "{record}");
+
+        // With a format option the failure is reported.
+        let mut hexed = failed.clone();
+        hexed.text = "hex:00".into();
+        let mut record = serde_json::json!({"payload_base64": "AAAA"});
+        add_decoded(&mut record, Some(&decoded), Some(&hexed), true);
+        assert_eq!(record["decoded_key"], "hex:00");
         assert_eq!(record["key_decode_error"], "lookup failed: timeout");
     }
 

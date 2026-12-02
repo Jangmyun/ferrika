@@ -150,6 +150,16 @@ fn msgpack(bytes: &[u8]) -> Result<String, String> {
     }
     Ok(msgpack_value(v).to_string())
 }
+/// Valid JSON, kept as the original text.
+fn json(bytes: &[u8]) -> Result<String, String> {
+    serde_json::from_slice::<Value>(bytes).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
+}
+/// Auto detection takes only a map or an array at the top level: a lone
+/// integer, string or nil is one byte of any binary key and proves nothing.
+fn is_container(bytes: &[u8]) -> bool {
+    matches!(bytes.first(), Some(0x80..=0x9f | 0xdc..=0xdf))
+}
 fn is_plain_text(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|s| {
         s.chars()
@@ -210,24 +220,19 @@ pub fn pretty_xml(text: &str) -> String {
 pub fn decode(format: Format, bytes: &[u8]) -> DecodedPayload {
     let (name, result) = match format {
         Format::Auto => {
-            if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
-                ("json", Ok(v.to_string()))
-            } else if !is_plain_text(bytes) && msgpack(bytes).is_ok() {
+            if json(bytes).is_ok() {
+                ("json", json(bytes))
+            } else if !is_plain_text(bytes) && is_container(bytes) && msgpack(bytes).is_ok() {
                 ("msgpack", msgpack(bytes))
             } else if xml(bytes).is_ok() {
                 ("xml", xml(bytes))
-            } else if let Ok(s) = std::str::from_utf8(bytes) {
+            } else if let (true, Ok(s)) = (is_plain_text(bytes), std::str::from_utf8(bytes)) {
                 ("text", Ok(s.to_owned()))
             } else {
                 ("hex", Ok(hex(bytes)))
             }
         }
-        Format::Json => (
-            "json",
-            serde_json::from_slice::<Value>(bytes)
-                .map(|v| v.to_string())
-                .map_err(|e| e.to_string()),
-        ),
+        Format::Json => ("json", json(bytes)),
         Format::Msgpack => ("msgpack", msgpack(bytes)),
         Format::Xml => ("xml", xml(bytes)),
         Format::Text => (
@@ -281,6 +286,21 @@ mod tests {
             (b"<a/>", "xml"),
             (&[0x81, 0xa1, b'a', 1], "msgpack"),
             (&[0xc1], "hex"),
+            (&[0x01], "hex"),
+            (&[0xc0], "hex"),
+            (&[0xa1, b'a'], "hex"),
+            (b"12 34", "text"),
+            (b"3.14", "json"),
+            (b"null", "json"),
+            (b"\"x\"", "json"),
+            (b"[1,2]", "json"),
+            (
+                b"	
+", "text",
+            ),
+            (&[0x91, 0x01], "msgpack"),
+            (&[0x91, 0x01, 0x02], "hex"),
+            (&[0xff, 0xfe], "hex"),
         ] {
             assert_eq!(
                 decode(Format::Auto, bytes).label,
@@ -310,5 +330,45 @@ mod tests {
             serde_json::json!({"data":"Kg==", "type":2})
         );
         assert!(decode(Format::Json, b"x").failed());
+    }
+    #[test]
+    fn hostile_msgpack_does_not_panic_or_allocate() {
+        // Huge declared lengths with no data behind them.
+        for bytes in [
+            &[0xdd, 0xff, 0xff, 0xff, 0xff][..],
+            &[0xdf, 0xff, 0xff, 0xff, 0xff],
+            &[0xdb, 0xff, 0xff, 0xff, 0xff],
+            &[0xc6, 0xff, 0xff, 0xff, 0xff, 1],
+            &[0xc9, 0xff, 0xff, 0xff, 0xff, 1, 2],
+            &[0xde, 0xff, 0xff],
+            &[0xcb],
+            &[],
+        ] {
+            assert!(decode(Format::Msgpack, bytes).failed());
+            let auto = decode(Format::Auto, bytes);
+            assert!(auto.label == "format:hex" || auto.label == "format:text");
+        }
+        // 100000 nested arrays.
+        let deep = vec![0x91_u8; 100_000];
+        assert!(decode(Format::Msgpack, &deep).failed());
+        assert_eq!(decode(Format::Auto, &deep).label, "format:hex");
+    }
+    #[test]
+    fn failure_hex_is_bounded_and_carries_the_reason() {
+        let bytes = vec![0xc1_u8; 1000];
+        let d = decode(Format::Msgpack, &bytes);
+        assert!(d.failed() && d.hex_failure());
+        assert!(d.text.starts_with("hex:") && d.text.ends_with("..."));
+        assert!(d.text.len() < 300);
+        assert!(d.error.unwrap().poison);
+    }
+    #[test]
+    fn json_keeps_its_text_and_map_keys_stringify() {
+        assert_eq!(
+            decode(Format::Json, b"{ \"a\" : 1.0 }").text,
+            "{ \"a\" : 1.0 }"
+        );
+        let d = decode(Format::Msgpack, &[0x81, 0x01, 0xa1, b'x']);
+        assert_eq!(d.text, r#"{"1":"x"}"#);
     }
 }
