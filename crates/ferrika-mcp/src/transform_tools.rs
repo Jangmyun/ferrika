@@ -347,6 +347,8 @@ pub(super) async fn preview(
     let consumer = KafkaConsumerClient::scanner(&config)?;
     let mut decoder = request.decode.then(|| {
         ferrika_core::kafka::schema::PayloadDecoder::new(config.schema_registry_url.as_deref())
+            .with_apicurio(config.schema_registry_flavor.as_deref() == Some("apicurio"))
+            .with_apicurio_wire_id(config.apicurio_wire_id.as_deref())
             .with_timeout(config.request_timeout)
     });
     let mut partitions = consumer.topic_partitions(topic, timeout())?;
@@ -419,7 +421,12 @@ pub(super) async fn preview(
             tally.read += 1;
             let decoded = match (decoder.as_mut(), m.payload.as_deref()) {
                 (Some(decoder), Some(payload)) => decoder
-                    .decode(payload)
+                    .decode_record_with_headers(
+                        &m.topic,
+                        ferrika_core::codec::proto_local::RecordPart::Value,
+                        payload,
+                        &m.headers,
+                    )
                     .await
                     .and_then(|d| serde_json::from_str::<Value>(&d.text).ok()),
                 _ => None,

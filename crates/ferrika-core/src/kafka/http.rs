@@ -89,6 +89,8 @@ pub struct Response {
     pub status: u16,
     pub status_line: String,
     pub body: String,
+    /// Response headers as received.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Response {
@@ -522,6 +524,14 @@ fn parse_response(raw: &[u8]) -> KafkaResult<Response> {
         status,
         status_line,
         body,
+        headers: head
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                Some((name.trim().to_owned(), value.trim().to_owned()))
+            })
+            .collect(),
     })
 }
 

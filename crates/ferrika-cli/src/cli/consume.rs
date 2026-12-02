@@ -106,7 +106,7 @@ pub struct ConsumeArgs {
     #[arg(short = 's', long = "save")]
     pub save: Option<String>,
 
-    /// Decode Confluent Schema Registry wire-format headers (Magic byte 0x00 + 4-byte Schema ID)
+    /// Decode Schema Registry wire formats, including Apicurio when configured
     #[arg(short = 'D', long = "decode-wire-format")]
     pub decode_wire_format: bool,
 
@@ -331,6 +331,8 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
             .clone()
             .or_else(|| kafka_config.schema_registry_url.clone());
         let mut decoder = crate::kafka::schema::PayloadDecoder::new(url.as_deref())
+            .with_apicurio(kafka_config.schema_registry_flavor.as_deref() == Some("apicurio"))
+            .with_apicurio_wire_id(kafka_config.apicurio_wire_id.as_deref())
             .with_timeout(global.http_timeout());
         if let Some(local) = local {
             decoder = decoder.with_local_protobuf(local);
@@ -669,14 +671,14 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         let decode = !args.hex;
                         let decoded = match (&mut decoder, msg.payload.as_deref()) {
                             (Some(decoder), Some(payload)) if decode => {
-                                decoder.decode_record(&msg.topic, RecordPart::Value, payload).await
+                                decoder.decode_record_with_headers(&msg.topic, RecordPart::Value, payload, &msg.headers).await
                             }
                             _ => None,
                         };
                         // Schema-encoded keys are shown decoded too.
                         let decoded_key = match (&mut decoder, msg.key.as_deref()) {
                             (Some(decoder), Some(key)) if decode => {
-                                decoder.decode_record(&msg.topic, RecordPart::Key, key).await
+                                decoder.decode_record_with_headers(&msg.topic, RecordPart::Key, key, &msg.headers).await
                             }
                             _ => None,
                         };

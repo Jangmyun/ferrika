@@ -74,6 +74,12 @@ pub struct ClusterProfile {
     /// Avro payloads in the GUI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_registry_url: Option<String>,
+    /// Registry flavour; omitted means Confluent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_registry_flavor: Option<String>,
+    /// Interpret headerless eight-byte Apicurio IDs as global or content IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apicurio_wire_id: Option<String>,
     /// Kafka Connect REST URL (http://host:8083).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_url: Option<String>,
@@ -153,6 +159,8 @@ impl ClusterProfile {
             request_timeout_ms: None,
             read_only: false,
             schema_registry_url: None,
+            schema_registry_flavor: None,
+            apicurio_wire_id: None,
             connect_url: None,
             ksql_url: None,
             ksql_ca_location: None,
@@ -213,6 +221,8 @@ impl ClusterProfile {
         config.ssl_keystore_password = self.ssl_keystore_password.clone();
         config.read_only = self.read_only;
         config.schema_registry_url = self.schema_registry_url.clone();
+        config.schema_registry_flavor = self.schema_registry_flavor.clone();
+        config.apicurio_wire_id = self.apicurio_wire_id.clone();
         config.connect_url = self.connect_url.clone();
         config.oauth = OAuthConfig {
             method: self.oauth_method,
@@ -255,6 +265,8 @@ impl ClusterProfile {
             request_timeout_ms: Some(config.request_timeout.as_millis() as u64),
             read_only: config.read_only,
             schema_registry_url: config.schema_registry_url.clone(),
+            schema_registry_flavor: config.schema_registry_flavor.clone(),
+            apicurio_wire_id: config.apicurio_wire_id.clone(),
             connect_url: config.connect_url.clone(),
             // The client config knows no ksqlDB server.
             ksql_url: None,
@@ -1153,6 +1165,27 @@ impl ClusterProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_flavor_reaches_the_client_config_and_round_trips() {
+        let mut profile = ClusterProfile::new("test", "localhost:9092");
+        // Profiles saved before the setting existed load as Confluent.
+        let old = serde_json::to_string(&profile).unwrap();
+        assert!(!old.contains("flavor") && !old.contains("apicurio"));
+        let loaded: ClusterProfile = serde_json::from_str(&old).unwrap();
+        assert_eq!(loaded.schema_registry_flavor, None);
+
+        profile.schema_registry_url = Some("http://localhost:8080/apis/ccompat/v7".into());
+        profile.schema_registry_flavor = Some("apicurio".into());
+        profile.apicurio_wire_id = Some("content".into());
+        let config = profile.to_kafka_config();
+        assert_eq!(config.schema_registry_flavor.as_deref(), Some("apicurio"));
+        assert_eq!(config.apicurio_wire_id.as_deref(), Some("content"));
+        let restored: ClusterProfile =
+            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(restored.schema_registry_flavor.as_deref(), Some("apicurio"));
+        assert_eq!(restored.apicurio_wire_id.as_deref(), Some("content"));
+    }
 
     #[test]
     fn partitioner_is_stored_only_when_set_and_reaches_the_client_config() {

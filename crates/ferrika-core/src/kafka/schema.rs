@@ -14,6 +14,7 @@ use crate::model::schema::{SchemaRef, SchemaReference};
 pub struct SchemaRegistryClient {
     base_url: String,
     cache: Arc<RwLock<HashMap<u32, SchemaDefinition>>>,
+    native_cache: Arc<RwLock<HashMap<DecodeId, SchemaDefinition>>>,
     /// Per-request limit; `None` keeps the HTTP client's default (30 s).
     timeout: Option<std::time::Duration>,
 }
@@ -24,6 +25,7 @@ impl SchemaRegistryClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            native_cache: Arc::new(RwLock::new(HashMap::new())),
             timeout: None,
         }
     }
@@ -42,6 +44,7 @@ impl SchemaRegistryClient {
         Self {
             base_url: self.base_url,
             cache: Arc::new(RwLock::new(map)),
+            native_cache: self.native_cache,
             timeout: self.timeout,
         }
     }
@@ -97,6 +100,65 @@ impl SchemaRegistryClient {
         }
 
         Ok(IdLookup::Found(def))
+    }
+
+    /// Looks up a schema by an id read from a record: Confluent ids through
+    /// the (compatibility) API at the base URL, Apicurio global and content
+    /// ids through Apicurio's native API.
+    async fn lookup_decode_id(&self, id: DecodeId) -> KafkaResult<IdLookup> {
+        let (kind, parameter, number) = match id {
+            DecodeId::Confluent(id) => return self.lookup_schema_by_id(id).await,
+            DecodeId::Global(n) => ("globalIds", "globalId", n),
+            DecodeId::Content(n) => ("contentIds", "contentId", n),
+        };
+        if let Some(def) = self.native_cache.read().await.get(&id) {
+            return Ok(IdLookup::Found(def.clone()));
+        }
+        let mut last_error = None;
+        for api in native_api_urls(&self.base_url) {
+            let path = format!("/ids/{kind}/{number}?returnArtifactType=true");
+            let response = self.http_response_at(&api, "GET", &path, None).await?;
+            if !response.is_success() {
+                let error = registry_error(&response);
+                if is_native_not_found(&response) {
+                    return Ok(IdLookup::NotFound(error));
+                }
+                // A plain 404 is an API version this registry does not
+                // serve (Apicurio 2.x has no v3 API); try the next one.
+                let next = response.status == 404;
+                last_error = Some(error);
+                if next {
+                    continue;
+                }
+                break;
+            }
+            let header_type = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-registry-artifacttype"))
+                .map(|(_, value)| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let schema_type = match header_type {
+                Some(kind) => kind,
+                None => {
+                    let search = format!("/search/artifacts?{parameter}={number}&limit=1");
+                    let metadata = self.http_response_at(&api, "GET", &search, None).await?;
+                    if !metadata.is_success() {
+                        return Err(registry_error(&metadata));
+                    }
+                    artifact_type_from_search(&metadata.body)?
+                }
+            };
+            let body =
+                serde_json::json!({"schema": response.body, "schemaType": schema_type}).to_string();
+            let def = parse_definition(&body, false).map_err(|e| {
+                KafkaError::schema(format!("Apicurio Registry response for {id}: {e}"))
+            })?;
+            self.native_cache.write().await.insert(id, def.clone());
+            return Ok(IdLookup::Found(def));
+        }
+        Err(last_error
+            .unwrap_or_else(|| KafkaError::schema("Apicurio Registry native API unavailable")))
     }
 
     /// Fills `resolved_references` with the text of every schema `def`
@@ -510,13 +572,44 @@ impl SchemaRegistryClient {
         path: &str,
         body: Option<&str>,
     ) -> KafkaResult<crate::kafka::http::Response> {
-        let mut endpoint = crate::kafka::http::Endpoint::parse(&self.base_url, 8081)
+        self.send_to(
+            &self.base_url,
+            method,
+            path,
+            "application/vnd.schemaregistry.v1+json",
+            body,
+        )
+        .await
+    }
+
+    /// [`Self::http_response`] against another API of the same server
+    /// (Apicurio's native API), with the same credentials, TLS and timeout.
+    async fn http_response_at(
+        &self,
+        api_url: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> KafkaResult<crate::kafka::http::Response> {
+        self.send_to(api_url, method, path, "application/json", body)
+            .await
+    }
+
+    async fn send_to(
+        &self,
+        url: &str,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: Option<&str>,
+    ) -> KafkaResult<crate::kafka::http::Response> {
+        let mut endpoint = crate::kafka::http::Endpoint::parse(url, 8081)
             .map_err(|e| KafkaError::schema(format!("Schema Registry URL: {e}")))?;
         if let Some(timeout) = self.timeout {
             endpoint = endpoint.with_timeout(timeout);
         }
         endpoint
-            .send(method, path, "application/vnd.schemaregistry.v1+json", body)
+            .send(method, path, content_type, body)
             .await
             .map_err(|e| {
                 KafkaError::schema(format!(
@@ -543,6 +636,51 @@ fn is_schema_not_found(response: &crate::kafka::http::Response) -> bool {
             .ok()
             .and_then(|v| v.get("error_code").and_then(serde_json::Value::as_i64))
             == Some(40403)
+}
+
+/// The URLs of Apicurio Registry's native API to try, newest first, for a
+/// registry whose (compatibility API) base URL is `base_url`.
+/// `/apis/ccompat/v6` exists only in Apicurio 2.x (native v2);
+/// `/apis/ccompat/v7` in 2.x and 3.x, so v3 is tried before v2.
+fn native_api_urls(base_url: &str) -> Vec<String> {
+    let base = base_url.trim_end_matches('/');
+    if let Some(root) = base.strip_suffix("/apis/ccompat/v6") {
+        return vec![format!("{root}/apis/registry/v2")];
+    }
+    let root = base.strip_suffix("/apis/ccompat/v7").unwrap_or(base);
+    vec![
+        format!("{root}/apis/registry/v3"),
+        format!("{root}/apis/registry/v2"),
+    ]
+}
+
+/// Whether a native Apicurio API response says the id does not exist: a 404
+/// whose error names a missing content, artifact or version
+/// (`ContentNotFoundException`, ...). A 404 for an unknown path (the JAX-RS
+/// `NotFoundException`, a proxy page) is not an answer about the id.
+fn is_native_not_found(response: &crate::kafka::http::Response) -> bool {
+    response.status == 404
+        && serde_json::from_str::<serde_json::Value>(&response.body)
+            .ok()
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .is_some_and(|name| {
+                name.len() > "NotFoundException".len() && name.ends_with("NotFoundException")
+            })
+}
+
+/// The artifact type of the first hit of an Apicurio artifact search
+/// (`artifactType` in v3, `type` in v2).
+fn artifact_type_from_search(body: &str) -> KafkaResult<String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| KafkaError::schema(format!("Invalid Apicurio search response: {e}")))?;
+    value
+        .get("artifacts")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|a| a.get("artifactType").or_else(|| a.get("type")))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| KafkaError::schema("Apicurio Registry did not report the artifact type"))
 }
 
 /// The error for a non-2xx registry response.
@@ -639,6 +777,87 @@ impl SchemaRegistryClient {
     }
 }
 
+/// The schema id a record carries.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum DecodeId {
+    /// A four-byte id after the magic byte (Confluent, or Apicurio's
+    /// compatibility API).
+    Confluent(u32),
+    /// An Apicurio global id (an artifact version).
+    Global(u64),
+    /// An Apicurio content id.
+    Content(u64),
+}
+
+impl std::fmt::Display for DecodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Confluent(id) => write!(f, "{id}"),
+            Self::Global(id) => write!(f, "global {id}"),
+            Self::Content(id) => write!(f, "content {id}"),
+        }
+    }
+}
+
+impl DecodeId {
+    /// The reference for re-encoding; only Confluent ids have one.
+    fn schema_ref(self) -> Option<SchemaRef> {
+        match self {
+            Self::Confluent(id) => Some(SchemaRef::id(id)),
+            _ => None,
+        }
+    }
+}
+
+/// What a headerless eight-byte Apicurio payload id is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApicurioWireId {
+    Global,
+    Content,
+}
+
+/// The Apicurio id in the record headers for `part`
+/// (`apicurio.value.globalId`, `apicurio.key.contentId`, ...): an eight-byte
+/// big-endian long. The last such header wins; one of another length is
+/// ignored.
+fn apicurio_header_id(
+    part: crate::codec::proto_local::RecordPart,
+    headers: &[(String, Vec<u8>)],
+) -> Option<DecodeId> {
+    let prefix = match part {
+        crate::codec::proto_local::RecordPart::Key => "apicurio.key.",
+        crate::codec::proto_local::RecordPart::Value => "apicurio.value.",
+    };
+    headers.iter().rev().find_map(|(name, value)| {
+        let id = u64::from_be_bytes(value.as_slice().try_into().ok()?);
+        match name.strip_prefix(prefix)? {
+            "globalId" => Some(DecodeId::Global(id)),
+            "contentId" => Some(DecodeId::Content(id)),
+            _ => None,
+        }
+    })
+}
+
+/// An eight-byte Apicurio id after magic byte 0, and the payload after it.
+/// Without `kind` only an id whose high four bytes are zero is taken (as a
+/// global id): read as a four-byte id it would be id 0, which registries do
+/// not hand out.
+fn apicurio_payload_id(bytes: &[u8], kind: Option<ApicurioWireId>) -> Option<(DecodeId, &[u8])> {
+    let (&magic, rest) = bytes.split_first()?;
+    if magic != 0 || rest.len() < 8 {
+        return None;
+    }
+    let (id, payload) = rest.split_at(8);
+    let id = u64::from_be_bytes(id.try_into().ok()?);
+    let id = match kind {
+        Some(ApicurioWireId::Content) => DecodeId::Content(id),
+        Some(ApicurioWireId::Global) => DecodeId::Global(id),
+        None if id >> 32 == 0 => DecodeId::Global(id),
+        None => return None,
+    };
+    Some((id, payload))
+}
+
 /// A parsed Avro schema with its referenced schemas, or why it is unusable.
 type AvroWithReferences =
     KafkaResult<(crate::codec::avro::Schema, Vec<crate::codec::avro::Schema>)>;
@@ -648,14 +867,21 @@ type AvroWithReferences =
 pub struct PayloadDecoder {
     registry: Option<SchemaRegistryClient>,
     /// Parsed Avro schemas (or why one could not be used), by schema id.
-    avro: HashMap<u32, AvroWithReferences>,
+    avro: HashMap<DecodeId, AvroWithReferences>,
     /// Parsed Protobuf schemas (or why one could not be used), by schema id.
-    proto: HashMap<u32, KafkaResult<crate::codec::proto_schema::ProtoSchema>>,
+    proto: HashMap<DecodeId, KafkaResult<crate::codec::proto_schema::ProtoSchema>>,
     /// Schema ids whose lookup failed, with the error, whether the registry
     /// answered that the id does not exist, and when: asked again only
     /// after [`LOOKUP_RETRY_AFTER`], so an unreachable registry does not
     /// cost a timeout on every record.
-    failed: HashMap<u32, (String, bool, std::time::Instant)>,
+    failed: HashMap<DecodeId, (String, bool, std::time::Instant)>,
+    /// Whether Apicurio's native ids (record headers, eight-byte payload
+    /// ids) are read as well.
+    apicurio: bool,
+    /// What a headerless eight-byte payload id is, when the profile says;
+    /// otherwise only ids whose high four bytes are zero are taken as
+    /// eight-byte global ids.
+    apicurio_wire_id: Option<ApicurioWireId>,
     /// Protobuf message types from local files, by topic
     /// ([`Self::decode_record`]); they win over the registry.
     local: Option<crate::codec::proto_local::LocalProtobuf>,
@@ -698,7 +924,27 @@ impl PayloadDecoder {
             proto: HashMap::new(),
             failed: HashMap::new(),
             local: None,
+            apicurio: false,
+            apicurio_wire_id: None,
         }
+    }
+
+    /// Enable Apicurio native wire formats.
+    pub fn with_apicurio(mut self, enabled: bool) -> Self {
+        self.apicurio = enabled;
+        self
+    }
+
+    /// Reads every payload with magic byte 0 as an eight-byte Apicurio id of
+    /// this kind (`"global"` or `"content"`); `None` or another value keeps
+    /// four-byte ids. Has an effect only with [`Self::with_apicurio`].
+    pub fn with_apicurio_wire_id(mut self, kind: Option<&str>) -> Self {
+        self.apicurio_wire_id = match kind {
+            Some("global") => Some(ApicurioWireId::Global),
+            Some("content") => Some(ApicurioWireId::Content),
+            _ => None,
+        };
+        self
     }
 
     /// Decodes the topics `local` has rules for with its message types
@@ -723,12 +969,30 @@ impl PayloadDecoder {
         part: crate::codec::proto_local::RecordPart,
         bytes: &[u8],
     ) -> Option<DecodedPayload> {
+        self.decode_record_with_headers(topic, part, bytes, &[])
+            .await
+    }
+
+    /// Decode using record headers when Apicurio serde places the ID there.
+    pub async fn decode_record_with_headers(
+        &mut self,
+        topic: &str,
+        part: crate::codec::proto_local::RecordPart,
+        bytes: &[u8],
+        headers: &[(String, Vec<u8>)],
+    ) -> Option<DecodedPayload> {
         if let Some(decoded) = self
             .local
             .as_ref()
             .and_then(|local| local.decode(topic, part, bytes))
         {
             return Some(decoded);
+        }
+        if self.apicurio {
+            if let Some(id) = apicurio_header_id(part, headers) {
+                // The id is in the header; the payload is the bare encoding.
+                return self.decode_payload(id, bytes.to_vec()).await;
+            }
         }
         self.decode(bytes).await
     }
@@ -741,9 +1005,18 @@ impl PayloadDecoder {
 
     /// `None` when `bytes` has no wire-format header.
     pub async fn decode(&mut self, bytes: &[u8]) -> Option<DecodedPayload> {
+        if self.apicurio {
+            if let Some((id, payload)) = apicurio_payload_id(bytes, self.apicurio_wire_id) {
+                return self.decode_payload(id, payload.to_vec()).await;
+            }
+        }
         let wire = parse_confluent_wire_format(bytes)?;
-        let id = wire.schema_id;
-        let text_body = || String::from_utf8_lossy(&wire.payload).into_owned();
+        self.decode_payload(DecodeId::Confluent(wire.schema_id), wire.payload)
+            .await
+    }
+
+    async fn decode_payload(&mut self, id: DecodeId, payload: Vec<u8>) -> Option<DecodedPayload> {
+        let text_body = || String::from_utf8_lossy(&payload).into_owned();
         let Some(registry) = &self.registry else {
             return Some(DecodedPayload {
                 text: text_body(),
@@ -768,7 +1041,7 @@ impl PayloadDecoder {
                 return Some(failed(error, *not_found));
             }
         }
-        let lookup = match registry.lookup_schema_by_id(id).await {
+        let lookup = match registry.lookup_decode_id(id).await {
             Ok(IdLookup::Found(def)) => Ok(def),
             Ok(IdLookup::NotFound(e)) => Err((e, true)),
             Err(e) => Err((e, false)),
@@ -794,17 +1067,17 @@ impl PayloadDecoder {
                     .or_insert_with(|| parse_avro_with_references(&def));
                 Some(match parsed {
                     Ok((schema, refs)) => {
-                        match crate::codec::avro::decode_with(schema, refs, &wire.payload) {
+                        match crate::codec::avro::decode_with(schema, refs, &payload) {
                             Ok(value) => DecodedPayload {
                                 text: value.to_string(),
                                 label: format!("AVRO schema {id}"),
-                                schema_ref: Some(SchemaRef::id(id)),
+                                schema_ref: id.schema_ref(),
                                 error: None,
                             },
                             Err(e) => DecodedPayload {
                                 text: text_body(),
                                 label: format!("AVRO schema {id} (decode failed: {e})"),
-                                schema_ref: Some(SchemaRef::id(id)),
+                                schema_ref: id.schema_ref(),
                                 error: Some(DecodeError {
                                     message: format!("decode failed: {e}"),
                                     poison: true,
@@ -815,7 +1088,7 @@ impl PayloadDecoder {
                     Err(e) => DecodedPayload {
                         text: text_body(),
                         label: format!("AVRO schema {id} (unusable schema: {e})"),
-                        schema_ref: Some(SchemaRef::id(id)),
+                        schema_ref: id.schema_ref(),
                         error: Some(DecodeError {
                             message: format!("unusable schema: {e}"),
                             poison: true,
@@ -826,7 +1099,7 @@ impl PayloadDecoder {
             "JSON" => Some(DecodedPayload {
                 text: text_body(),
                 label: format!("JSON schema {id}"),
-                schema_ref: Some(SchemaRef::id(id)),
+                schema_ref: id.schema_ref(),
                 error: None,
             }),
             "PROTOBUF" => {
@@ -837,7 +1110,7 @@ impl PayloadDecoder {
                     )
                 });
                 let typed = match parsed {
-                    Ok(schema) => crate::codec::proto_schema::read_message_indexes(&wire.payload)
+                    Ok(schema) => crate::codec::proto_schema::read_message_indexes(&payload)
                         .and_then(|(indexes, body)| {
                             let value = schema.decode(&indexes, body)?;
                             let name = schema.message_name(&indexes).unwrap_or_default();
@@ -850,27 +1123,27 @@ impl PayloadDecoder {
                     Ok((value, name)) => DecodedPayload {
                         text: value.to_string(),
                         label: format!("PROTOBUF schema {id} ({name})"),
-                        schema_ref: Some(SchemaRef {
-                            id,
-                            message: Some(name).filter(|n| !n.is_empty()),
+                        schema_ref: id.schema_ref().map(|mut r| {
+                            r.message = Some(name).filter(|n| !n.is_empty());
+                            r
                         }),
                         error: None,
                     },
                     // Fall back to field numbers.
                     Err(reason) => {
-                        match crate::codec::protobuf::skip_message_indexes(&wire.payload)
+                        match crate::codec::protobuf::skip_message_indexes(&payload)
                             .and_then(crate::codec::protobuf::decode_raw)
                         {
                             Ok(value) => DecodedPayload {
                                 text: value.to_string(),
                                 label: format!("PROTOBUF schema {id} (fields by number: {reason})"),
-                                schema_ref: Some(SchemaRef::id(id)),
+                                schema_ref: id.schema_ref(),
                                 error: None,
                             },
                             Err(e) => DecodedPayload {
                                 text: text_body(),
                                 label: format!("PROTOBUF schema {id} (decode failed: {e})"),
-                                schema_ref: Some(SchemaRef::id(id)),
+                                schema_ref: id.schema_ref(),
                                 error: Some(DecodeError {
                                     message: format!("decode failed: {e}"),
                                     poison: true,
@@ -883,7 +1156,7 @@ impl PayloadDecoder {
             other => Some(DecodedPayload {
                 text: text_body(),
                 label: format!("{other} schema {id} (not decoded)"),
-                schema_ref: Some(SchemaRef::id(id)),
+                schema_ref: id.schema_ref(),
                 error: None,
             }),
         }
@@ -896,6 +1169,19 @@ mod tests {
 
     /// A Schema Registry stand-in answering GETs from `routes` (path, body).
     async fn mock_registry(routes: Vec<(&'static str, String)>) -> String {
+        mock_registry_with_status(
+            routes
+                .into_iter()
+                .map(|(path, body)| (path, "200 OK", body))
+                .collect(),
+        )
+        .await
+    }
+
+    /// [`mock_registry`] with a status line per route.
+    async fn mock_registry_with_status(
+        routes: Vec<(&'static str, &'static str, String)>,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -911,8 +1197,8 @@ mod tests {
                 }
                 let text = String::from_utf8_lossy(&request);
                 let path = text.split_whitespace().nth(1).unwrap_or("");
-                let (status, body) = match routes.iter().find(|(p, _)| *p == path) {
-                    Some((_, body)) => ("200 OK", body.clone()),
+                let (status, body) = match routes.iter().find(|(p, _, _)| *p == path) {
+                    Some((_, status, body)) => (*status, body.clone()),
                     None => (
                         "404 Not Found",
                         r#"{"error_code":40401,"message":"not found"}"#.to_string(),
@@ -926,6 +1212,277 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn apicurio_ids_in_headers_and_payload_use_native_api() {
+        use crate::codec::proto_local::RecordPart;
+        let schema = r#"{"type":"record","name":"Example","fields":[{"name":"n","type":"int"}]}"#;
+        let url = mock_registry(vec![
+            (
+                "/apis/registry/v2/search/artifacts?globalId=42&limit=1",
+                r#"{"artifacts":[{"type":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v2/search/artifacts?contentId=43&limit=1",
+                r#"{"artifacts":[{"type":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v3/search/artifacts?globalId=42&limit=1",
+                r#"{"artifacts":[{"artifactType":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v3/search/artifacts?contentId=43&limit=1",
+                r#"{"artifacts":[{"artifactType":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v3/ids/contentIds/4294967297?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v3/search/artifacts?contentId=4294967297&limit=1",
+                r#"{"artifacts":[{"artifactType":"AVRO"}]}"#.into(),
+            ),
+            (
+                "/apis/registry/v2/ids/globalIds/42?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v2/ids/contentIds/43?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v3/ids/globalIds/42?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v3/ids/contentIds/43?returnArtifactType=true",
+                schema.into(),
+            ),
+        ])
+        .await;
+        for version in [6, 7] {
+            let base = format!("{url}/apis/ccompat/v{version}");
+            let mut decoder = PayloadDecoder::new(Some(&base)).with_apicurio(true);
+            for (part, name, id) in [
+                (RecordPart::Value, "apicurio.value.globalId", 42u64),
+                (RecordPart::Key, "apicurio.key.contentId", 43),
+            ] {
+                let headers = vec![(name.to_string(), id.to_be_bytes().to_vec())];
+                let decoded = decoder
+                    .decode_record_with_headers("t", part, &[84], &headers)
+                    .await
+                    .unwrap();
+                assert_eq!(decoded.text, r#"{"n":42}"#);
+                assert!(decoded.error.is_none());
+            }
+            let mut wire = vec![0];
+            wire.extend_from_slice(&42u64.to_be_bytes());
+            wire.push(84);
+            assert_eq!(decoder.decode(&wire).await.unwrap().text, r#"{"n":42}"#);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicitly_selected_eight_byte_content_id_can_exceed_u32() {
+        let schema = r#"{"type":"record","name":"Example","fields":[{"name":"n","type":"int"}]}"#;
+        let url = mock_registry(vec![
+            (
+                "/apis/registry/v3/ids/contentIds/4294967297?returnArtifactType=true",
+                schema.into(),
+            ),
+            (
+                "/apis/registry/v3/search/artifacts?contentId=4294967297&limit=1",
+                r#"{"artifacts":[{"artifactType":"AVRO"}]}"#.into(),
+            ),
+        ])
+        .await;
+        let mut decoder = PayloadDecoder::new(Some(&url))
+            .with_apicurio(true)
+            .with_apicurio_wire_id(Some("content"));
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(&4294967297u64.to_be_bytes());
+        bytes.push(84);
+        assert_eq!(decoder.decode(&bytes).await.unwrap().text, r#"{"n":42}"#);
+    }
+
+    const EXAMPLE_AVRO: &str =
+        r#"{"type":"record","name":"Example","fields":[{"name":"n","type":"int"}]}"#;
+
+    #[test]
+    fn native_api_follows_the_compatibility_api_version() {
+        assert_eq!(
+            native_api_urls("http://r:8080/apis/ccompat/v6"),
+            ["http://r:8080/apis/registry/v2"]
+        );
+        assert_eq!(
+            native_api_urls("https://u:p@r/apis/ccompat/v7/"),
+            [
+                "https://u:p@r/apis/registry/v3",
+                "https://u:p@r/apis/registry/v2"
+            ]
+        );
+        assert_eq!(
+            native_api_urls("http://r:8080"),
+            [
+                "http://r:8080/apis/registry/v3",
+                "http://r:8080/apis/registry/v2"
+            ]
+        );
+    }
+
+    #[test]
+    fn apicurio_ids_are_read_from_eight_byte_headers_only() {
+        use crate::codec::proto_local::RecordPart;
+        let header = |name: &str, value: Vec<u8>| (name.to_string(), value);
+        let headers = vec![
+            header("apicurio.value.globalId", 7u64.to_be_bytes().to_vec()),
+            header("apicurio.key.contentId", 8u64.to_be_bytes().to_vec()),
+            // Four bytes: not an Apicurio id, ignored.
+            header("apicurio.value.contentId", vec![0, 0, 0, 9]),
+        ];
+        assert_eq!(
+            apicurio_header_id(RecordPart::Value, &headers),
+            Some(DecodeId::Global(7))
+        );
+        assert_eq!(
+            apicurio_header_id(RecordPart::Key, &headers),
+            Some(DecodeId::Content(8))
+        );
+        assert_eq!(apicurio_header_id(RecordPart::Key, &headers[..1]), None);
+    }
+
+    #[test]
+    fn a_four_byte_id_is_not_taken_for_an_eight_byte_one() {
+        let confluent = crate::codec::schema::encode_confluent_wire_format(7, &[1, 2, 3, 4, 5]);
+        assert_eq!(apicurio_payload_id(&confluent, None), None);
+        let mut legacy = vec![0];
+        legacy.extend_from_slice(&7u64.to_be_bytes());
+        legacy.push(84);
+        assert_eq!(
+            apicurio_payload_id(&legacy, None),
+            Some((DecodeId::Global(7), &[84][..]))
+        );
+        assert_eq!(
+            apicurio_payload_id(&confluent, Some(ApicurioWireId::Content)).map(|(id, _)| id),
+            Some(DecodeId::Content(0x0000_0007_0102_0304))
+        );
+        assert_eq!(apicurio_payload_id(&[0, 0, 0], None), None);
+        assert_eq!(apicurio_payload_id(&[1; 12], None), None);
+    }
+
+    #[tokio::test]
+    async fn confluent_ids_still_use_the_compatibility_api() {
+        use crate::codec::proto_local::RecordPart;
+        let url = mock_registry(vec![(
+            "/schemas/ids/7",
+            serde_json::json!({ "schema": EXAMPLE_AVRO }).to_string(),
+        )])
+        .await;
+        let headers = vec![(
+            "apicurio.value.globalId".to_string(),
+            42u64.to_be_bytes().to_vec(),
+        )];
+        let bytes = crate::codec::schema::encode_confluent_wire_format(7, &[84]);
+        // Without the Apicurio flavour its headers are ignored; with it, a
+        // four-byte id still goes to the compatibility API.
+        for apicurio in [false, true] {
+            let mut decoder = PayloadDecoder::new(Some(&url)).with_apicurio(apicurio);
+            let headers: &[(String, Vec<u8>)] = if apicurio { &[] } else { &headers };
+            let decoded = decoder
+                .decode_record_with_headers("t", RecordPart::Value, &bytes, headers)
+                .await
+                .unwrap();
+            assert_eq!(decoded.text, r#"{"n":42}"#, "apicurio: {apicurio}");
+            assert_eq!(decoded.schema_ref, Some(SchemaRef::id(7)));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_v2_api_is_used_when_v3_is_not_served() {
+        let url = mock_registry_with_status(vec![
+            (
+                "/apis/registry/v3/ids/globalIds/42?returnArtifactType=true",
+                "404 Not Found",
+                r#"{"error_code":404,"name":"NotFoundException","message":"RESTEASY003210"}"#
+                    .into(),
+            ),
+            (
+                "/apis/registry/v2/ids/globalIds/42?returnArtifactType=true",
+                "200 OK",
+                EXAMPLE_AVRO.into(),
+            ),
+            (
+                "/apis/registry/v2/search/artifacts?globalId=42&limit=1",
+                "200 OK",
+                r#"{"artifacts":[{"type":"AVRO"}]}"#.into(),
+            ),
+        ])
+        .await;
+        let mut decoder =
+            PayloadDecoder::new(Some(&format!("{url}/apis/ccompat/v7"))).with_apicurio(true);
+        let mut bytes = vec![0];
+        bytes.extend_from_slice(&42u64.to_be_bytes());
+        bytes.push(84);
+        let decoded = decoder.decode(&bytes).await.unwrap();
+        assert_eq!(decoded.text, r#"{"n":42}"#);
+        assert_eq!(decoded.label, "AVRO schema global 42");
+        assert_eq!(decoded.schema_ref, None);
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_apicurio_id_is_a_poison_record() {
+        use crate::codec::proto_local::RecordPart;
+        let url = mock_registry_with_status(vec![
+            (
+                "/apis/registry/v3/ids/contentIds/5?returnArtifactType=true",
+                "404 Not Found",
+                r#"{"status":404,"name":"ContentNotFoundException","detail":"No content"}"#.into(),
+            ),
+            (
+                "/apis/registry/v3/ids/contentIds/6?returnArtifactType=true",
+                "503 Service Unavailable",
+                r#"{"message":"busy"}"#.into(),
+            ),
+        ])
+        .await;
+        let mut decoder =
+            PayloadDecoder::new(Some(&format!("{url}/apis/ccompat/v7"))).with_apicurio(true);
+        // 5: the registry has no such content. 6: it failed. 7: neither
+        // native API version is served (plain 404s).
+        for (id, poison) in [(5u64, true), (6, false), (7, false)] {
+            let headers = vec![(
+                "apicurio.value.contentId".to_string(),
+                id.to_be_bytes().to_vec(),
+            )];
+            let decoded = decoder
+                .decode_record_with_headers("t", RecordPart::Value, &[84], &headers)
+                .await
+                .unwrap();
+            let error = decoded.error.unwrap();
+            assert_eq!(error.poison, poison, "content {id}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ccompat_base_path_is_used_for_subjects_and_ids() {
+        let url = mock_registry(vec![
+            ("/apis/ccompat/v7/subjects", r#"["orders-value"]"#.into()),
+            (
+                "/apis/ccompat/v7/schemas/ids/5",
+                r#"{"schema":"\"string\""}"#.into(),
+            ),
+        ])
+        .await;
+        let registry = SchemaRegistryClient::new(format!("{url}/apis/ccompat/v7/"));
+        assert_eq!(
+            registry.list_subjects().await.unwrap(),
+            vec!["orders-value"]
+        );
+        assert_eq!(
+            registry.get_schema_by_id(5).await.unwrap().schema,
+            r#""string""#
+        );
     }
 
     #[tokio::test]
@@ -1135,12 +1692,12 @@ mod decoder_tests {
         assert!(error.message.starts_with("lookup failed: "), "{error}");
         // An unreachable registry says nothing about the record.
         assert!(!error.poison);
-        let (_, _, at) = decoder.failed[&9].clone();
+        let (_, _, at) = decoder.failed[&DecodeId::Confluent(9)].clone();
         let second = decoder.decode(&bytes).await.unwrap();
         assert_eq!(second.label, first.label);
         assert_eq!(second.error, first.error);
         // Answered from the remembered failure, not a new request.
-        assert_eq!(decoder.failed[&9].2, at);
+        assert_eq!(decoder.failed[&DecodeId::Confluent(9)].2, at);
     }
 
     /// A registry answering every request with `status` and `body`.
@@ -1235,6 +1792,8 @@ mod decoder_tests {
             proto: HashMap::new(),
             failed: HashMap::new(),
             local: None,
+            apicurio: false,
+            apicurio_wire_id: None,
         };
         // zig-zag 21 = 42
         let bytes = encode_confluent_wire_format(7, &[84]);
@@ -1280,6 +1839,8 @@ mod decoder_tests {
             proto: HashMap::new(),
             failed: HashMap::new(),
             local: None,
+            apicurio: false,
+            apicurio_wire_id: None,
         };
         // Message index list [0], then field 1 = 42.
         let bytes = encode_confluent_wire_format(8, &[0x00, 0x08, 42]);

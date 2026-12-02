@@ -1115,6 +1115,10 @@ ferrika consume orders-v1 -b --header-filter env=prod --header-filter trace_id:a
 # Limit message count or idle timeout
 ferrika consume orders-v1 -n 100 -t 5000
 
+# Apicurio Registry: use /apis/ccompat/v7 for 3.x, /apis/ccompat/v6 for 2.x
+ferrika profile add apicurio -b localhost:9092 --schema-registry http://localhost:8080/apis/ccompat/v7 --schema-registry-flavor apicurio
+ferrika -p apicurio consume orders -D
+
 # Decode Confluent Schema Registry wire-format headers (0x00 + 4-byte Schema ID)
 ferrika consume orders-v1 -b -D
 
@@ -1162,6 +1166,21 @@ audit -b | head -3`), only records whose whole line reached stdout count:
 their offsets are committed (per partition, the last such record + 1), the
 command exits 0, and the next run with the group starts after them. Records
 read but not written yet are read again by that run.
+
+Apicurio profiles (`--schema-registry-flavor apicurio`) use the
+compatibility API for the `schema` commands and four-byte record ids.
+Global and content ids in Kafka key or value headers (`apicurio.value.globalId`,
+`apicurio.key.contentId`, eight-byte big-endian) and eight-byte global ids
+after the magic byte are looked up through the native API (v3 first, v2 for
+Apicurio 2.x) with the same credentials, TLS settings and timeout. Without
+`--apicurio-wire-id`, an eight-byte payload id is recognised only when its
+high four bytes are zero, since that cannot be a four-byte id. Payloads
+from Apicurio serializers that write eight-byte ids without headers need
+`--apicurio-wire-id global` or `--apicurio-wire-id content` on
+`profile add`; the profile then reads every payload id as eight bytes. When
+the id response does not name the artifact type, the type is read with an
+artifact search, so the registry user needs read access to it. Native schema
+references and Apicurio's own Protobuf framing are not resolved.
 
 Protobuf types without a Schema Registry can be kept in the profile, with
 rules that map topics (a name, a glob such as `orders.*` or a `/regex/`

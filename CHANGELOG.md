@@ -14,6 +14,25 @@ versions, and 0.2.0 made it crate-internal.
 - The operations crate exposes reusable dump, restore and DLQ redrive loops with progress and cancellation, as well as the DLQ reason classifier and health webhook sender.
 - `health --webhook`: a webhook that answers with an error is reported by its HTTP status only, and an invalid webhook URL is no longer echoed, since incoming-webhook URLs carry their secret and some servers echo the request path.
 
+### Apicurio Registry
+
+- `profile add --schema-registry-flavor apicurio` marks a profile's
+  registry as Apicurio Registry 2.x or 3.x, used through its Confluent
+  compatibility API (`/apis/ccompat/v7`, or `/apis/ccompat/v6` on 2.x) for
+  the `schema` commands and four-byte record ids.
+- `consume -D`, `transform`, and the MCP `peek_messages` and transform
+  preview tools then also decode records whose Apicurio global or content id
+  is in a Kafka header (`apicurio.value.globalId`, `apicurio.key.contentId`,
+  ...) or is an eight-byte id after the magic byte; these ids are looked up
+  through the native API (v3, or v2 on Apicurio 2.x) with the profile's
+  credentials, TLS settings and timeout. `--apicurio-wire-id global|content`
+  reads every payload id as an eight-byte id of that kind; without it, only
+  eight-byte ids below 2^32 are recognised. A missing id makes a poison
+  record; an unreachable registry does not.
+- Not supported yet: native schema references and Apicurio's own Protobuf
+  framing. Profiles without the setting stay Confluent.
+- New CI job: a smoke test against Apicurio Registry 3.0.8.
+
 ### Agent Skills for coding agents
 
 - New `skills/` directory with eight Agent Skills (a `SKILL.md` each) that
