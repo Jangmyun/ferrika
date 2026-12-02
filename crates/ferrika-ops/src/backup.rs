@@ -1,10 +1,14 @@
-use std::time::Instant;
+use std::io::BufRead;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use ferrika_core::codec::base64;
 use ferrika_core::error::KafkaResult;
 use ferrika_core::kafka::consumer::ConsumedMessage;
+use ferrika_core::kafka::producer::{
+    DeliveryOutcome, DeliveryPipeline, KafkaProducerClient, OwnedProducerRecord,
+};
 
 /// The dump format version [`DumpRecord::from_message`] writes in
 /// `format_version`. A record without the field is version 1.
@@ -452,6 +456,407 @@ impl RestoreStats {
     }
 }
 
+/// Resolves when a shared cancellation flag is set. Pass this future to
+/// [`dump_loop`] or [`restore_loop`] when integrating with a flag-based UI.
+pub async fn wait_for_cancellation(cancelled: &std::sync::atomic::AtomicBool) {
+    while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What [`restore_loop`] restores and how.
+#[derive(Debug, Clone)]
+pub struct RestoreLoopOptions<'a> {
+    /// Topic the records are written to.
+    pub topic: &'a str,
+    /// Write each record to the partition it was dumped from.
+    pub preserve_partitions: bool,
+    /// Keep each record's dumped timestamp.
+    pub preserve_timestamps: bool,
+    /// Stop after this many records were handed to the producer.
+    pub max_messages: Option<usize>,
+    /// Records per second; `None` or a value of 0 or less is unlimited.
+    pub rate_limit: Option<f64>,
+    /// Non-empty lines to skip first (the `next_skip` of an earlier run).
+    pub skip: u64,
+}
+
+/// What [`restore_loop`] reports while it runs.
+#[derive(Debug)]
+pub enum RestoreEvent<'a> {
+    /// The counts so far, after each record handed to the producer.
+    Progress(&'a RestoreStats),
+    /// A line or record that could not be restored (only the first five
+    /// delivery failures are reported; all are counted).
+    Error(String),
+}
+
+/// How a [`restore_loop`] ended, once every record handed to the producer
+/// was delivered or failed.
+#[derive(Debug, Clone)]
+pub struct RestoreLoopResult {
+    /// Delivered records and bytes, elapsed time and rate.
+    pub stats: RestoreStats,
+    /// Lines that could not be read, parsed or delivered.
+    pub failed: u64,
+    /// The cancellation future completed before the input ended.
+    pub interrupted: bool,
+    /// The run stopped at [`RestoreLoopOptions::max_messages`].
+    pub hit_limit: bool,
+    /// The `skip` that resumes after this run.
+    pub next_skip: u64,
+}
+
+/// Restores a dump (JSON Lines, see [`DumpRecord`]) from `reader` through
+/// `producer`. `start_time` is the base of the rate limit. When `cancel`
+/// completes the loop stops reading and waits for the records already in
+/// flight, so the counts and `next_skip` are exact.
+pub async fn restore_loop<R, C, F>(
+    producer: &KafkaProducerClient,
+    reader: R,
+    args: &RestoreLoopOptions<'_>,
+    start_time: Instant,
+    cancel: C,
+    mut on_event: F,
+) -> RestoreLoopResult
+where
+    R: BufRead,
+    C: std::future::Future<Output = ()>,
+    F: FnMut(RestoreEvent<'_>),
+{
+    let (mut stats, _) = RestoreStats::new();
+    let rate = args.rate_limit.filter(|&r| r > 0.0);
+    let mut pipeline = DeliveryPipeline::new(RESTORE_MAX_IN_FLIGHT);
+    let mut submitted: u64 = 0;
+    let mut failed: u64 = 0;
+    // Non-empty lines consumed so far (including skipped ones); after the
+    // in-flight deliveries are drained this is the `--skip` that resumes.
+    let mut records_read: u64 = 0;
+    let mut interrupted = false;
+    let mut hit_limit = false;
+    tokio::pin!(cancel);
+
+    for line_result in reader.lines() {
+        if let Some(max) = args.max_messages {
+            if submitted >= max as u64 {
+                hit_limit = true;
+                break;
+            }
+        }
+        let stop = tokio::select! {
+            biased;
+            _ = &mut cancel => true,
+            _ = std::future::ready(()) => false,
+        };
+        if stop {
+            interrupted = true;
+            break;
+        }
+
+        let line = match line_result {
+            Ok(l) => l,
+            Err(e) => {
+                on_event(RestoreEvent::Error(format!(
+                    "Error reading input file: {e}"
+                )));
+                failed += 1;
+                break;
+            }
+        };
+
+        if line.trim().is_empty() {
+            continue;
+        }
+        records_read += 1;
+        if records_read <= args.skip {
+            continue;
+        }
+
+        let record: DumpRecord = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                on_event(RestoreEvent::Error(format!("Skipping invalid line: {e}")));
+                failed += 1;
+                continue;
+            }
+        };
+
+        let out_record = match build_restore_record(&record, args) {
+            Ok(r) => r,
+            Err(e) => {
+                on_event(RestoreEvent::Error(format!(
+                    "Skipping record at offset {}: {e}",
+                    record.offset
+                )));
+                failed += 1;
+                continue;
+            }
+        };
+
+        if let Some(r) = rate {
+            let due = start_time + Duration::from_secs_f64(submitted as f64 / r);
+            let stop = tokio::select! {
+                _ = tokio::time::sleep_until(due.into()) => false,
+                _ = &mut cancel => true,
+            };
+            if stop {
+                // This record was not sent; a resume must start with it.
+                records_read -= 1;
+                interrupted = true;
+                break;
+            }
+        }
+
+        submitted += 1;
+        match pipeline.submit(producer, &out_record).await {
+            Ok(Some(outcome)) => {
+                apply_restore_outcome(outcome, &mut stats, &mut failed, &mut on_event)
+            }
+            Ok(None) => {}
+            Err(e) => {
+                on_event(RestoreEvent::Error(format!(
+                    "Failed to restore message: {e}"
+                )));
+                failed += 1;
+            }
+        }
+
+        stats.elapsed_secs = start_time.elapsed().as_secs_f64();
+        stats.average_eps = stats.records_restored as f64 / stats.elapsed_secs.max(f64::EPSILON);
+        on_event(RestoreEvent::Progress(&stats));
+    }
+
+    // Wait for every record already handed to the producer, also after Ctrl+C,
+    // so the counts and the resume position below are exact.
+    while let Some(outcome) = pipeline.next_outcome().await {
+        apply_restore_outcome(outcome, &mut stats, &mut failed, &mut on_event);
+    }
+    let next_skip = records_read.max(args.skip);
+
+    let secs = start_time.elapsed().as_secs_f64();
+    stats.elapsed_secs = secs;
+    stats.average_eps = if secs > 0.0 {
+        stats.records_restored as f64 / secs
+    } else {
+        0.0
+    };
+
+    RestoreLoopResult {
+        stats,
+        failed,
+        interrupted,
+        hit_limit,
+        next_skip,
+    }
+}
+/// Maximum number of unacknowledged records while restoring.
+const RESTORE_MAX_IN_FLIGHT: usize = 10_000;
+
+/// Converts a dump line back into a producer record, keeping null payloads (tombstones).
+fn build_restore_record(
+    record: &DumpRecord,
+    args: &RestoreLoopOptions<'_>,
+) -> KafkaResult<OwnedProducerRecord> {
+    let mut out_record = OwnedProducerRecord::new(args.topic);
+    if let Some(payload) = record.extract_payload_bytes()? {
+        out_record = out_record.with_payload(payload);
+    }
+    if let Some(key) = record.extract_key_bytes()? {
+        out_record = out_record.with_key(key);
+    }
+    if args.preserve_partitions {
+        out_record = out_record.with_partition(record.partition);
+    }
+    if args.preserve_timestamps {
+        if let Some(ts) = record.timestamp_ms {
+            out_record = out_record.with_timestamp(ts);
+        }
+    }
+    for (k, v) in record.extract_all_headers()? {
+        out_record = match v {
+            Some(v) => out_record.with_header(k, v),
+            None => out_record.with_null_header(k),
+        };
+    }
+    Ok(out_record)
+}
+
+fn apply_restore_outcome(
+    outcome: DeliveryOutcome,
+    stats: &mut RestoreStats,
+    failed: &mut u64,
+    on_event: &mut impl FnMut(RestoreEvent<'_>),
+) {
+    match outcome.result {
+        Ok(_) => {
+            stats.records_restored += 1;
+            stats.bytes_restored += outcome.payload_bytes as u64;
+        }
+        Err(e) => {
+            *failed += 1;
+            if *failed <= 5 {
+                on_event(RestoreEvent::Error(format!(
+                    "Failed to restore message: {e}"
+                )));
+            }
+        }
+    }
+}
+
+/// When [`dump_loop`] stops.
+#[derive(Debug, Clone)]
+pub struct DumpLoopOptions<'a> {
+    /// Stop after this many records were written.
+    pub max_messages: Option<usize>,
+    /// Stop when every partition in [`DumpLoopState::end_offsets`] is read
+    /// to its end offset, or after `idle_timeout` without a record.
+    pub stop_at_end: bool,
+    /// See `stop_at_end`; unused without it.
+    pub idle_timeout: Duration,
+    /// Name of the output, used only in write error messages.
+    pub output: &'a str,
+}
+
+/// What [`dump_loop`] reads and updates while it runs.
+#[derive(Debug)]
+pub struct DumpLoopState<'a> {
+    /// Records that do not match are read but not written.
+    pub filter: &'a ferrika_core::kafka::filter::MessageFilter,
+    /// The `--to-timestamp` stop per partition.
+    pub time_stop: &'a mut ferrika_core::kafka::consumer::TimestampStop,
+    /// End offset per partition still to read; a partition is removed once
+    /// it is read to its end or past the timestamp stop.
+    pub end_offsets: &'a mut std::collections::HashMap<i32, i64>,
+}
+
+/// What [`dump_loop`] reports while it runs.
+#[derive(Debug)]
+pub enum DumpEvent<'a> {
+    /// The counts so far, after each record written.
+    Progress(&'a DumpStats),
+    /// A consumer error; the loop goes on.
+    Error(String),
+}
+
+/// How a [`dump_loop`] ended.
+#[derive(Debug, Clone)]
+pub struct DumpLoopResult {
+    /// Written records and bytes, elapsed time and rate.
+    pub stats: DumpStats,
+    /// Per partition, the offset after the last record read.
+    pub next_offsets: std::collections::HashMap<i32, i64>,
+    /// `stop_at_end` stopped on the idle timeout, so some partitions may
+    /// not have reached their end offsets.
+    pub stopped_idle: bool,
+    /// The cancellation future completed.
+    pub interrupted: bool,
+}
+
+/// Writes the records of an assigned consumer to `writer` as JSON Lines
+/// (see [`DumpRecord`]) until the limit, the partition ends (with
+/// `stop_at_end`), the idle timeout or the completion of `cancel`. The
+/// caller flushes `writer`.
+pub async fn dump_loop<W, C, F>(
+    consumer: &ferrika_core::kafka::consumer::KafkaConsumerClient,
+    writer: &mut W,
+    args: &DumpLoopOptions<'_>,
+    state: &mut DumpLoopState<'_>,
+    cancel: C,
+    mut on_event: F,
+) -> KafkaResult<DumpLoopResult>
+where
+    W: std::io::Write,
+    C: std::future::Future<Output = ()>,
+    F: FnMut(DumpEvent<'_>),
+{
+    let DumpLoopState {
+        filter,
+        time_stop,
+        end_offsets,
+    } = state;
+    let (mut stats, start_time) = DumpStats::new();
+    let mut next_offsets = std::collections::HashMap::new();
+    let mut stopped_idle = false;
+    let mut interrupted = false;
+    let stop_at_end = args.stop_at_end;
+    let idle_timeout = args.idle_timeout;
+    tokio::pin!(cancel);
+
+    loop {
+        if let Some(max) = args.max_messages {
+            if stats.records_dumped >= max as u64 {
+                break;
+            }
+        }
+        if (stop_at_end && end_offsets.is_empty()) || time_stop.all_done() {
+            break;
+        }
+
+        tokio::select! {
+            // Fallback for partitions whose last offsets are never delivered
+            // (transaction markers, compacted-away records); checked below.
+            _ = tokio::time::sleep(idle_timeout), if stop_at_end => {
+                stopped_idle = true;
+                break;
+            }
+            _ = &mut cancel => {
+                interrupted = true;
+                break;
+            }
+            msg_res = consumer.recv() => {
+                match msg_res {
+                    Ok(msg) => {
+                        next_offsets.insert(msg.partition, msg.offset + 1);
+                        if stop_at_end {
+                            if let Some(&end) = end_offsets.get(&msg.partition) {
+                                if msg.offset + 1 >= end {
+                                    end_offsets.remove(&msg.partition);
+                                }
+                            }
+                        }
+                        if !time_stop.admit(msg.partition, msg.timestamp_ms) {
+                            // Read past --to-timestamp: nothing more is needed from it.
+                            end_offsets.remove(&msg.partition);
+                            continue;
+                        }
+                        if !filter.matches(&msg) {
+                            continue;
+                        }
+
+                        let dump_record = DumpRecord::from_message(&msg);
+                        let json_line = serde_json::to_string(&dump_record)
+                            .map_err(|e| ferrika_core::error::KafkaError::Serialization(e.to_string()))?;
+
+                        let line_bytes = json_line.len() + 1; // + newline
+                        writeln!(writer, "{json_line}").map_err(|e| {
+                            ferrika_core::error::KafkaError::File(format!("Failed to write to '{}': {e}", args.output))
+                        })?;
+
+                        stats.records_dumped += 1;
+                        stats.bytes_dumped += line_bytes as u64;
+
+                        stats.elapsed_secs = start_time.elapsed().as_secs_f64();
+                        stats.average_eps = stats.records_dumped as f64 / stats.elapsed_secs.max(f64::EPSILON);
+                        on_event(DumpEvent::Progress(&stats));
+                    }
+                    Err(err) => {
+                        on_event(DumpEvent::Error(err.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    stats.elapsed_secs = start_time.elapsed().as_secs_f64();
+    stats.average_eps = stats.records_dumped as f64 / stats.elapsed_secs.max(f64::EPSILON);
+    Ok(DumpLoopResult {
+        stats,
+        next_offsets,
+        stopped_idle,
+        interrupted,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,5 +1209,101 @@ mod tests {
         let parsed: DumpRecord =
             serde_json::from_str(&json_line).expect("Deserialize from json line");
         assert_eq!(parsed, record);
+    }
+
+    use ferrika_core::kafka::{
+        config::KafkaClientConfig,
+        consumer::{KafkaConsumerClient, TimestampStop},
+        filter::MessageFilter,
+    };
+
+    #[tokio::test]
+    async fn flag_cancellation_completes_when_set() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let set_flag = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(1), wait_for_cancellation(&flag)),
+            set_flag
+        );
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_reports_bad_lines_and_respects_limit() {
+        let producer = KafkaProducerClient::new(&KafkaClientConfig::new("127.0.0.1:1")).unwrap();
+        let options = RestoreLoopOptions {
+            topic: "t",
+            preserve_partitions: false,
+            preserve_timestamps: false,
+            max_messages: None,
+            rate_limit: None,
+            skip: 0,
+        };
+        let mut errors = Vec::new();
+        let result = restore_loop(
+            &producer,
+            std::io::Cursor::new("invalid\n"),
+            &options,
+            Instant::now(),
+            std::future::pending(),
+            |event| {
+                if let RestoreEvent::Error(message) = event {
+                    errors.push(message);
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.next_skip, 1);
+        assert!(errors[0].contains("Skipping invalid line"));
+        let options = RestoreLoopOptions {
+            max_messages: Some(0),
+            ..options
+        };
+        let result = restore_loop(
+            &producer,
+            std::io::Cursor::new("invalid\n"),
+            &options,
+            Instant::now(),
+            std::future::pending(),
+            |_| {},
+        )
+        .await;
+        assert!(result.hit_limit);
+        assert_eq!(result.next_skip, 0);
+    }
+
+    #[tokio::test]
+    async fn dump_zero_limit_stops_without_reading() {
+        let config = KafkaClientConfig::new("127.0.0.1:1").with_group_id("dump-test");
+        let consumer = KafkaConsumerClient::new(&config).unwrap().detached();
+        let mut output = Vec::new();
+        let mut stop = TimestampStop::new(None, &[0]);
+        let mut ends = std::collections::HashMap::new();
+        let options = DumpLoopOptions {
+            max_messages: Some(0),
+            stop_at_end: false,
+            idle_timeout: Duration::from_secs(1),
+            output: "test",
+        };
+        let result = dump_loop(
+            &consumer,
+            &mut output,
+            &options,
+            &mut DumpLoopState {
+                filter: &MessageFilter::new(),
+                time_stop: &mut stop,
+                end_offsets: &mut ends,
+            },
+            std::future::pending(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.stats.records_dumped, 0);
+        assert!(output.is_empty());
     }
 }

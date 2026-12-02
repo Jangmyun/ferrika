@@ -373,7 +373,8 @@ with their type, state, class, tasks and the start of failure traces
 (optional `filter`, a name substring), and `connect_status` shows one
 connector (`name`): state, tasks with traces, config with secret values
 masked, and offsets (Kafka Connect 3.5+; `offsets_error` says why when the
-worker cannot show them). Changing connectors is left to the CLI.
+worker cannot show them), and `connect_topics` lists the topics one connector
+(`name`) has used (KIP-558). Changing connectors is left to the CLI.
 
 RabbitMQ (preview): `rabbit_queues`, `rabbit_exchanges` and
 `rabbit_bindings` list a virtual host through the management API, for the
@@ -578,6 +579,8 @@ ferrika connect offsets orders-jdbc-sink         # Connect 3.5+; -f json for the
 ferrika connect offsets orders-jdbc-sink --reset            # preview: current and new offsets
 ferrika connect offsets orders-jdbc-sink --reset --execute  # Connect 3.6+, connector stopped
 ferrika connect offsets orders-jdbc-sink --set offsets.json --execute
+ferrika connect topics orders-jdbc-sink          # topics it has used (KIP-558)
+ferrika connect topics orders-jdbc-sink --reset --execute
 ```
 
 `connect status` shows the config (secret values masked), the tasks and the
@@ -609,6 +612,14 @@ company policy and are recorded in the history: `ferrika undo` resumes a
 stopped connector and sets changed offsets back (the connector must still be
 stopped). Workers before 3.5 (stop, reading offsets) or 3.6 (reset, set)
 answer with an error naming the version needed.
+
+`connect topics` lists the topics a connector has used since it was
+created or its list was last reset (KIP-558, Connect 2.5+;
+`topic.tracking.enable`, on by default). `--reset` previews clearing the
+list and `--reset --execute` clears it (refused unless the worker sets
+`topic.tracking.allow.reset`, on by default). Resetting is `connect.change`
+for the company policy and is recorded in the history; it cannot be undone.
+The MCP read tool `connect_topics` returns the same list.
 
 ### RabbitMQ (`ferrika rabbit`, preview)
 
@@ -839,6 +850,7 @@ ferrika profile add prod -b kafka.prod:9092 --ksql-url https://ksql.prod:8088   
 
 ferrika ksql info                                  # version, Kafka cluster id, status
 ferrika ksql streams                               # also: tables, queries, topics
+ferrika ksql queries                               # with their sources, sinks and Kafka topics
 ferrika ksql describe orders --extended
 ferrika ksql query "SELECT * FROM order_totals WHERE id = 42;"            # pull query
 ferrika ksql query "SELECT * FROM orders EMIT CHANGES;" -n 20 --timeout 30 # push query

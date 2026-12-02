@@ -217,6 +217,13 @@ def scenarios():
     rc, out, err = ferrika(["connect", "status", SINK])
     check("connect status shows the connector and its task", rc == 0 and "task 0" in out, tail(out + err))
 
+    rc, out, text = cj(["topics", SINK])
+    check("connect topics lists tracked topics", rc == 0 and TOPIC in (out or {}).get("topics", []), tail(text))
+    rc, out, text = cj(["topics", SINK, "--reset"])
+    check("connect topics reset previews without executing", rc == 0 and (out or {}).get("preview") is True, tail(text))
+    rc, out, text = cj(["topics", SINK, "--reset", "--execute"])
+    check("connect topics reset executes", rc == 0 and (out or {}).get("reset") is True, tail(text))
+
     # --- offsets: show ----------------------------------------------------
     rc, out, text = cj(["offsets", SINK])
     shown = {o["partition"]["kafka_partition"]: o["offset"]["kafka_offset"] for o in (out or {}).get("offsets", [])}

@@ -17,7 +17,7 @@ use ferrika_core::kafka::connect::{display_value, ConnectClient, ConnectorView};
 use ferrika_core::kafka::context::ResolvedContext;
 
 /// The Kafka Connect read tools.
-pub(super) const CONNECT_TOOLS: [&str; 2] = ["connect_list", "connect_status"];
+pub(super) const CONNECT_TOOLS: [&str; 3] = ["connect_list", "connect_topics", "connect_status"];
 
 /// Most connectors `connect_list` returns.
 const LIST_MAX: usize = 500;
@@ -39,6 +39,12 @@ pub(super) fn definitions() -> Vec<Value> {
                     "filter": { "type": "string", "description": "Only connectors whose name contains this text" }
                 }
             },
+            "annotations": read_only
+        }),
+        json!({
+            "name": "connect_topics",
+            "description": "List the topics tracked by Kafka Connect for one connector.",
+            "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
             "annotations": read_only
         }),
         json!({
@@ -104,6 +110,10 @@ pub(super) async fn call(
                 "truncated": connectors.len() > LIST_MAX,
                 "connectors": shown,
             }))
+        }
+        "connect_topics" => {
+            let wanted = text("name").ok_or_else(|| KafkaError::config("'name' is required"))?;
+            Ok(json!({"connector": wanted, "topics": client.connector_topics(wanted).await?}))
         }
         "connect_status" => {
             let wanted = text("name").ok_or_else(|| KafkaError::config("'name' is required"))?;
@@ -222,6 +232,34 @@ mod tests {
         assert!(defs
             .iter()
             .all(|d| d["annotations"]["readOnlyHint"] == true));
+    }
+
+    #[tokio::test]
+    async fn topics_tool_reads_the_named_connector() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let count = socket.read(&mut request).await.unwrap();
+            assert!(String::from_utf8_lossy(&request[..count])
+                .starts_with("GET /connectors/sink/topics HTTP/1.1"));
+            let body = r#"{"sink":{"topics":["orders"]}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let mut context = crate::protocol::tests::context();
+        context.config.connect_url = Some(format!("http://{address}"));
+        let result = call("connect_topics", &json!({"name":"sink"}), &context)
+            .await
+            .unwrap();
+        assert_eq!(result["topics"], json!(["orders"]));
+        server.await.unwrap();
     }
 
     #[tokio::test]

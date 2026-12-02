@@ -50,6 +50,12 @@ pub struct QueryInfo {
     pub query_string: String,
     #[serde(default)]
     pub sinks: Vec<String>,
+    /// Source streams or tables, when provided by the server.
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// Source Kafka topics, when provided by the server.
+    #[serde(default)]
+    pub source_kafka_topics: Vec<String>,
     #[serde(default)]
     pub sink_kafka_topics: Vec<String>,
     /// `PERSISTENT`, `PUSH`.
@@ -312,6 +318,22 @@ mod tests {
         let out = serde_json::to_value(&d).unwrap();
         assert!(out.get("key_format").is_some(), "{out}");
         assert_eq!(out["kind"], "STREAM");
+    }
+
+    #[test]
+    fn query_info_reads_lineage_and_defaults_missing_fields() {
+        let query: QueryInfo = serde_json::from_value(json!({
+            "id": "q", "sources": ["INPUT"], "sourceKafkaTopics": ["input"],
+            "sinks": ["OUTPUT"], "sinkKafkaTopics": ["output"]
+        }))
+        .unwrap();
+        assert_eq!(query.sources, ["INPUT"]);
+        assert_eq!(query.source_kafka_topics, ["input"]);
+        assert_eq!(query.sinks, ["OUTPUT"]);
+        assert_eq!(query.sink_kafka_topics, ["output"]);
+        let minimal: QueryInfo = serde_json::from_value(json!({"id": "q"})).unwrap();
+        assert!(minimal.sources.is_empty());
+        assert!(minimal.source_kafka_topics.is_empty());
     }
 
     #[test]
