@@ -50,6 +50,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
 parser.add_argument("binary", nargs="?", default=str(ROOT / "target" / "release" / "ferrika"))
+parser.add_argument("--scan-binary", help="optional path to the ferrika-core topic_scan example")
 parser.add_argument("--broker", default="localhost:9092", help="bootstrap servers (default localhost:9092)")
 parser.add_argument("--prefix", default="zz-", help="name prefix of everything the run creates (default zz-)")
 ARGS = parser.parse_args()
@@ -230,6 +231,20 @@ def scenarios():
     group = f"{RUN}multi-group"
     rc, out = run(["consume", *selected, "-b", "-n", "3", "-t", "10000", "-g", group], timeout=40)
     check("multi-topic named read and group commit", rc == 0 and all(f"multi-record-{i}" in out for i in range(3)), f"rc={rc} {tail(out)}")
+    if ARGS.scan_binary:
+        cli_rc, cli_out = run(["-f", "json", "consume", *selected, "-b", "-n", "3", "-t", "10000"])
+        env = dict(os.environ)
+        env.update(ISOLATED)
+        scan = subprocess.run([ARGS.scan_binary, BROKER, *selected], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", env=env, timeout=40)
+        identity = lambda r: (r["topic"], r["partition"], r["offset"])
+        cli_records = {identity(r) for r in jsonl_lines(cli_out)}
+        scan_records = {identity(r) for r in jsonl_lines(scan.stdout)}
+        counts = {f"{name} 1 1" for name in selected}
+        check("library scan matches CLI across three topics",
+              cli_rc == 0 and scan.returncode == 0 and len(scan_records) == 3
+              and scan_records == cli_records and counts.issubset(set(scan.stderr.splitlines())),
+              f"cli={cli_rc} scan={scan.returncode} {tail(scan.stderr)}")
     for label, selector in (("regex", ["--topics-regex", "^" + re.escape(RUN) + "multi-[0-2]$"]),
                             ("group", ["--topics-of-group", group])):
         rc, out = run(["-f", "json", "consume", *selector, "-b", "-n", "3", "-t", "10000"], timeout=40)
