@@ -1088,6 +1088,18 @@ and exits with an error (audited as interrupted). Unconfirmed messages may
 still reach the topic.
 
 ### 4. Message Consumer (`ferrika consume`)
+
+Select fields or value expressions with `--columns`, optionally naming them with
+`as`. For example `ferrika -f table consume orders -b -n 20 --columns
+'key,$.user.id as user,$.amount' --sort-by '$.amount:desc'`. Sorting needs a
+bounded `-n`; it sorts the matched records read, rather than searching the entire
+topic for the largest or smallest values. With a consumer group, offsets are stored only after the whole
+sorted batch reaches stdout. Use `-f csv` for
+spreadsheet output or `-f json` to add a `columns` object to each JSON line.
+CSV cells that begin with spreadsheet formula characters are escaped. Missing
+values sort last. Columns see decoded values (with `-D`) and the same masking
+as the displayed record. Multi-topic tables include a topic column.
+
 ```bash
 # Read several topics, or select topics once by regex or consumer group
 ferrika consume orders-eu orders-us -b -n 10

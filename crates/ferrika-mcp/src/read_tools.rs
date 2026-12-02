@@ -164,6 +164,8 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
                     "from": { "type": "string", "description": "\"latest\" (default: the newest records), \"earliest\", or an offset number (needs partition)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": PEEK_MAX, "default": 10 },
                     "where": { "type": "string", "description": "Keep only records matching an expression, e.g. $.amount > 100 && $.status == \"PAID\". Fields: $.path (JSON value), key, partition, offset, timestamp, headers.<name>, decode_error (true for a poison record: the value has a Schema Registry schema id but its bytes do not decode, its schema is unusable or the registry has no schema with that id; key failures and transient lookup failures such as timeouts do not count; filter with decode_error or not decode_error), decode_error_message (why the value or key did not decode, transient failures included); operators == != > >= < <= =~ contains exists && || !. =~ (regex) and contains ignore case; a =~ pattern that starts with (?-i) matches case, e.g. $.status =~ \"(?-i)ERROR\". Arithmetic + - * / % (- subtracts only after an operand, so $.a-b is the field a-b; / gives a decimal; overflow, division by zero or a wrong type make the value missing) and durations 500ms 30s 5m 2h 1d in milliseconds, e.g. timestamp > now() - 5m. Functions: lower(text), upper(text), trim(text), len(text|array|object), starts_with(text, prefix), ends_with(text, suffix), contains(text|array, part), matches(text, \"regex\"), number(v), int(v), string(v), abs(n), coalesce(a, b, ...), now() (epoch ms), ts(\"2024-05-01T12:00:00Z\") (epoch ms), e.g. len($.items) > 2 && lower(key) == \"eu-1\"" },
+                    "columns": { "type": "string", "description": "Comma-separated value expressions with optional as aliases" },
+                    "sort_by": { "type": "string", "description": "Columns to sort by, optionally followed by :asc or :desc" },
                     "scan_limit": { "type": "integer", "minimum": 1, "maximum": SCAN_MAX, "default": SCAN_DEFAULT, "description": "With where: most records to examine" },
                     "mask_pii": { "type": "boolean", "default": true, "description": "Mask emails, card numbers, SSNs and tokens" }
                 }
@@ -912,6 +914,15 @@ async fn peek_messages(
         ),
         None => None,
     };
+    let columns = str_arg(args, "columns")
+        .map(ferrika_core::model::columns::Columns::parse)
+        .transpose()
+        .map_err(KafkaError::config)?;
+    let sort = match (str_arg(args, "sort_by"), &columns) {
+        (Some(text), Some(columns)) => columns.sort_spec(text).map_err(KafkaError::config)?,
+        (Some(_), None) => return Err(KafkaError::config("sort_by requires columns")),
+        (None, _) => Vec::new(),
+    };
     // A peek is a bounded read: `now()` is the time it starts, for every record.
     let scan_now = ferrika_core::model::expr::now_ms();
     // Without a filter every record read is returned; with one, up to
@@ -1049,7 +1060,7 @@ async fn peek_messages(
     } else {
         records.truncate(limit as usize);
     }
-    let out: Vec<Value> = records
+    let mut out: Vec<(Value, Vec<Option<Value>>)> = records
         .iter()
         .map(|(m, value, key)| {
             let mut headers: Vec<&str> = m.headers.iter().map(|(k, _)| k.as_str()).collect();
@@ -1074,9 +1085,24 @@ async fn peek_messages(
             if let Some(v) = value {
                 record["decoded"] = json!(v.label);
             }
-            record
+            let values = if let Some(columns) = &columns {
+                let visible = if mask { m.masked() } else { m.clone() };
+                let mask_decoded = |d: &ferrika_core::codec::schema::DecodedPayload| ferrika_core::codec::schema::DecodedPayload {
+                    text: if mask { mask_payload(&d.text, MaskStrategy::Partial) } else { d.text.clone() }, ..d.clone()
+                };
+                let value = value.as_ref().map(mask_decoded);
+                let key = key.as_ref().map(mask_decoded);
+                let values = ferrika_core::kafka::filter::evaluate_columns(columns, &visible, value.as_ref(), key.as_ref(), scan_now);
+                record["columns"] = columns.object(&values);
+                values
+            } else { Vec::new() };
+            (record, values)
         })
         .collect();
+    if !sort.is_empty() {
+        out.sort_by(|a, b| ferrika_core::model::columns::compare_rows(&a.1, &b.1, &sort));
+    }
+    let out: Vec<Value> = out.into_iter().map(|(record, _)| record).collect();
     let mut result = json!({ "count": out.len(), "masked": mask, "records": out });
     if topics.len() == 1 {
         result["topic"] = json!(topics[0]);

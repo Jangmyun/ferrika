@@ -593,11 +593,13 @@ pub(crate) async fn run(args: TransformArgs, global: &GlobalOpts) -> KafkaResult
             Ok(text) => eprintln!("{text}"),
             Err(e) => return Err(KafkaError::Serialization(e.to_string())),
         },
-        (OutputFormat::Table, true) => {
+        (OutputFormat::Table | OutputFormat::Csv, true) => {
             eprintln!();
             println!("{}", summary_table(&summary));
         }
-        (OutputFormat::Table, false) => eprintln!("{}", summary_table(&summary)),
+        (OutputFormat::Table | OutputFormat::Csv, false) => {
+            eprintln!("{}", summary_table(&summary))
+        }
     }
     match summary.failure() {
         Some(err) => Err(err),

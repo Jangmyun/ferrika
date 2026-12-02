@@ -578,7 +578,7 @@ async fn handle_fields(
             "notes": catalog.notes,
             "fields": rows,
         })),
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             println!(
                 "{} {} · {} schema {}{}",
                 "Fields of".cyan(),
@@ -657,7 +657,7 @@ async fn handle_list_subjects(registry_url: &str, global: &GlobalOpts) -> KafkaR
                 "subjects": subjects,
             }))?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             if subjects.is_empty() {
                 println!(
                     "{} No registered subjects found in Schema Registry.",
@@ -739,7 +739,7 @@ fn render_schema_definition(def: &SchemaDefinition, global: &GlobalOpts) {
                 crate::cli::exit_with_error(&e);
             }
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             let mut table = output::table(vec![
                 Cell::new("PROPERTY").fg(Color::Cyan),
                 Cell::new("VALUE").fg(Color::Cyan),
@@ -834,7 +834,7 @@ fn handle_decode_hex(hex_data: &str, global: &GlobalOpts) -> KafkaResult<()> {
             };
             output::print_json(&json_out)?;
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             println!("{} Wire-Format Decoding Result:\n", "📦".cyan());
 
             if let Some(ref msg) = wire_msg {

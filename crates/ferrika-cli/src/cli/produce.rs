@@ -174,7 +174,7 @@ pub async fn run(args: ProduceArgs, global: &GlobalOpts) -> anyhow::Result<()> {
         match producer.send(&record, None).await {
             Ok(receipt) => {
                 match global.format {
-                    OutputFormat::Table => {
+                    OutputFormat::Table | OutputFormat::Csv => {
                         println!(
                             "{} Message produced to topic '{}' [partition: {}, offset: {}]",
                             "✔".green().bold(),

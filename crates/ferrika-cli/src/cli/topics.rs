@@ -268,7 +268,7 @@ pub async fn run(args: TopicsArgs, global: &GlobalOpts) -> anyhow::Result<()> {
             record::finish(pending, &result, &format!("Created {target} from {source}"));
             let (partitions, replication, configs) = result?;
             match global.format {
-                OutputFormat::Table => println!(
+                OutputFormat::Table | OutputFormat::Csv => println!(
                     "{} Created '{}' from '{}' ({} partitions, replication {}, {} config override(s)).",
                     "✔".green().bold(),
                     target.cyan().bold(),
@@ -319,7 +319,7 @@ async fn handle_list(
             let counted = fill_message_counts(global, &mut filtered).await;
 
             match global.format {
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Csv => {
                     let table_str = render_topics_table(&filtered, counted);
                     println!("{table_str}");
                     println!(
@@ -380,7 +380,7 @@ async fn handle_describe(
             };
             let counted = fill_message_counts(global, std::slice::from_mut(&mut topic)).await;
             match global.format {
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Csv => {
                     println!("{}", format!("Topic: {}", topic.name).cyan().bold());
                     println!(
                         "  {} {}   {} {}   {} {}",
@@ -486,7 +486,7 @@ async fn handle_create(
             let (partitions, replication) = created_shape(admin, name, created).await;
             let shown = |n: Option<i32>| n.map_or("unknown".to_string(), |n| n.to_string());
             match global.format {
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Csv => {
                     println!(
                         "{} Topic '{}' created successfully (partitions: {}, replication: {})",
                         "✔".green().bold(),
@@ -619,7 +619,7 @@ async fn handle_config(
     let overrides = admin.describe_topic_overrides(topic, None).await?;
 
     match global.format {
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             if !changes.is_empty() {
                 let verb = if dry_run { "Validated" } else { "Applied" };
                 println!(
@@ -690,7 +690,7 @@ async fn handle_delete(
     match result {
         Ok(_) => {
             match global.format {
-                OutputFormat::Table => {
+                OutputFormat::Table | OutputFormat::Csv => {
                     println!(
                         "{} Topic '{}' deleted successfully.",
                         "✔".green().bold(),
@@ -984,7 +984,7 @@ async fn handle_elect_leaders(
             "already_preferred": outcome.already_preferred,
             "failed": outcome.failed,
         }))?,
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             let moved = if outcome.elected.len() == 1 {
                 "1 partition".to_string()
             } else {
@@ -1061,7 +1061,7 @@ async fn handle_purge(
     record::finish(pending, &result, &format!("Purged {topic}"));
     let purged = result?;
     match global.format {
-        OutputFormat::Table => println!(
+        OutputFormat::Table | OutputFormat::Csv => println!(
             "{} Purged {} of '{}'.",
             "✔".green().bold(),
             if purged == 1 {

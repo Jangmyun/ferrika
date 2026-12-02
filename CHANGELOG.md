@@ -9,6 +9,7 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+- Consume and MCP peek can project record expressions into named columns and sort bounded results.
 - `connect topics NAME` shows tracked topics; `--reset --execute` clears the tracking state under `connect.change`. MCP exposes the read as `connect_topics`.
 - `ksql queries` includes source and sink streams and Kafka topics when supplied by the server.
 - The operations crate exposes reusable dump, restore and DLQ redrive loops with progress and cancellation, as well as the DLQ reason classifier and health webhook sender.

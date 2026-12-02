@@ -326,6 +326,52 @@ pub fn expression_matches_at(
     )
 }
 
+/// Evaluate columns on the supplied visible record and decoded payloads. Callers
+/// must mask these inputs first whenever masking is enabled.
+pub fn evaluate_columns(
+    columns: &crate::model::columns::Columns,
+    msg: &ConsumedMessage,
+    decoded: Option<&crate::codec::schema::DecodedPayload>,
+    decoded_key: Option<&crate::codec::schema::DecodedPayload>,
+    now_ms: i64,
+) -> Vec<Option<serde_json::Value>> {
+    let value = decoded.map(|d| d.text.clone()).or_else(|| {
+        msg.payload
+            .as_deref()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+    });
+    let key = decoded_key
+        .map(|d| crate::codec::schema::key_text(&d.text))
+        .or_else(|| {
+            msg.key
+                .as_deref()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+        });
+    let headers = msg
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
+        .collect::<Vec<_>>();
+    let error = decode_error_message(decoded, decoded_key);
+    columns.evaluate(
+        &crate::model::expr::RecordView {
+            key: key.as_deref(),
+            value: value.as_deref(),
+            headers: &headers,
+            partition: msg.partition,
+            offset: msg.offset,
+            timestamp_ms: msg.timestamp_ms.unwrap_or(0),
+            decode_error: error
+                .as_deref()
+                .map(|message| crate::model::expr::DecodeFailure {
+                    message,
+                    poison: is_poison(decoded),
+                }),
+        },
+        now_ms,
+    )
+}
+
 /// What the field expressions read as `decode_error`: whether the value is
 /// a poison record (it did not decode with its schema, the schema cannot
 /// be used, or the Schema Registry has no schema with its id). A key that
@@ -379,6 +425,21 @@ mod tests {
             headers: header_map,
             null_headers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn columns_on_masked_records_do_not_expose_secrets() {
+        let msg = make_test_message(
+            Some("kim@example.com"),
+            Some(r#"{"password":"secret"}"#),
+            &[],
+            None,
+        );
+        let columns = crate::model::columns::Columns::parse("key,$.password").unwrap();
+        let raw = evaluate_columns(&columns, &msg, None, None, 0);
+        let masked = evaluate_columns(&columns, &msg.masked(), None, None, 0);
+        assert_ne!(raw, masked);
+        assert!(!columns.object(&masked).to_string().contains("secret"));
     }
 
     #[test]

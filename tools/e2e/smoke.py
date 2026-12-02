@@ -237,6 +237,16 @@ def scenarios():
         check(f"multi-topic {label} selects records from all topics",
               rc == 0 and {r.get("topic") for r in records} == set(selected), f"rc={rc} {tail(out)}")
 
+    t = topic("columns")
+    run(["produce", t, "-m", '{"amount":42,"items":[1,2]}'])
+    rc, out = run(["-f", "json", "consume", t, "-b", "-n", "1", "-t", "8000", "--columns", "$.amount as amount,len($.items) as count"], timeout=40)
+    records = jsonl_lines(out)
+    check("consume evaluates selected columns", rc == 0 and len(records) == 1 and records[0].get("columns") == {"amount": 42, "count": 2}, f"rc={rc} {tail(out)}")
+
+    run(["produce", t, "-m", '{"amount":7,"items":[]}'])
+    rc, out = run(["-f", "csv", "consume", t, "-b", "-n", "2", "-t", "8000", "-g", f"{t}-sorted", "--columns", "$.amount as amount", "--sort-by", "amount:desc"], timeout=40)
+    check("consume sorts CSV columns with a consumer group", rc == 0 and "amount\n42\n7" in out.replace("\r\n", "\n"), f"rc={rc} {tail(out)}")
+
     # --- hostile decoder input ------------------------------------------
     for sid, label in ((1, "avro fan-out bomb"), (2, "protobuf deep nesting")):
         t = topic(f"dec{sid}")

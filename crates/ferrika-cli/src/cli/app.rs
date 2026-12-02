@@ -261,6 +261,11 @@ pub fn run(mut cli: Cli) {
     if cli.command.as_ref().is_some_and(wants_diff_exit_codes) {
         cli::use_diff_exit_codes();
     }
+    if cli.global_opts.format == cli::OutputFormat::Csv
+        && !matches!(&cli.command, Some(Commands::Consume(_)))
+    {
+        cli::exit_with_error(&"--format csv is supported only for consume --columns");
+    }
     // Reads nothing and changes nothing: no policy, profile or audit.
     if let Some(Commands::Completions { shell }) = &cli.command {
         let mut command = <Cli as clap::CommandFactory>::command();
