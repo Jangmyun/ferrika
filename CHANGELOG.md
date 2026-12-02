@@ -9,6 +9,13 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Multi-topic consumption
+
+- `consume` and the MCP `peek_messages` tool can select up to 50 topics by
+  name, regular expression, or a group's committed offsets and assignments.
+  Internal topics are included only by explicit name. Export policy is
+  checked for each selected topic before records are read.
+
 ### Agent Skills for coding agents
 
 - New `skills/` directory with eight Agent Skills (a `SKILL.md` each) that

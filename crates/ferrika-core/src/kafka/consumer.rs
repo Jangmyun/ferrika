@@ -268,6 +268,45 @@ impl TimestampStop {
     }
 }
 
+/// Timestamp bounds for a read spanning several topics. Partition numbers
+/// are local to each topic and must not be shared between their stop states.
+#[derive(Debug, Clone, Default)]
+pub struct MultiTopicTimestampStop {
+    to: Option<i64>,
+    stops: std::collections::HashMap<String, TimestampStop>,
+}
+
+impl MultiTopicTimestampStop {
+    pub fn new(to: Option<i64>, partitions: &[(String, Vec<i32>)]) -> Self {
+        Self {
+            to,
+            stops: partitions
+                .iter()
+                .map(|(topic, partitions)| (topic.clone(), TimestampStop::new(to, partitions)))
+                .collect(),
+        }
+    }
+
+    pub fn admit(&mut self, topic: &str, partition: i32, timestamp_ms: Option<i64>) -> bool {
+        if self.to.is_none() {
+            return true;
+        }
+        self.stops
+            .get_mut(topic)
+            .is_some_and(|stop| stop.admit(partition, timestamp_ms))
+    }
+
+    pub fn finish(&mut self, topic: &str, partition: i32) {
+        if let Some(stop) = self.stops.get_mut(topic) {
+            stop.finish(partition);
+        }
+    }
+
+    pub fn all_done(&self) -> bool {
+        !self.stops.is_empty() && self.stops.values().all(TimestampStop::all_done)
+    }
+}
+
 impl ConsumedMessage {
     /// A copy of this record with PII masked in its key, payload and header values
     /// (each header value judged by its name, as JSON fields are by key).
@@ -1270,6 +1309,22 @@ fn uuid_or_timestamp() -> u128 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multi_topic_timestamp_stop_keeps_same_numbered_partitions_separate() {
+        let mut stop = super::MultiTopicTimestampStop::new(
+            Some(100),
+            &[("a".into(), vec![0]), ("b".into(), vec![0])],
+        );
+        assert!(!stop.admit("a", 0, Some(101)));
+        assert!(!stop.all_done());
+        assert!(stop.admit("b", 0, Some(100)));
+        stop.finish("b", 0);
+        assert!(stop.all_done());
+        assert!(!stop.admit("missing", 0, Some(1)));
+        let mut live = super::MultiTopicTimestampStop::new(None, &[]);
+        assert!(live.admit("subscribed-topic", 0, Some(1)));
+        assert!(!live.all_done());
+    }
     use super::*;
 
     #[test]

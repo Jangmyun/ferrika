@@ -324,6 +324,23 @@ pub fn run(mut cli: Cli) {
             cli::exit_with_error(&err);
         }
     }
+    if let Some(Commands::Consume(args)) = &mut cli.command {
+        // The group-offset client uses librdkafka's Tokio-backed consumer.
+        // Keep a reactor entered while resolving, before the policy gates.
+        let result = if args.topics_of_group.is_some() {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(err) => cli::exit_with_error(&err),
+            };
+            let _guard = runtime.enter();
+            args.resolve_topics(&cli.global_opts)
+        } else {
+            args.resolve_topics(&cli.global_opts)
+        };
+        if let Err(err) = result {
+            cli::exit_with_error(&err);
+        }
+    }
     // Record data leaving the app: refused under `export: forbidden` (before
     // the masking refusal of `dump` below, so that is the reason shown),
     // recorded under `export: audited`.
@@ -342,23 +359,26 @@ pub fn run(mut cli: Cli) {
                 cli::exit_with_error(&reason)
             }
         };
-        let request = governance::policy::ExportRequest {
-            source: "cli",
-            channel: gate.channel,
-            label: gate.label,
-            target: &gate.target,
-            records: None,
-            profile: &profile,
-            bootstrap: &bootstrap,
-            actor: None,
-        };
+        let targets = export_targets(cli.command.as_ref(), &gate);
         let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
-        if let Err(reason) = cli::authorize_record_export(&request, terminal) {
-            cli::exit_with_error(&reason);
-        }
-        if gate.channel != governance::policy::ExportChannel::Stdout || !terminal {
-            cli::note_export(policy, &bootstrap);
-            cli::remember_export(&request);
+        for target in targets {
+            let request = governance::policy::ExportRequest {
+                source: "cli",
+                channel: gate.channel,
+                label: gate.label,
+                target,
+                records: None,
+                profile: &profile,
+                bootstrap: &bootstrap,
+                actor: None,
+            };
+            if let Err(reason) = cli::authorize_record_export(&request, terminal) {
+                cli::exit_with_error(&reason);
+            }
+            if gate.channel != governance::policy::ExportChannel::Stdout || !terminal {
+                cli::note_export(policy, &bootstrap);
+                cli::remember_export(&request);
+            }
         }
     }
     if policy.masking_enforced() {
@@ -946,6 +966,14 @@ struct ExportGate {
     label: &'static str,
     /// Topics only, never the output path.
     target: String,
+}
+
+/// Every selected topic must pass the export gate before the read starts.
+fn export_targets<'a>(command: Option<&'a Commands>, gate: &'a ExportGate) -> Vec<&'a str> {
+    match command {
+        Some(Commands::Consume(args)) => args.resolved_topics.iter().map(String::as_str).collect(),
+        _ => vec![gate.target.as_str()],
+    }
 }
 
 /// Where `command` writes record data: a file, or stdout (an export only
@@ -1993,6 +2021,31 @@ mod tests {
                 assert!(reads_records(&cmd), "{args:?}");
             }
         }
+    }
+
+    #[test]
+    fn consume_export_checks_every_resolved_topic() {
+        let mut cmd = command(&["consume", "public", "restricted"]);
+        if let Commands::Consume(args) = &mut cmd {
+            args.resolved_topics = vec!["public".into(), "restricted".into()];
+        } else {
+            panic!("expected consume");
+        }
+        let gate = export_gate(&cmd).unwrap();
+        let mut checked = Vec::new();
+        let result: Result<(), &str> =
+            export_targets(Some(&cmd), &gate)
+                .into_iter()
+                .try_for_each(|topic| {
+                    checked.push(topic);
+                    if topic == "restricted" {
+                        Err("refused")
+                    } else {
+                        Ok(())
+                    }
+                });
+        assert_eq!(result, Err("refused"));
+        assert_eq!(checked, ["public", "restricted"]);
     }
 
     /// `lint` mixes config changes, replication changes and group deletes in

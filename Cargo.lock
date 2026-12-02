@@ -1363,6 +1363,7 @@ dependencies = [
  "ferrika-ops",
  "ferrika-rabbitmq",
  "jiff",
+ "regex",
  "ring",
  "serde",
  "serde_json",

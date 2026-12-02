@@ -156,6 +156,9 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
                 "type": "object",
                 "properties": {
                     "topic": { "type": "string" },
+                    "topics": { "type": "array", "items": { "type": "string" }, "description": "Topic names (at most 50)" },
+                    "topics_regex": { "type": "string", "description": "Select topic names matching this regex" },
+                    "topics_of_group": { "type": "string", "description": "Select topics with committed offsets or assignments for this group" },
                     "partition": { "type": "integer", "description": "Only this partition" },
                     "from": { "type": "string", "description": "\"latest\" (default: the newest records), \"earliest\", or an offset number (needs partition)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": PEEK_MAX, "default": 10 },
@@ -163,7 +166,7 @@ pub(super) fn tool_definitions(with_peek: bool) -> Value {
                     "scan_limit": { "type": "integer", "minimum": 1, "maximum": SCAN_MAX, "default": SCAN_DEFAULT, "description": "With where: most records to examine" },
                     "mask_pii": { "type": "boolean", "default": true, "description": "Mask emails, card numbers, SSNs and tokens" }
                 },
-                "required": ["topic"]
+                "oneOf": [ { "required": ["topic"] }, { "required": ["topics"] }, { "required": ["topics_regex"] }, { "required": ["topics_of_group"] } ]
             },
             "annotations": read_only
         },
@@ -237,10 +240,7 @@ pub(super) async fn call_tool(
         "consumer_group_lag" => consumer_group_lag(context, &args).await,
         "message_histogram" => message_histogram(context, &args).await,
         "schema_fields" => schema_fields(context, &args).await,
-        "peek_messages" => match authorize_export(policy, sink, context, name, &args, actor) {
-            Ok(()) => peek_messages(context, &args).await,
-            Err(e) => Err(e),
-        },
+        "peek_messages" => peek_authorized(context, policy, sink, &args, actor).await,
         "transform_preview" => match authorize_export(policy, sink, context, name, &args, actor) {
             Ok(()) => crate::transform_tools::preview(context, policy, &args).await,
             Err(e) => Err(e),
@@ -809,8 +809,78 @@ fn peek_decoder(
     (decoder.is_active().then_some(decoder), note)
 }
 
-async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<Value> {
-    let topic = required(args, "topic")?;
+async fn peek_authorized(
+    context: &ResolvedContext,
+    policy: &EffectivePolicy,
+    sink: &impl AuditSink,
+    args: &Value,
+    actor: Option<&str>,
+) -> KafkaResult<Value> {
+    use ferrika_core::kafka::topic_select::TopicSelector;
+    // Preserve the policy refusal for the original single-topic and empty calls.
+    let original = args.get("topic").is_some() || args.as_object().is_none_or(|o| o.is_empty());
+    if original {
+        authorize_export(policy, sink, context, "peek_messages", args, actor)?;
+    }
+    let supplied = ["topic", "topics", "topics_regex", "topics_of_group"]
+        .iter()
+        .filter(|key| args.get(**key).is_some())
+        .count();
+    if supplied != 1 {
+        return Err(KafkaError::config("Choose exactly one topic selector"));
+    }
+    let selector = if let Some(pattern) = str_arg(args, "topics_regex") {
+        TopicSelector::Regex(
+            regex::Regex::new(pattern)
+                .map_err(|e| KafkaError::config(format!("topics_regex: {e}")))?,
+        )
+    } else if let Some(group) = str_arg(args, "topics_of_group") {
+        TopicSelector::ConsumedBy(group.to_string())
+    } else if let Some(topics) = args.get("topics") {
+        let names = topics
+            .as_array()
+            .ok_or_else(|| KafkaError::config("topics must be an array"))?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| KafkaError::config("topics must contain strings"))
+            })
+            .collect::<KafkaResult<Vec<_>>>()?;
+        TopicSelector::Names(names)
+    } else {
+        TopicSelector::Names(vec![required(args, "topic")?.to_string()])
+    };
+    let topics = match &selector {
+        TopicSelector::Names(_) => selector.resolve(&[], &[])?,
+        _ => selector.resolve_cluster(&context.config)?,
+    };
+    if topics.len() > 1
+        && (args.get("partition").is_some()
+            || args.get("from").is_some_and(|from| {
+                from.as_str().is_none_or(|s| {
+                    !s.eq_ignore_ascii_case("earliest") && !s.eq_ignore_ascii_case("latest")
+                })
+            }))
+    {
+        return Err(KafkaError::config(
+            "partition and numeric from require a single topic",
+        ));
+    }
+    if !original {
+        for topic in &topics {
+            let target = json!({"topic": topic});
+            authorize_export(policy, sink, context, "peek_messages", &target, actor)?;
+        }
+    }
+    peek_messages(context, args, &topics).await
+}
+
+async fn peek_messages(
+    context: &ResolvedContext,
+    args: &Value,
+    topics: &[String],
+) -> KafkaResult<Value> {
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -859,42 +929,45 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
     // Protobuf records with the profile's local types, for both `where` and
     // the returned text.
     let (mut decoder, note) = peek_decoder(context);
-    let mut partitions = consumer.topic_partitions(topic, timeout())?;
-    if let Some(p) = only {
-        if !partitions.contains(&p) {
-            return Err(KafkaError::config(format!(
-                "'{topic}' has no partition {p}"
-            )));
-        }
-        partitions = vec![p];
-    }
-    // Start positions, and where each partition ends now.
     let mut starts = Vec::new();
     let mut ends = BTreeMap::new();
-    for &p in &partitions {
-        let (low, high) = consumer.fetch_watermarks_async(topic, p, timeout()).await?;
-        let start = match from.as_str() {
-            "latest" => (high - (scan / partitions.len() as i64).max(limit)).max(low),
-            "earliest" => low,
-            offset => {
-                if only.is_none() {
-                    return Err(KafkaError::config(
-                        "An offset needs a partition".to_string(),
-                    ));
-                }
-                offset
-                    .parse::<i64>()
-                    .map_err(|_| {
-                        KafkaError::config(format!(
-                            "'from' must be latest, earliest or an offset, not '{offset}'"
-                        ))
-                    })?
-                    .clamp(low, high)
+    for topic in topics {
+        let topic = topic.as_str();
+        let mut partitions = consumer.topic_partitions(topic, timeout())?;
+        if let Some(p) = only {
+            if !partitions.contains(&p) {
+                return Err(KafkaError::config(format!(
+                    "'{topic}' has no partition {p}"
+                )));
             }
-        };
-        if start < high {
-            starts.push((topic, p, StartOffset::At(start)));
-            ends.insert(p, high);
+            partitions = vec![p];
+        }
+        // Start positions, and where each partition ends now.
+        for &p in &partitions {
+            let (low, high) = consumer.fetch_watermarks_async(topic, p, timeout()).await?;
+            let start = match from.as_str() {
+                "latest" => (high - (scan / partitions.len() as i64).max(limit)).max(low),
+                "earliest" => low,
+                offset => {
+                    if only.is_none() {
+                        return Err(KafkaError::config(
+                            "An offset needs a partition".to_string(),
+                        ));
+                    }
+                    offset
+                        .parse::<i64>()
+                        .map_err(|_| {
+                            KafkaError::config(format!(
+                                "'from' must be latest, earliest or an offset, not '{offset}'"
+                            ))
+                        })?
+                        .clamp(low, high)
+                }
+            };
+            if start < high {
+                starts.push((topic, p, StartOffset::At(start)));
+                ends.insert((topic.to_string(), p), high);
+            }
         }
     }
     let mut records = Vec::new();
@@ -923,10 +996,10 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
             };
             examined += 1;
             if ends
-                .get(&m.partition)
+                .get(&(m.topic.clone(), m.partition))
                 .is_some_and(|&end| m.offset + 1 >= end)
             {
-                ends.remove(&m.partition);
+                ends.remove(&(m.topic.clone(), m.partition));
             }
             let (mut value, mut key) = (None, None);
             if let Some(decoder) = decoder.as_mut() {
@@ -981,13 +1054,19 @@ async fn peek_messages(context: &ResolvedContext, args: &Value) -> KafkaResult<V
                 },
                 "header_keys": headers,
             });
+            if topics.len() > 1 { record["topic"] = json!(m.topic); }
             if let Some(v) = value {
                 record["decoded"] = json!(v.label);
             }
             record
         })
         .collect();
-    let mut result = json!({ "topic": topic, "count": out.len(), "masked": mask, "records": out });
+    let mut result = json!({ "count": out.len(), "masked": mask, "records": out });
+    if topics.len() == 1 {
+        result["topic"] = json!(topics[0]);
+    } else {
+        result["topics"] = json!(topics);
+    }
     if filter.is_some() {
         result["examined"] = json!(examined);
     }

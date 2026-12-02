@@ -22,7 +22,24 @@ use crate::ops::backup::jsonl_record;
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct ConsumeArgs {
     /// Topic name to consume messages from
+    #[arg(default_value = "", hide_default_value = true, conflicts_with_all = ["topics_regex", "topics_of_group"])]
     pub topic: String,
+
+    /// Additional topic names
+    #[arg(conflicts_with_all = ["topics_regex", "topics_of_group"])]
+    pub additional_topics: Vec<String>,
+
+    /// Select topics matching this regular expression
+    #[arg(long, conflicts_with = "topics_of_group")]
+    pub topics_regex: Option<String>,
+
+    /// Select topics with committed offsets or assignments for this group
+    #[arg(long)]
+    pub topics_of_group: Option<String>,
+
+    /// Fixed topic set resolved before policy checks.
+    #[arg(skip)]
+    pub resolved_topics: Vec<String>,
 
     /// Consumer group identifier (defaults to a temporary group if omitted)
     #[arg(short, long)]
@@ -126,6 +143,34 @@ pub struct ConsumeArgs {
 
     #[command(flatten)]
     pub proto: ProtoDecodeArgs,
+}
+
+impl ConsumeArgs {
+    pub fn resolve_topics(&mut self, global: &GlobalOpts) -> anyhow::Result<()> {
+        use crate::kafka::topic_select::TopicSelector;
+        let selector = if let Some(pattern) = &self.topics_regex {
+            TopicSelector::Regex(regex::Regex::new(pattern)?)
+        } else if let Some(group) = &self.topics_of_group {
+            TopicSelector::ConsumedBy(group.clone())
+        } else {
+            let names = std::iter::once(&self.topic)
+                .chain(&self.additional_topics)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .collect();
+            TopicSelector::Names(names)
+        };
+        let topics = match &selector {
+            TopicSelector::Names(_) => selector.resolve(&[], &[])?,
+            _ => selector.resolve_cluster(&global.to_kafka_config())?,
+        };
+        if topics.len() > 1 && (self.partition.is_some() || self.offset.is_some()) {
+            anyhow::bail!("--partition and --offset require a single topic");
+        }
+        self.topic = topics[0].clone();
+        self.resolved_topics = topics;
+        Ok(())
+    }
 }
 
 /// Protobuf decoding from local `.proto` files or descriptor sets, without
@@ -233,6 +278,7 @@ impl ProtoDecodeArgs {
 /// as with a `--to-timestamp` already past), so the result does not depend
 /// on how long the scan takes; `None` (the clock, per record) for a live
 /// read, where `timestamp > now() - 5m` is a sliding window.
+#[cfg(test)]
 fn where_now(ends: &std::collections::HashMap<i32, i64>, start_ms: i64) -> Option<i64> {
     (!ends.is_empty()).then_some(start_ms)
 }
@@ -288,7 +334,16 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         let context = global.context();
         let profile_protobuf = context.profile.as_ref().and_then(|p| p.protobuf.as_ref());
         let local = match args.proto.decoding_for(&args.topic, profile_protobuf)? {
-            Some(decoding) => {
+            Some(mut decoding) => {
+                if args.proto.names_a_type() {
+                    if let Some(rule) = decoding.topics.first().cloned() {
+                        for topic in args.resolved_topics.iter().skip(1) {
+                            let mut topic_rule = rule.clone();
+                            topic_rule.topic = topic.clone();
+                            decoding.topics.insert(0, topic_rule);
+                        }
+                    }
+                }
                 let local = if args.proto.must_load() {
                     crate::kafka::schema::load_local_protobuf(&decoding)?
                 } else {
@@ -397,115 +452,103 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         }
     };
 
-    // Without a group, partitions are read by a ParallelReader, which filters
-    // as it reads; with one, offsets are stored, so the group's consumer reads.
+    let topics = &args.resolved_topics;
     let mut reader = None;
-    // --to-timestamp finishes a partition at its first record past it; the
-    // command ends once all are finished.
-    let mut time_stop = TimestampStop::new(args.to_timestamp, &[]);
-    // With a --to-timestamp already past, each partition's current end: the
-    // command finishes a partition there even when no later record arrives
-    // (it used to wait for one forever).
-    let mut ends: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
     let timestamps = args.from_timestamp.is_some() || args.to_timestamp.is_some();
+    let mut ends = std::collections::HashMap::<(String, i32), i64>::new();
+    let mut topic_partitions = Vec::new();
+    let mut starts = Vec::<(String, i32, StartOffset)>::new();
+    let mut initially_done = Vec::new();
     if args.partition.is_some() || args.offset.is_some() || timestamps || !use_group {
-        let existing = consumer.topic_partitions(&args.topic, None)?;
-        let partitions = match args.partition {
-            Some(p) => {
-                crate::kafka::filter::ensure_partition(&args.topic, &existing, p)?;
-                vec![p]
-            }
-            None => existing,
-        };
-        time_stop = TimestampStop::new(args.to_timestamp, &partitions);
-        let starts: Vec<(i32, StartOffset)> = match (args.offset, args.from_timestamp) {
-            // --from-timestamp seeks to the first record at or after it.
-            (None, Some(ts)) => {
-                let keys: Vec<(&str, i32)> = partitions
-                    .iter()
-                    .map(|&p| (args.topic.as_str(), p))
-                    .collect();
-                let lookup = time_lookup_offsets(consumer.offsets_at_time(&keys, ts, None)?)?;
-                let starts = timestamp_start_offsets(&args.topic, &partitions, &lookup);
-                // Nothing at or after --from-timestamp, and --to-timestamp
-                // has passed: the window is empty.
-                let window_closed = args
-                    .to_timestamp
-                    .is_some_and(|to| to < jiff::Timestamp::now().as_millisecond());
-                for &(p, start) in &starts {
-                    if window_closed && start == StartOffset::End {
-                        time_stop.finish(p);
+        for topic in topics {
+            let existing = consumer.topic_partitions(topic, None)?;
+            let partitions = match args.partition {
+                Some(p) => {
+                    crate::kafka::filter::ensure_partition(topic, &existing, p)?;
+                    vec![p]
+                }
+                None => existing,
+            };
+            let topic_starts = match (args.offset, args.from_timestamp) {
+                (None, Some(ts)) => {
+                    let keys: Vec<_> = partitions.iter().map(|&p| (topic.as_str(), p)).collect();
+                    let lookup = time_lookup_offsets(consumer.offsets_at_time(&keys, ts, None)?)?;
+                    timestamp_start_offsets(topic, &partitions, &lookup)
+                }
+                (Some(off), None) if off >= 0 => {
+                    clamped_starts(&consumer, topic, &partitions, off).await?
+                }
+                _ => {
+                    let start = start_offset(args.offset, args.from_beginning, use_group);
+                    partitions.iter().map(|&p| (p, start)).collect()
+                }
+            };
+            if args
+                .to_timestamp
+                .is_some_and(|to| to < jiff::Timestamp::now().as_millisecond())
+            {
+                let keys: Vec<_> = partitions.iter().map(|&p| (topic.as_str(), p)).collect();
+                let committed = match (
+                    &kafka_config.group_id,
+                    topic_starts
+                        .iter()
+                        .any(|(_, s)| *s == StartOffset::Committed),
+                ) {
+                    (Some(group), true) => crate::kafka::wire::fetch_group_offsets(
+                        &kafka_config,
+                        std::slice::from_ref(group),
+                    )
+                    .ok()
+                    .and_then(|mut all| all.remove(group))
+                    .unwrap_or_default(),
+                    _ => Default::default(),
+                };
+                for ((_, p), (low, high)) in
+                    consumer.fetch_watermarks_batch_async(&keys, None).await?
+                {
+                    let at_end = topic_starts.iter().any(|&(sp, start)| {
+                        sp == p
+                            && match start {
+                                StartOffset::Committed => {
+                                    match committed.get(&(topic.clone(), p)) {
+                                        Some(&c) => c >= high,
+                                        None => match kafka_config.auto_offset_reset {
+                                            crate::kafka::config::AutoOffsetReset::Latest => true,
+                                            _ => low >= high,
+                                        },
+                                    }
+                                }
+                                start => starts_at_end(start, low, high),
+                            }
+                    });
+                    if at_end {
+                        initially_done.push((topic.clone(), p));
+                    }
+                    ends.insert((topic.clone(), p), high);
+                }
+                for &(p, start) in &topic_starts {
+                    if start == StartOffset::End {
+                        initially_done.push((topic.clone(), p));
                     }
                 }
-                starts
             }
-            (Some(off), None) if off >= 0 => {
-                clamped_starts(&consumer, &args.topic, &partitions, off).await?
-            }
-            _ => {
-                let start = start_offset(args.offset, args.from_beginning, use_group);
-                partitions.iter().map(|&p| (p, start)).collect()
-            }
-        };
-        if args
-            .to_timestamp
-            .is_some_and(|to| to < jiff::Timestamp::now().as_millisecond())
-        {
-            let keys: Vec<(&str, i32)> = partitions
-                .iter()
-                .map(|&p| (args.topic.as_str(), p))
-                .collect();
-            // A group starting at its committed offsets: where those are.
-            let committed = match (
-                &kafka_config.group_id,
-                starts.iter().any(|(_, s)| *s == StartOffset::Committed),
-            ) {
-                (Some(group), true) => crate::kafka::wire::fetch_group_offsets(
-                    &kafka_config,
-                    std::slice::from_ref(group),
-                )
-                .ok()
-                .and_then(|mut all| all.remove(group))
-                .unwrap_or_default(),
-                _ => Default::default(),
-            };
-            for ((_, p), (low, high)) in consumer.fetch_watermarks_batch_async(&keys, None).await? {
-                let at_end = starts.iter().any(|&(sp, start)| {
-                    sp == p
-                        && match start {
-                            StartOffset::Committed => match committed.get(&(args.topic.clone(), p))
-                            {
-                                Some(&c) => c >= high,
-                                // No commit: the reset policy picks the start.
-                                None => match kafka_config.auto_offset_reset {
-                                    crate::kafka::config::AutoOffsetReset::Latest => true,
-                                    _ => low >= high,
-                                },
-                            },
-                            start => starts_at_end(start, low, high),
-                        }
-                });
-                if at_end {
-                    time_stop.finish(p);
-                }
-                ends.insert(p, high);
-            }
-            let unbounded: Vec<String> = partitions
-                .iter()
-                .filter(|p| !ends.contains_key(p))
-                .map(i32::to_string)
-                .collect();
-            if !unbounded.is_empty() {
-                eprintln!(
-                    "{} Could not read the end of partition(s) {}; they finish only at a record past --to-timestamp.",
-                    "!".yellow(),
-                    unbounded.join(", ")
-                );
-            }
+            starts.extend(
+                topic_starts
+                    .into_iter()
+                    .map(|(p, start)| (topic.clone(), p, start)),
+            );
+            topic_partitions.push((topic.clone(), partitions));
         }
-        let assignments: Vec<(&str, i32, StartOffset)> = starts
+    }
+    let mut time_stop =
+        crate::kafka::consumer::MultiTopicTimestampStop::new(args.to_timestamp, &topic_partitions);
+    for (topic, partition) in initially_done {
+        time_stop.finish(&topic, partition);
+    }
+    if !starts.is_empty() {
+        let assignments: Vec<_> = starts
             .iter()
-            .map(|&(p, start)| (args.topic.as_str(), p, start))
+            .map(|(topic, p, start)| (topic.as_str(), *p, *start))
             .collect();
         if use_group {
             consumer.assign_with_offsets(&assignments)?;
@@ -516,19 +559,17 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                     topic,
                     partition,
                     start,
-                    end: ends.get(&partition).copied(),
+                    end: ends.get(&(topic.to_string(), partition)).copied(),
                 })
                 .collect();
             let keep = filter.clone();
-            // The first record past --to-timestamp of each partition is
-            // handed over too, so the loop below sees the partition finish.
             let to = args.to_timestamp;
             let passed = std::sync::Mutex::new(std::collections::HashSet::new());
             reader = Some(ParallelReader::start(&kafka_config, &reads, move |msg| {
                 if TimestampStop::is_past(to, msg.timestamp_ms) {
-                    return passed
-                        .lock()
-                        .map_or(true, |mut passed| passed.insert(msg.partition));
+                    return passed.lock().map_or(true, |mut passed| {
+                        passed.insert((msg.topic.clone(), msg.partition))
+                    });
                 }
                 if mask_filters {
                     keep.matches(&msg.masked())
@@ -537,8 +578,9 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                 }
             })?);
         }
-    } else {
-        consumer.subscribe(&[&args.topic])?;
+    } else if use_group && !timestamps && args.partition.is_none() && args.offset.is_none() {
+        let names: Vec<_> = topics.iter().map(String::as_str).collect();
+        consumer.subscribe(&names)?;
     }
 
     // Optional file output stream
@@ -559,14 +601,16 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         None
     };
 
+    let subject = if topics.len() == 1 {
+        format!("topic '{}'", args.topic)
+    } else {
+        format!("{} topics", topics.len())
+    };
     eprintln!(
         "{}",
-        format!(
-            "Subscribed to topic '{}'. Awaiting messages... (Ctrl+C to quit)",
-            args.topic
-        )
-        .bright_black()
-        .italic()
+        format!("Subscribed to {subject}. Awaiting messages... (Ctrl+C to quit)")
+            .bright_black()
+            .italic()
     );
 
     if filter.is_active() || text_filter.is_some() {
@@ -580,7 +624,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
 
     // `now()` in --where: fixed at the start for a bounded read, per record
     // for a live one.
-    let where_now = where_now(&ends, crate::model::expr::now_ms());
+    let where_now = (!ends.is_empty()).then(crate::model::expr::now_ms);
     let mut stats = FilterStats::default();
     // Offsets of processed records that could not be stored (`--group`).
     let mut store_failures = 0usize;
@@ -610,7 +654,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         // Records whose output has reached stdout by now are done with.
         let done = ledger.settle(out.get_ref().delivered);
         if use_group {
-            store_failures += store_done(&consumer, &args.topic, &done);
+            store_failures += store_done(&consumer, &done);
         }
         if let Some(max) = args.max_messages {
             if stats.matched >= max as u64 {
@@ -643,12 +687,12 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                     ReadEvent::Record(msg) => {
                         idle_deadline = idle_timeout.map(|d| tokio::time::Instant::now() + d);
                         // Past --to-timestamp: not processed (nor stored).
-                        if !time_stop.admit(msg.partition, msg.timestamp_ms) {
+                        if !time_stop.admit(&msg.topic, msg.partition, msg.timestamp_ms) {
                             stats.record_skip();
                             continue;
                         }
-                        if ends.get(&msg.partition).is_some_and(|&end| msg.offset + 1 >= end) {
-                            time_stop.finish(msg.partition);
+                        if ends.get(&(msg.topic.clone(), msg.partition)).is_some_and(|&end| msg.offset + 1 >= end) {
+                            time_stop.finish(&msg.topic, msg.partition);
                         }
                         let masked = mask.then(|| msg.masked());
                         let filtered = match &masked {
@@ -657,7 +701,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         };
                         if !filter.matches(filtered) {
                             // Done with: stored once what came before reached stdout.
-                            ledger.add(msg.partition, msg.offset, 0);
+                            ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0);
                             stats.record_skip();
                             continue;
                         }
@@ -698,14 +742,14 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         };
                         if let Some(tf) = &text_filter {
                             if !tf.matches(&decoded_view(filtered, decoded.as_ref(), decoded_key.as_ref())) {
-                                ledger.add(msg.partition, msg.offset, 0);
+                                ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0);
                                 stats.record_skip();
                                 continue;
                             }
                         }
                         if let Some(expr) = &where_expr {
                             if !crate::kafka::filter::expression_matches_at(expr, filtered, decoded.as_ref(), decoded_key.as_ref(), where_now) {
-                                ledger.add(msg.partition, msg.offset, 0);
+                                ledger.add((msg.topic.clone(), msg.partition), msg.offset, 0);
                                 stats.record_skip();
                                 continue;
                             }
@@ -741,17 +785,18 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                                 }
                                 None => &msg,
                             };
-                            format_message(
+                            let formatted = format_message(
                                 msg_ref,
                                 args.pretty_json,
                                 args.show_headers,
                                 args.decode_wire_format,
                                 args.hex,
                                 decoded.as_ref(),
-                            )
+                            );
+                            if topics.len() > 1 { format!("[{}] {}", msg.topic, formatted) } else { formatted }
                         };
                         // The line and its newline.
-                        ledger.add(msg.partition, msg.offset, line.len() as u64 + 1);
+                        ledger.add((msg.topic.clone(), msg.partition), msg.offset, line.len() as u64 + 1);
                         keep_open_output(writeln!(out, "{line}"), &mut closed)?;
                         if closed.is_some() {
                             break;
@@ -805,7 +850,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
     // closed) are done with; with a group their offsets are stored.
     let done = ledger.settle(out.get_ref().delivered);
     if use_group {
-        store_failures += store_done(&consumer, &args.topic, &done);
+        store_failures += store_done(&consumer, &done);
     }
     if let Some(error) = closed {
         // The reader went away (`| head`): what it was given counts as read.
@@ -825,12 +870,21 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
         eprintln!("{} Final offset commit failed: {e}", "✖".red());
     }
 
-    eprintln!(
-        "{} Consumed {} matched message(s) from topic '{}'.",
-        "✔".green().bold(),
-        stats.matched.to_string().cyan().bold(),
-        args.topic.yellow().bold()
-    );
+    if topics.len() == 1 {
+        eprintln!(
+            "{} Consumed {} matched message(s) from topic '{}'.",
+            "✔".green().bold(),
+            stats.matched.to_string().cyan().bold(),
+            args.topic.yellow().bold()
+        );
+    } else {
+        eprintln!(
+            "{} Consumed {} matched message(s) from {} topics.",
+            "✔".green().bold(),
+            stats.matched.to_string().cyan().bold(),
+            topics.len()
+        );
+    }
 
     if filter.is_active() || text_filter.is_some() {
         eprintln!("{}", stats.summary_string().bright_black().italic());
@@ -854,13 +908,12 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
 /// (`done`: partition to that record's offset). Returns how many failed.
 fn store_done(
     consumer: &KafkaConsumerClient,
-    topic: &str,
-    done: &std::collections::BTreeMap<i32, i64>,
+    done: &std::collections::BTreeMap<(String, i32), i64>,
 ) -> usize {
     let mut failures = 0;
-    for (&partition, &offset) in done {
+    for ((topic, partition), &offset) in done {
         // librdkafka stores `offset + 1`, the next record to read.
-        if let Err(e) = consumer.store_processed_offset(topic, partition, offset) {
+        if let Err(e) = consumer.store_processed_offset(topic, *partition, offset) {
             eprintln!("{} Could not store offset: {e}", "✖".red());
             failures += 1;
         }
@@ -966,19 +1019,19 @@ impl<W: Write> Write for DeliveredBytes<W> {
 /// one ends, so that the records fully written can be told from the ones
 /// still buffered when the reader goes away.
 #[derive(Debug, Default)]
-struct OutputLedger {
+struct OutputLedger<K = i32> {
     /// Output bytes handed to the writer so far.
     queued: u64,
     /// (partition, offset, output end, printed) of records not settled yet.
-    pending: std::collections::VecDeque<(i32, i64, u64, bool)>,
+    pending: std::collections::VecDeque<(K, i64, u64, bool)>,
     /// Printed records whose output was fully delivered.
     written: u64,
 }
 
-impl OutputLedger {
+impl<K: Ord + Clone> OutputLedger<K> {
     /// A record whose output (`bytes` long, 0 for a record filtered out) was
     /// handed to the writer after everything added before.
-    fn add(&mut self, partition: i32, offset: i64, bytes: u64) {
+    fn add(&mut self, partition: K, offset: i64, bytes: u64) {
         self.queued += bytes;
         self.pending
             .push_back((partition, offset, self.queued, bytes > 0));
@@ -987,9 +1040,9 @@ impl OutputLedger {
     /// Settles the records whose output lies within the first `delivered`
     /// bytes. Returns the offset of the last settled record per partition;
     /// records after the first unsettled one are never included.
-    fn settle(&mut self, delivered: u64) -> std::collections::BTreeMap<i32, i64> {
+    fn settle(&mut self, delivered: u64) -> std::collections::BTreeMap<K, i64> {
         let mut done = std::collections::BTreeMap::new();
-        while let Some(&(partition, offset, end, printed)) = self.pending.front() {
+        while let Some((partition, offset, end, printed)) = self.pending.front().cloned() {
             if end > delivered {
                 break;
             }
@@ -1396,6 +1449,15 @@ fn format_message_display(msg: &ConsumedMessage, pretty_json: bool, show_headers
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delivered_offsets_keep_topics_separate() {
+        let mut ledger = super::OutputLedger::default();
+        ledger.add(("orders".to_string(), 0), 7, 3);
+        ledger.add(("payments".to_string(), 0), 2, 4);
+        let done = ledger.settle(7);
+        assert_eq!(done.get(&("orders".to_string(), 0)), Some(&7));
+        assert_eq!(done.get(&("payments".to_string(), 0)), Some(&2));
+    }
     use super::*;
 
     #[test]
@@ -1909,6 +1971,41 @@ mod tests {
         assert_eq!(cli.args.timeout, Some(1000));
         assert!(cli.args.pretty_json);
         assert!(cli.args.show_headers);
+    }
+
+    #[test]
+    fn multi_topic_arguments_are_exclusive_and_reject_partition_offsets() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: ConsumeArgs,
+        }
+        #[derive(Parser)]
+        struct TestGlobal {
+            #[command(flatten)]
+            global: GlobalOpts,
+        }
+        let mut cli =
+            TestCli::try_parse_from(["test", "orders", "payments", "--partition", "0"]).unwrap();
+        let global = TestGlobal::parse_from(["test"]).global;
+        assert!(cli
+            .args
+            .resolve_topics(&global)
+            .unwrap_err()
+            .to_string()
+            .contains("single topic"));
+        assert!(TestCli::try_parse_from(["test", "orders", "--topics-regex", "orders"]).is_err());
+        assert!(TestCli::try_parse_from([
+            "test",
+            "--topics-regex",
+            "orders",
+            "--topics-of-group",
+            "g"
+        ])
+        .is_err());
+        let cli = TestCli::try_parse_from(["test", "--topics-regex", "orders"]).unwrap();
+        assert_eq!(cli.args.topics_regex.as_deref(), Some("orders"));
     }
 
     #[test]

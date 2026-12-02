@@ -28,5 +28,6 @@ pub mod saved_filters;
 pub mod schema;
 pub mod scram;
 pub mod secrets;
+pub mod topic_select;
 pub mod visibility;
 pub mod wire;

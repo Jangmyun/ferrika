@@ -536,6 +536,38 @@ impl KafkaAdminClient {
         Ok(names)
     }
 
+    /// Resolve a classic consumer group's current assignments without silently
+    /// replacing malformed assignment data with an empty list.
+    pub(crate) fn classic_group_assignments(&self, group: &str) -> KafkaResult<Vec<String>> {
+        let groups = self
+            .admin
+            .inner()
+            .fetch_group_list(Some(group), self.config.request_timeout)?;
+        let listing = groups
+            .groups()
+            .iter()
+            .find(|g| g.name() == group)
+            .ok_or_else(|| {
+                KafkaError::admin(format!("Cannot describe consumer group '{group}'"))
+            })?;
+        if !listing.members().is_empty() && listing.protocol_type() != "consumer" {
+            return Err(KafkaError::admin(format!(
+                "Group '{group}' does not use the consumer protocol"
+            )));
+        }
+        let mut topics = Vec::new();
+        for member in listing.members() {
+            let bytes = member.assignment().ok_or_else(|| {
+                KafkaError::admin(format!("Assignment unavailable for group '{group}'"))
+            })?;
+            let assignment = parse_consumer_assignment(bytes).ok_or_else(|| {
+                KafkaError::admin(format!("Malformed assignment for group '{group}'"))
+            })?;
+            topics.extend(assignment.into_iter().map(|(topic, _)| topic));
+        }
+        Ok(topics)
+    }
+
     /// The active controller's node id, or `None` when it cannot be determined.
     ///
     /// Metadata's `orig_broker_id` is only the broker that answered (and KRaft
