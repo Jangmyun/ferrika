@@ -9,9 +9,7 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
-- Library API: topic selectors expose all sorted matches and the capped selection;
-  bounded multi-topic scans report per-topic counts and support cancellation.
-
+- Library API: `TopicSelector::resolve_cluster_all` and `resolve_all` return every sorted match, the first 50 and a truncation flag (`resolve_cluster` still errors over 50); `kafka::consumer::scan_topics` reads several topics from low to captured high watermark in one consumer with filter, decoding and masking, a cancellation flag, a shared match limit and per-topic counts.
 - Consume and MCP peek can project record expressions into named columns and sort bounded results.
 - Opt-in automatic record format detection and MessagePack and XML decoding for consume and MCP reads.
 - `connect topics NAME` shows tracked topics; `--reset --execute` clears the tracking state under `connect.change`. MCP exposes the read as `connect_topics`.

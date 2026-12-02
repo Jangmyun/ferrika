@@ -220,6 +220,39 @@ mod tests {
     }
 
     #[test]
+    fn regex_and_group_matches_keep_everything_beyond_the_cap() {
+        let metadata: Vec<String> = (0..60).map(|n| format!("t-{n:02}")).collect();
+        let regex = TopicSelector::Regex(Regex::new("^t-").unwrap());
+        let group = TopicSelector::ConsumedBy("g".into());
+        for (selector, group_topics) in [(regex, Vec::new()), (group, metadata.clone())] {
+            let matches = selector.resolve_all(&metadata, &group_topics).unwrap();
+            assert_eq!(matches.all, metadata);
+            assert_eq!(matches.selected, metadata[..MAX_TOPICS]);
+            assert!(matches.truncated);
+            // The strict variant still refuses the same selection.
+            assert!(selector
+                .resolve(&metadata, &group_topics)
+                .unwrap_err()
+                .to_string()
+                .contains("maximum is 50"));
+        }
+    }
+
+    #[test]
+    fn matches_at_the_cap_are_not_truncated() {
+        let metadata: Vec<String> = (0..MAX_TOPICS).rev().map(|n| format!("t-{n:02}")).collect();
+        let matches = TopicSelector::Regex(Regex::new(".").unwrap())
+            .resolve_all(&metadata, &[])
+            .unwrap();
+        assert!(!matches.truncated);
+        assert_eq!(matches.selected, matches.all);
+        assert_eq!(matches.all[0], "t-00");
+        assert!(TopicSelector::Regex(Regex::new("^none$").unwrap())
+            .resolve_all(&metadata, &[])
+            .is_err());
+    }
+
+    #[test]
     fn unreadable_metadata_fails_only_for_selected_topics() {
         let unreadable = vec![("broken".to_string(), "LeaderNotAvailable".to_string())];
         assert!(refuse_unreadable(&["orders".into()], &unreadable).is_ok());
