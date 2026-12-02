@@ -548,7 +548,9 @@ impl KafkaAdminClient {
             .iter()
             .find(|g| g.name() == group)
             .ok_or_else(|| {
-                KafkaError::admin(format!("Cannot describe consumer group '{group}'"))
+                KafkaError::admin(format!(
+                    "Consumer group '{group}' was not found or cannot be described"
+                ))
             })?;
         if !listing.members().is_empty() && listing.protocol_type() != "consumer" {
             return Err(KafkaError::admin(format!(
