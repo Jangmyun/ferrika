@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Apicurio Registry 3.x and Kafka smoke test. Use throw-away services only."""
 import base64
 import json
@@ -36,18 +36,21 @@ with tempfile.TemporaryDirectory(prefix='ferrika-apicurio-') as tmp:
         records = [
             {'topic': topic, 'partition': 0, 'offset': 0, 'payload_base64': base64.b64encode(bytes([84])).decode(), 'header_list': [{'key': 'apicurio.value.globalId', 'value_base64': base64.b64encode(global_id.to_bytes(8, 'big')).decode()}]},
             {'topic': topic, 'partition': 0, 'offset': 1, 'payload_base64': base64.b64encode(bytes([0]) + content_id.to_bytes(4, 'big') + bytes([84])).decode()},
+            # Legacy eight-byte global id after the magic byte.
+            {'topic': topic, 'partition': 0, 'offset': 2, 'payload_base64': base64.b64encode(bytes([0]) + global_id.to_bytes(8, 'big') + bytes([84])).decode()},
+            {'topic': topic, 'partition': 0, 'offset': 3, 'payload_base64': base64.b64encode(bytes([84])).decode(), 'header_list': [{'key': 'apicurio.value.contentId', 'value_base64': base64.b64encode(content_id.to_bytes(8, 'big')).decode()}]},
         ]
         raw.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
         run('-p', 'apicurio', 'restore', topic, '-i', str(raw))
-        output = run('-p', 'apicurio', '-f', 'json', 'consume', topic, '-b', '-n', '2', '-t', '15000', '-D')
+        output = run('-p', 'apicurio', '-f', 'json', 'consume', topic, '-b', '-n', '4', '-t', '15000', '-D')
         rows = []
         for line in output.splitlines():
             try:
                 rows.append(json.loads(line))
             except ValueError:
                 pass
-        assert sum(row.get('decoded') == {'n': 42} for row in rows if isinstance(row, dict)) == 2, output
-        print('PASS Apicurio native header and ccompat decode (2 records)')
+        assert sum(row.get('decoded') == {'n': 42} for row in rows if isinstance(row, dict)) == 4, output
+        print('PASS Apicurio native header and eight-byte and ccompat decode (4 records)')
     finally:
         subprocess.run([binary, '-p', 'apicurio', 'topics', 'delete', topic, '--yes'], env=env, capture_output=True, timeout=60)
         req = urllib.request.Request(registry + '/apis/ccompat/v7/subjects/' + topic + '-value', method='DELETE')

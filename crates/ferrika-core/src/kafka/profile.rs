@@ -1146,20 +1146,6 @@ impl ClusterProfile {
         if let Some(ms) = get("request.timeout.ms").and_then(|v| v.parse().ok()) {
             profile.request_timeout_ms = Some(ms);
         }
-        if let Some(kind) = get("apicurio.wire.id") {
-            if matches!(kind, "global" | "content") {
-                profile.apicurio_wire_id = Some(kind.to_string());
-            } else {
-                notes.push(format!("apicurio.wire.id={kind} is not supported"));
-            }
-        }
-        if let Some(flavor) = get("schema.registry.flavor") {
-            if matches!(flavor, "confluent" | "apicurio") {
-                profile.schema_registry_flavor = Some(flavor.to_string());
-            } else {
-                notes.push(format!("schema.registry.flavor={flavor} is not supported"));
-            }
-        }
         if let Some(url) = get("schema.registry.url") {
             // Basic auth: "KEY:SECRET" goes into the URL, as Ferrika expects.
             let user_info =
@@ -1181,19 +1167,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_flavor_round_trips_and_imports() {
-        let (profile, _) = ClusterProfile::from_properties("test", "bootstrap.servers=localhost:9092\nschema.registry.url=http://localhost:8080/apis/ccompat/v7\nschema.registry.flavor=apicurio\napicurio.wire.id=content\n").unwrap();
-        assert_eq!(
-            profile.to_kafka_config().schema_registry_flavor.as_deref(),
-            Some("apicurio")
-        );
-        assert_eq!(
-            profile.to_kafka_config().apicurio_wire_id.as_deref(),
-            Some("content")
-        );
-        let encoded = serde_json::to_string(&profile).unwrap();
-        let restored: ClusterProfile = serde_json::from_str(&encoded).unwrap();
+    fn registry_flavor_reaches_the_client_config_and_round_trips() {
+        let mut profile = ClusterProfile::new("test", "localhost:9092");
+        // Profiles saved before the setting existed load as Confluent.
+        let old = serde_json::to_string(&profile).unwrap();
+        assert!(!old.contains("flavor") && !old.contains("apicurio"));
+        let loaded: ClusterProfile = serde_json::from_str(&old).unwrap();
+        assert_eq!(loaded.schema_registry_flavor, None);
+
+        profile.schema_registry_url = Some("http://localhost:8080/apis/ccompat/v7".into());
+        profile.schema_registry_flavor = Some("apicurio".into());
+        profile.apicurio_wire_id = Some("content".into());
+        let config = profile.to_kafka_config();
+        assert_eq!(config.schema_registry_flavor.as_deref(), Some("apicurio"));
+        assert_eq!(config.apicurio_wire_id.as_deref(), Some("content"));
+        let restored: ClusterProfile =
+            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
         assert_eq!(restored.schema_registry_flavor.as_deref(), Some("apicurio"));
+        assert_eq!(restored.apicurio_wire_id.as_deref(), Some("content"));
     }
 
     #[test]

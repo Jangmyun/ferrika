@@ -1155,17 +1155,20 @@ their offsets are committed (per partition, the last such record + 1), the
 command exits 0, and the next run with the group starts after them. Records
 read but not written yet are read again by that run.
 
-Apicurio profiles use the compatibility API for schema commands and ordinary
-four-byte IDs. Native global and content IDs in Kafka key or value headers are
-looked up through the corresponding Registry API, as are legacy eight-byte
-global IDs after the magic byte. By default, headerless eight-byte global IDs are recognized when their high
-four bytes are zero. For larger IDs or eight-byte content IDs, set
-`--apicurio-wire-id global` or `--apicurio-wire-id content` on `profile add`;
-this selects eight-byte framing for that profile because it is ambiguous with
-four-byte framing. Native schema references and Apicurio-specific Protobuf framing are
-not resolved. Registry URL basic authentication and TLS use the same HTTP
-client as other Schema Registry profiles. Native lookups also require access to
-registry artifact search when the response does not identify the artifact type.
+Apicurio profiles (`--schema-registry-flavor apicurio`) use the
+compatibility API for the `schema` commands and four-byte record ids.
+Global and content ids in Kafka key or value headers (`apicurio.value.globalId`,
+`apicurio.key.contentId`, eight-byte big-endian) and eight-byte global ids
+after the magic byte are looked up through the native API (v3 first, v2 for
+Apicurio 2.x) with the same credentials, TLS settings and timeout. Without
+`--apicurio-wire-id`, an eight-byte payload id is recognised only when its
+high four bytes are zero, since that cannot be a four-byte id. Payloads
+from Apicurio serializers that write eight-byte ids without headers need
+`--apicurio-wire-id global` or `--apicurio-wire-id content` on
+`profile add`; the profile then reads every payload id as eight bytes. When
+the id response does not name the artifact type, the type is read with an
+artifact search, so the registry user needs read access to it. Native schema
+references and Apicurio's own Protobuf framing are not resolved.
 
 Protobuf types without a Schema Registry can be kept in the profile, with
 rules that map topics (a name, a glob such as `orders.*` or a `/regex/`

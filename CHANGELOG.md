@@ -9,7 +9,24 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
-- Decode Apicurio Registry IDs in Kafka headers and legacy eight-byte wire headers, alongside its Confluent compatibility API.
+### Apicurio Registry
+
+- `profile add --schema-registry-flavor apicurio` marks a profile's
+  registry as Apicurio Registry 2.x or 3.x, used through its Confluent
+  compatibility API (`/apis/ccompat/v7`, or `/apis/ccompat/v6` on 2.x) for
+  the `schema` commands and four-byte record ids.
+- `consume -D`, `transform`, and the MCP `peek_messages` and transform
+  preview tools then also decode records whose Apicurio global or content id
+  is in a Kafka header (`apicurio.value.globalId`, `apicurio.key.contentId`,
+  ...) or is an eight-byte id after the magic byte; these ids are looked up
+  through the native API (v3, or v2 on Apicurio 2.x) with the profile's
+  credentials, TLS settings and timeout. `--apicurio-wire-id global|content`
+  reads every payload id as an eight-byte id of that kind; without it, only
+  eight-byte ids below 2^32 are recognised. A missing id makes a poison
+  record; an unreachable registry does not.
+- Not supported yet: native schema references and Apicurio's own Protobuf
+  framing. Profiles without the setting stay Confluent.
+- New CI job: a smoke test against Apicurio Registry 3.0.8.
 
 ### Agent Skills for coding agents
 
