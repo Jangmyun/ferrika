@@ -354,5 +354,86 @@ pub fn dedupe_names(candidates: &mut [ProfileCandidate]) {
     }
 }
 
+/// Keeps the `--only` connections and puts `--prefix` in front of the
+/// names. `--only` matches the name in the source or the profile name.
+pub fn select(
+    report: &mut ImportReport,
+    only: &[String],
+    prefix: Option<&str>,
+) -> Result<(), String> {
+    if !only.is_empty() {
+        let wanted =
+            |c: &ProfileCandidate| only.iter().any(|o| o == &c.source_name || o == &c.name);
+        let unknown: Vec<&String> = only
+            .iter()
+            .filter(|o| {
+                !report
+                    .candidates
+                    .iter()
+                    .any(|c| &&c.source_name == o || &&c.name == o)
+            })
+            .collect();
+        report.candidates.retain(wanted);
+        if report.candidates.is_empty() {
+            return Err(format!(
+                "None of the --only names are in the source ({})",
+                only.join(", ")
+            ));
+        }
+        for name in unknown {
+            report
+                .warnings
+                .push(format!("--only {name}: no such connection in the source"));
+        }
+    }
+    if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+        for candidate in &mut report.candidates {
+            candidate.name = format!("{prefix}{}", candidate.name);
+            candidate.profile.name = candidate.name.clone();
+        }
+        dedupe_names(&mut report.candidates);
+    }
+    Ok(())
+}
+
+/// The profile `--use` activates: the source's current connection when it
+/// was imported, else the only one imported.
+///
+/// # Panics
+/// Panics if an index in `importing` is outside `candidates`.
+pub fn active_choice(candidates: &[ProfileCandidate], importing: &[usize]) -> Option<String> {
+    importing
+        .iter()
+        .map(|&i| &candidates[i])
+        .find(|c| c.active_in_source)
+        .or_else(|| match importing {
+            [only] => Some(&candidates[*only]),
+            _ => None,
+        })
+        .map(|c| c.name.clone())
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod selection_api_tests {
+    use super::*;
+    #[test]
+    fn selects_prefixes_and_chooses_active() {
+        let text = "current-cluster: b\nclusters:\n- name: a\n  brokers: [a:9092]\n- name: b\n  brokers: [b:9092]\n";
+        let mut report = parse(ImportSource::Kaf, text, "kaf", &ImportOptions::default()).unwrap();
+        assert_eq!(
+            active_choice(&report.candidates, &[0, 1]).as_deref(),
+            Some("b")
+        );
+        select(&mut report, &["b".into(), "missing".into()], Some("x-")).unwrap();
+        assert_eq!(
+            active_choice(&report.candidates, &[0]).as_deref(),
+            Some("x-b")
+        );
+        assert_eq!(report.candidates[0].profile.name, "x-b");
+        assert_eq!(report.warnings.len(), 1);
+        assert!(select(&mut report, &["absent".into()], None).is_err());
+    }
+}

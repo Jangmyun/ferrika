@@ -214,6 +214,82 @@ pub fn fold(records: &[ConsumedMessage], keys: bool) -> (Sampler, SampleStats) {
     (sampler, stats)
 }
 
+/// Refuses `--enums` while the policy enforces masking: enum values are
+/// record values written into a schema that leaves the app.
+pub fn enums_allowed(enums: bool, masking_enforced: bool, label: &str) -> Result<(), String> {
+    if enums && masking_enforced {
+        return Err(format!(
+            "Refused by {label}: PII masking is enforced, so --enums (record values in the \
+             schema) is not allowed. Run without --enums."
+        ));
+    }
+    Ok(())
+}
+
+/// Describes Schema Registry wire-format samples, or returns an empty string.
+pub fn encoded_hint(stats: &SampleStats) -> String {
+    if stats.schema_encoded == 0 {
+        return String::new();
+    }
+    let ids: Vec<String> = stats.schema_ids.iter().map(u32::to_string).collect();
+    format!(
+        "; {} are Schema Registry wire format (schema id {}): the topic already has a schema, \
+         see `ferrika schema get <id>`",
+        stats.schema_encoded,
+        ids.join(", ")
+    )
+}
+
+/// Compatibility of a proposed schema with a subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubjectVerdict {
+    /// The subject has no versions.
+    New,
+    /// The schema is compatible with the checked versions.
+    Compatible,
+    /// The schema is incompatible with the checked versions.
+    Incompatible,
+}
+
+/// Checks subject existence and compatibility, falling back to the latest version
+/// if the all-versions endpoint is unavailable.
+pub async fn check_subject(
+    client: &ferrika_core::kafka::schema::SchemaRegistryClient,
+    subject: &str,
+    schema: &str,
+    schema_type: &str,
+) -> KafkaResult<SubjectVerdict> {
+    let exists = match client.list_versions(subject).await {
+        Ok(versions) => !versions.is_empty(),
+        Err(e) if e.to_string().contains("returned 404") => false,
+        Err(e) => return Err(e),
+    };
+    if !exists {
+        return Ok(SubjectVerdict::New);
+    }
+    let compatible = match client
+        .check_compatibility(subject, schema, schema_type, &[], true)
+        .await
+    {
+        Ok(value) => value,
+        Err(e)
+            if ["returned 404", "returned 405"]
+                .iter()
+                .any(|code| e.to_string().contains(code)) =>
+        {
+            client
+                .check_compatibility(subject, schema, schema_type, &[], false)
+                .await?
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(if compatible {
+        SubjectVerdict::Compatible
+    } else {
+        SubjectVerdict::Incompatible
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +375,107 @@ mod tests {
         let (keys, stats) = fold(&records, true);
         assert_eq!(keys.samples(), 2);
         assert_eq!(stats.empty, 3);
+    }
+}
+
+#[cfg(test)]
+mod public_api_tests {
+    use super::*;
+    use ferrika_core::kafka::schema::SchemaRegistryClient;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn policy_and_hint() {
+        assert!(enums_allowed(true, true, "policy").is_err());
+        assert!(enums_allowed(false, true, "policy").is_ok());
+        assert!(enums_allowed(true, false, "policy").is_ok());
+        assert_eq!(encoded_hint(&SampleStats::default()), "");
+        assert!(encoded_hint(&SampleStats {
+            schema_encoded: 1,
+            schema_ids: vec![42],
+            ..Default::default()
+        })
+        .contains("schema id 42"));
+    }
+
+    async fn serve(
+        responses: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            for (path, status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 8192];
+                let n = socket.read(&mut buffer).await.unwrap();
+                assert!(String::from_utf8_lossy(&buffer[..n]).contains(path));
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn subject_verdicts_and_fallbacks() {
+        for (responses, expected) in [
+            (
+                vec![("GET /subjects/s/versions ", "404 Not Found", "{}")],
+                Some(SubjectVerdict::New),
+            ),
+            (
+                vec![
+                    ("GET /subjects/s/versions ", "200 OK", "[1]"),
+                    (
+                        "POST /compatibility/subjects/s/versions ",
+                        "200 OK",
+                        r#"{"is_compatible":true}"#,
+                    ),
+                ],
+                Some(SubjectVerdict::Compatible),
+            ),
+            (
+                vec![
+                    ("GET /subjects/s/versions ", "200 OK", "[1]"),
+                    (
+                        "POST /compatibility/subjects/s/versions ",
+                        "200 OK",
+                        r#"{"is_compatible":false}"#,
+                    ),
+                ],
+                Some(SubjectVerdict::Incompatible),
+            ),
+            (vec![("GET /subjects/s/versions ", "500 Error", "{}")], None),
+        ] {
+            let (url, task) = serve(responses).await;
+            let result = check_subject(&SchemaRegistryClient::new(&url), "s", "{}", "JSON").await;
+            match expected {
+                Some(v) => assert_eq!(result.unwrap(), v),
+                None => assert!(result.is_err()),
+            }
+            task.await.unwrap();
+        }
+        for status in ["404 Not Found", "405 Method Not Allowed"] {
+            let (url, task) = serve(vec![
+                ("GET /subjects/s/versions ", "200 OK", "[1]"),
+                ("POST /compatibility/subjects/s/versions ", status, "{}"),
+                (
+                    "POST /compatibility/subjects/s/versions/latest ",
+                    "200 OK",
+                    r#"{"is_compatible":true}"#,
+                ),
+            ])
+            .await;
+            assert_eq!(
+                check_subject(&SchemaRegistryClient::new(&url), "s", "{}", "JSON")
+                    .await
+                    .unwrap(),
+                SubjectVerdict::Compatible
+            );
+            task.await.unwrap();
+        }
     }
 }

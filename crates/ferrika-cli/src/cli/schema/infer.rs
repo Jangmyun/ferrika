@@ -16,7 +16,10 @@ use crate::cli::{output, GlobalOpts, OutputFormat};
 use crate::codec::schema_infer::{InferFormat, InferOptions, Inferred};
 use crate::error::{KafkaError, KafkaResult};
 use crate::kafka::schema::SchemaRegistryClient;
-use crate::ops::schema_infer::{sample_topic, SampleRequest, SampleStart, SampleStats};
+use crate::ops::schema_infer::{
+    check_subject, encoded_hint, enums_allowed, sample_topic, SampleRequest, SampleStart,
+    SampleStats, SubjectVerdict,
+};
 
 /// A share from 0 to 1, kept in hundredths of a percent so the arguments
 /// stay comparable.
@@ -156,25 +159,9 @@ impl InferArgs {
     }
 }
 
-/// Refuses `--enums` while the policy enforces masking: enum values are
-/// record values written into a schema that leaves the app.
-fn check_enums_allowed(
-    args: &InferArgs,
-    masking_enforced: bool,
-    label: &str,
-) -> Result<(), String> {
-    if args.enums && masking_enforced {
-        return Err(format!(
-            "Refused by {label}: PII masking is enforced, so --enums (record values in the \
-             schema) is not allowed. Run without --enums."
-        ));
-    }
-    Ok(())
-}
-
 pub async fn run(args: InferArgs, global: &GlobalOpts) -> KafkaResult<()> {
     let policy = crate::governance::policy::current();
-    if let Err(reason) = check_enums_allowed(&args, policy.masking_enforced(), &policy.label()) {
+    if let Err(reason) = enums_allowed(args.enums, policy.masking_enforced(), &policy.label()) {
         let profile = global
             .resolved_profile_name()
             .unwrap_or_else(|| global.resolved_bootstrap_servers());
@@ -242,19 +229,6 @@ fn ensure_newline(text: &str) -> String {
     } else {
         format!("{text}\n")
     }
-}
-
-fn encoded_hint(stats: &SampleStats) -> String {
-    if stats.schema_encoded == 0 {
-        return String::new();
-    }
-    let ids: Vec<String> = stats.schema_ids.iter().map(u32::to_string).collect();
-    format!(
-        "; {} are Schema Registry wire format (schema id {}): the topic already has a schema, \
-         see `ferrika schema get <id>`",
-        stats.schema_encoded,
-        ids.join(", ")
-    )
 }
 
 /// The report, on stderr: what was read, the fields, conflicts and notes.
@@ -349,11 +323,6 @@ fn print_json(
     }))
 }
 
-/// Whether the registry error says the subject does not exist.
-fn is_not_found(error: &KafkaError) -> bool {
-    error.to_string().contains("returned 404")
-}
-
 /// Registers the schema: checks compatibility when the subject exists,
 /// asks unless `--yes`, then uses the `schema register` path (history and
 /// audit).
@@ -366,40 +335,18 @@ async fn register(
     let url = crate::cli::schema::registry(args.registry_url.clone(), global);
     let client = SchemaRegistryClient::new(&url).with_timeout(global.http_timeout());
     let schema_type = inferred.format.schema_type();
-    let exists = match client.list_versions(subject).await {
-        Ok(versions) => !versions.is_empty(),
-        Err(e) if is_not_found(&e) => false,
-        Err(e) => return Err(e),
-    };
-    let check = if exists {
-        let compatible = match client
-            .check_compatibility(subject, &inferred.schema, schema_type, &[], true)
-            .await
-        {
-            Ok(compatible) => compatible,
-            // A registry without the all-versions endpoint: the latest.
-            Err(e)
-                if ["returned 404", "returned 405"]
-                    .iter()
-                    .any(|code| e.to_string().contains(code)) =>
-            {
-                client
-                    .check_compatibility(subject, &inferred.schema, schema_type, &[], false)
-                    .await?
-            }
-            Err(e) => return Err(e),
-        };
-        if !compatible {
+    let exists = match check_subject(&client, subject, &inferred.schema, schema_type).await? {
+        SubjectVerdict::New => false,
+        SubjectVerdict::Compatible => true,
+        SubjectVerdict::Incompatible => {
             return Err(KafkaError::Check(format!(
                 "The inferred schema is not compatible with '{subject}' under its compatibility \
-                 level; nothing registered. Compare with `ferrika schema check {subject} -f FILE` \
-                 (write the schema with -o FILE)"
-            )));
+             level; nothing registered. Compare with `ferrika schema check {subject} -f FILE` \
+             (write the schema with -o FILE)"
+            )))
         }
-        "compatible"
-    } else {
-        "new"
     };
+    let check = if exists { "compatible" } else { "new" };
     let json_out = global.format == OutputFormat::Json;
     let mut registration = Registration {
         subject: subject.to_string(),
@@ -546,11 +493,11 @@ mod tests {
     #[test]
     fn enums_are_refused_under_enforced_masking() {
         let a = parse(&["t", "--enums"]).unwrap();
-        let refusal = check_enums_allowed(&a, true, "policy").unwrap_err();
+        let refusal = enums_allowed(a.enums, true, "policy").unwrap_err();
         assert!(refusal.contains("masking is enforced"), "{refusal}");
-        assert!(check_enums_allowed(&a, false, "policy").is_ok());
+        assert!(enums_allowed(a.enums, false, "policy").is_ok());
         let plain = parse(&["t"]).unwrap();
-        assert!(check_enums_allowed(&plain, true, "policy").is_ok());
+        assert!(enums_allowed(plain.enums, true, "policy").is_ok());
     }
 
     #[test]
@@ -564,15 +511,5 @@ mod tests {
         let hint = encoded_hint(&stats);
         assert!(hint.contains("schema id 4, 7"), "{hint}");
         assert_eq!(encoded_hint(&SampleStats::default()), "");
-    }
-
-    #[test]
-    fn missing_subjects_are_recognised() {
-        assert!(is_not_found(&KafkaError::schema(
-            "Schema Registry returned 404: Subject not found"
-        )));
-        assert!(!is_not_found(&KafkaError::schema(
-            "Schema Registry returned 500: boom"
-        )));
     }
 }
