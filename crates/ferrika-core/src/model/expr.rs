@@ -577,13 +577,36 @@ impl Expr {
     }
 }
 
+/// A value expression could not be evaluated. Messages contain no record values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalError(&'static str);
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for EvalError {}
+
 impl ValueExpr {
+    /// Evaluates a value expression, distinguishing missing fields from errors.
+    /// `coalesce` skips errors as well as missing and null values, as in `eval`.
+    pub fn try_eval(
+        &self,
+        record: &RecordView,
+        value: Option<&Value>,
+        now_ms: i64,
+    ) -> Result<Option<Value>, EvalError> {
+        Ctx::new(record, Some(value), Some(now_ms)).try_value(&self.0)
+    }
+
     /// The value for `record`, whose value the caller parsed as JSON
     /// (`None`: not JSON, so paths find nothing and `$` is its text), with
     /// `now()` at `now_ms`. `None` when it is missing: a field the record
     /// lacks, an overflow, a division by zero or an unsuitable type.
     pub fn eval(&self, record: &RecordView, value: Option<&Value>, now_ms: i64) -> Option<Value> {
-        Ctx::new(record, Some(value), Some(now_ms)).value(&self.0)
+        self.try_eval(record, value, now_ms).ok().flatten()
     }
 
     /// [`Self::eval`] parsing `record.value` itself (only when a path needs
@@ -1382,6 +1405,64 @@ impl<'a, 'r> Ctx<'a, 'r> {
 
     fn now(&self) -> i64 {
         *self.now.get_or_init(now_ms)
+    }
+
+    fn try_value(&self, val: &Val) -> Result<Option<Value>, EvalError> {
+        let invalid = || EvalError("invalid function argument");
+        match val {
+            Val::Neg(inner) => {
+                let Some(v) = self.try_value(inner)? else {
+                    return Ok(None);
+                };
+                let n = arith_num(&v).ok_or(EvalError("expected a number"))?;
+                let result = match n {
+                    Num::Int(i) => i.checked_neg().and_then(int_value),
+                    Num::Float(f) => float_value(-f),
+                };
+                result.map(Some).ok_or(EvalError("numeric overflow"))
+            }
+            Val::Arith(first, rest) => {
+                let Some(mut acc) = self.try_value(first)? else {
+                    return Ok(None);
+                };
+                for (op, operand) in rest {
+                    let Some(rhs) = self.try_value(operand)? else {
+                        return Ok(None);
+                    };
+                    arith_num(&acc).ok_or(EvalError("expected a number"))?;
+                    let b = arith_num(&rhs).ok_or(EvalError("expected a number"))?;
+                    if matches!(op, Arith::Div | Arith::Rem) && to_f64(b) == 0.0 {
+                        return Err(EvalError("division by zero"));
+                    }
+                    acc = arith(*op, &acc, &rhs).ok_or(EvalError("numeric overflow"))?;
+                }
+                Ok(Some(acc))
+            }
+            Val::MatchFn(inner, re) => Ok(self
+                .try_value(inner)?
+                .map(|v| Value::Bool(re.is_match(&text(&v))))),
+            Val::Call(Func::Coalesce, args) => {
+                for arg in args {
+                    if let Ok(Some(v)) = self.try_value(arg) {
+                        if !v.is_null() {
+                            return Ok(Some(v));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Val::Call(func, args) => {
+                let mut literals = Vec::with_capacity(args.len());
+                for arg in args {
+                    let Some(v) = self.try_value(arg)? else {
+                        return Ok(None);
+                    };
+                    literals.push(Val::Literal(v));
+                }
+                self.call(*func, &literals).map(Some).ok_or_else(invalid)
+            }
+            _ => Ok(self.value(val)),
+        }
     }
 
     /// The value; `None` when it does not exist or cannot be computed.
@@ -2338,6 +2419,46 @@ mod tests {
         assert!(!is_expression("LOWER(key)"));
         assert_eq!(record_field("OFFSET").map(|f| f.name), Some("offset"));
         assert_eq!(function_named("Lower").map(|f| f.arity()), Some((1, 1)));
+    }
+
+    #[test]
+    fn try_evaluation_distinguishes_missing_and_errors() {
+        let record = RecordView {
+            detected_format: None,
+            key: None,
+            value: Some("{}"),
+            headers: &[],
+            partition: 0,
+            offset: 0,
+            timestamp_ms: 0,
+            decode_error: None,
+        };
+        let json = serde_json::json!({"bad": "bad"});
+        for (expression, message) in [
+            ("1 / 0", "division by zero"),
+            ("1 % 0", "division by zero"),
+            ("1 + true", "expected a number"),
+            ("len(1)", "invalid function argument"),
+            ("ts($.bad)", "invalid function argument"),
+            ("18446744073709551615 + 1", "numeric overflow"),
+        ] {
+            let expr = Expr::parse_value(expression).unwrap();
+            assert_eq!(
+                expr.try_eval(&record, Some(&json), 0)
+                    .unwrap_err()
+                    .to_string(),
+                message,
+                "{expression}"
+            );
+            assert_eq!(expr.eval(&record, Some(&json), 0), None);
+        }
+        let missing = Expr::parse_value("$.absent + 1").unwrap();
+        assert_eq!(missing.try_eval(&record, Some(&json), 0), Ok(None));
+        let fallback = Expr::parse_value("coalesce(1 / 0, 3)").unwrap();
+        assert_eq!(
+            fallback.try_eval(&record, Some(&json), 0),
+            Ok(Some(Value::from(3)))
+        );
     }
 
     #[test]

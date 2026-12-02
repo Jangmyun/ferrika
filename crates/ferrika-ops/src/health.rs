@@ -400,6 +400,19 @@ pub async fn post_webhook(
     appeared: &[HealthIssue],
     cleared: &[HealthIssue],
 ) -> KafkaResult<()> {
+    let body: serde_json::Value =
+        serde_json::from_str(&webhook_body(cluster, appeared, cleared))
+            .map_err(|e| ferrika_core::error::KafkaError::Serialization(e.to_string()))?;
+    post_webhook_json(url, &body, timeout).await
+}
+
+/// Posts an arbitrary JSON value using the health webhook's timeout and URL rules.
+/// Errors omit the webhook URL and response body, which may contain secrets.
+pub async fn post_webhook_json(
+    url: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> KafkaResult<()> {
     let url = with_path(url);
     let endpoint = ferrika_core::kafka::http::Endpoint::parse(&url, 80)
         .map_err(|_| ferrika_core::error::KafkaError::config("Invalid webhook URL"))?
@@ -414,7 +427,7 @@ pub async fn post_webhook(
     } else {
         "/"
     };
-    let body = webhook_body(cluster, appeared, cleared);
+    let body = body.to_string();
     let response = endpoint
         .send("POST", path, "application/json", Some(&body))
         .await?;
@@ -598,6 +611,78 @@ mod tests {
         );
         assert_eq!(json["new"][0]["severity"], "Critical");
         assert_eq!(json["cleared"][0]["message"], "orders: no members, lag 5");
+    }
+
+    #[tokio::test]
+    async fn posts_arbitrary_json_and_handles_status_and_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in [200, 302, 500] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let body = serde_json::json!({"nested": [1, true, null], "text": "hello"});
+            let expected = body.to_string();
+            let task = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut chunk = [0; 1024];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if bytes
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .is_some_and(|i| bytes.len() >= i + 4 + expected.len())
+                    {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(bytes).unwrap();
+                assert_eq!(request.split_once("\r\n\r\n").unwrap().1, expected);
+                socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret").as_bytes()).await.unwrap();
+            });
+            let result = post_webhook_json(
+                &format!("http://user:password@{address}/secret?token=hidden"),
+                &body,
+                Duration::from_secs(2),
+            )
+            .await;
+            if status == 200 {
+                assert!(result.is_ok());
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(&status.to_string()));
+                for secret in ["user", "password", "secret", "hidden"] {
+                    assert!(!error.contains(secret), "{error}");
+                }
+            }
+            task.await.unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let error = post_webhook_json(
+            &format!("http://{address}/secret?token=hidden"),
+            &serde_json::json!({}),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("secret") && !error.contains("hidden"));
+        task.await.unwrap();
+        let error = post_webhook_json(
+            "http://user:password@localhost:invalid-secret/hook",
+            &serde_json::json!({}),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("invalid-secret"));
     }
 
     #[tokio::test]

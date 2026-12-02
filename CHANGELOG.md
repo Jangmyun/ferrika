@@ -9,6 +9,10 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+### Library API
+
+- Post arbitrary JSON to health webhooks and evaluate record expressions and columns with per-cell errors.
+
 - Consume and MCP peek can project record expressions into named columns and sort bounded results.
 - Opt-in automatic record format detection and MessagePack and XML decoding for consume and MCP reads.
 - `connect topics NAME` shows tracked topics; `--reset --execute` clears the tracking state under `connect.change`. MCP exposes the read as `connect_topics`.

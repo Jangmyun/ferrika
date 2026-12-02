@@ -1,5 +1,5 @@
 //! Shared record column expressions and ordering.
-use super::expr::{compare_values, Expr, RecordView, ValueExpr};
+use super::expr::{compare_values, EvalError, Expr, RecordView, ValueExpr};
 use serde_json::Value;
 use std::cmp::Ordering;
 
@@ -78,6 +78,19 @@ impl Columns {
         }
         Ok(Self(columns))
     }
+    /// Evaluate every column independently, preserving missing values and errors.
+    pub fn try_evaluate(
+        &self,
+        record: &RecordView,
+        now: i64,
+    ) -> Vec<Result<Option<Value>, EvalError>> {
+        let parsed = record.value.and_then(|v| serde_json::from_str(v).ok());
+        self.0
+            .iter()
+            .map(|c| c.value.try_eval(record, parsed.as_ref(), now))
+            .collect()
+    }
+
     pub fn evaluate(&self, record: &RecordView, now: i64) -> Vec<Option<Value>> {
         let parsed = record.value.and_then(|v| serde_json::from_str(v).ok());
         self.0
@@ -233,6 +246,28 @@ mod tests {
         let records = vec![sample(r#"{"a":{"b":1},"z":3}"#), sample(r#"{"a":{"b":2}}"#)];
         assert_eq!(propose(&records, 2), ["$.a.b", "$.z"]);
     }
+    #[test]
+    fn reports_errors_per_cell() {
+        let columns = Columns::parse("$.missing, 1 / 0, 42").unwrap();
+        let record = RecordView {
+            detected_format: None,
+            key: None,
+            value: Some("{}"),
+            headers: &[],
+            partition: 0,
+            offset: 0,
+            timestamp_ms: 0,
+            decode_error: None,
+        };
+        let cells = columns.try_evaluate(&record, 0);
+        assert_eq!(cells[0], Ok(None));
+        assert_eq!(
+            cells[1].as_ref().unwrap_err().to_string(),
+            "division by zero"
+        );
+        assert_eq!(cells[2], Ok(Some(Value::from(42))));
+    }
+
     #[test]
     fn quoted_alias_and_missing() {
         let columns = Columns::parse(r#"$.as as "my field", $.missing"#).unwrap();
