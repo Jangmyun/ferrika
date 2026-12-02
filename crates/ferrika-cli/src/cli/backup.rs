@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -15,10 +15,8 @@ use crate::kafka::config::AutoOffsetReset;
 use crate::kafka::consumer::StartOffset;
 use crate::kafka::consumer::{timestamp_start_offsets, KafkaConsumerClient, TimestampStop};
 use crate::kafka::filter::MessageFilter;
-use crate::kafka::producer::{
-    DeliveryOutcome, DeliveryPipeline, KafkaProducerClient, OwnedProducerRecord,
-};
-use crate::ops::backup::{DumpRecord, DumpStats, RestoreStats};
+use crate::kafka::producer::KafkaProducerClient;
+use crate::ops::backup::RestoreStats;
 
 /// Command line arguments for topic backup / export (`ferrika dump`).
 #[derive(Args, Debug, Clone, PartialEq)]
@@ -176,11 +174,6 @@ pub async fn run_dump(args: DumpArgs, global: &GlobalOpts) -> KafkaResult<()> {
     }
     let stop_at_end = args.from_beginning;
     let idle_timeout = Duration::from_secs(args.idle_timeout);
-    // The next offset to read per partition, as far as this loop has seen.
-    let mut next_offsets: HashMap<i32, i64> = HashMap::new();
-    let mut stopped_idle = false;
-    let mut interrupted = false;
-
     // Prepare output file
     let path = Path::new(&args.output);
     if let Some(parent) = path.parent() {
@@ -231,89 +224,61 @@ pub async fn run_dump(args: DumpArgs, global: &GlobalOpts) -> KafkaResult<()> {
         println!();
     }
 
-    let (mut stats, start_time) = DumpStats::new();
+    let start_time = Instant::now();
     let mut last_ticker = Instant::now();
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    loop {
-        if let Some(max) = args.max_messages {
-            if stats.records_dumped >= max as u64 {
-                break;
+    let result = crate::ops::backup::dump_loop(
+        &consumer,
+        &mut writer,
+        &crate::ops::backup::DumpLoopOptions {
+            max_messages: args.max_messages,
+            stop_at_end,
+            idle_timeout,
+            output: &args.output,
+        },
+        &mut crate::ops::backup::DumpLoopState {
+            filter: &filter,
+            time_stop: &mut time_stop,
+            end_offsets: &mut end_offsets,
+        },
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+        |event| match event {
+            crate::ops::backup::DumpEvent::Error(message) => {
+                eprintln!("Consumer error during dump: {message}")
             }
-        }
-        if (stop_at_end && end_offsets.is_empty()) || time_stop.all_done() {
-            break;
-        }
-
-        tokio::select! {
-            // Fallback for partitions whose last offsets are never delivered
-            // (transaction markers, compacted-away records); checked below.
-            _ = tokio::time::sleep(idle_timeout), if stop_at_end => {
-                stopped_idle = true;
-                break;
-            }
-            _ = &mut ctrl_c => {
-                if global.format != OutputFormat::Json {
-                    println!("\n{}", "Dump interrupted by user (Ctrl+C).".yellow());
-                }
-                interrupted = true;
-                break;
-            }
-            msg_res = consumer.recv() => {
-                match msg_res {
-                    Ok(msg) => {
-                        next_offsets.insert(msg.partition, msg.offset + 1);
-                        if stop_at_end {
-                            if let Some(&end) = end_offsets.get(&msg.partition) {
-                                if msg.offset + 1 >= end {
-                                    end_offsets.remove(&msg.partition);
-                                }
-                            }
-                        }
-                        if !time_stop.admit(msg.partition, msg.timestamp_ms) {
-                            // Read past --to-timestamp: nothing more is needed from it.
-                            end_offsets.remove(&msg.partition);
-                            continue;
-                        }
-                        if !filter.matches(&msg) {
-                            continue;
-                        }
-
-                        let dump_record = DumpRecord::from_message(&msg);
-                        let json_line = serde_json::to_string(&dump_record)
-                            .map_err(|e| KafkaError::Serialization(e.to_string()))?;
-
-                        let line_bytes = json_line.len() + 1; // + newline
-                        writeln!(writer, "{json_line}").map_err(|e| {
-                            KafkaError::File(format!("Failed to write to '{}': {e}", args.output))
-                        })?;
-
-                        stats.records_dumped += 1;
-                        stats.bytes_dumped += line_bytes as u64;
-
-                        if global.format != OutputFormat::Json && last_ticker.elapsed() >= Duration::from_millis(500) {
-                            let secs = start_time.elapsed().as_secs_f64();
-                            let eps = if secs > 0.0 { stats.records_dumped as f64 / secs } else { 0.0 };
-                            let mb = crate::model::format::mib(stats.bytes_dumped);
-                            print!(
-                                "\r{} Dumped: {} msgs ({:.1} EPS, {:.2} MB) | Elapsed: {:.1}s    ",
-                                "💾".cyan(),
-                                stats.records_dumped.to_string().green().bold(),
-                                eps,
-                                mb,
-                                secs
-                            );
-                            let _ = std::io::stdout().flush();
-                            last_ticker = Instant::now();
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("Consumer error during dump: {err}");
-                    }
+            crate::ops::backup::DumpEvent::Progress(stats) => {
+                if global.format != OutputFormat::Json
+                    && last_ticker.elapsed() >= Duration::from_millis(500)
+                {
+                    let secs = start_time.elapsed().as_secs_f64();
+                    let eps = if secs > 0.0 {
+                        stats.records_dumped as f64 / secs
+                    } else {
+                        0.0
+                    };
+                    let mb = crate::model::format::mib(stats.bytes_dumped);
+                    print!(
+                        "\r{} Dumped: {} msgs ({:.1} EPS, {:.2} MB) | Elapsed: {:.1}s    ",
+                        "💾".cyan(),
+                        stats.records_dumped.to_string().green().bold(),
+                        eps,
+                        mb,
+                        secs
+                    );
+                    let _ = std::io::stdout().flush();
+                    last_ticker = Instant::now();
                 }
             }
-        }
+        },
+    )
+    .await?;
+    let mut stats = result.stats;
+    let next_offsets = result.next_offsets;
+    let stopped_idle = result.stopped_idle;
+    let interrupted = result.interrupted;
+    if interrupted && global.format != OutputFormat::Json {
+        println!("\n{}", "Dump interrupted by user (Ctrl+C).".yellow());
     }
 
     writer
@@ -486,118 +451,42 @@ pub async fn run_restore(args: RestoreArgs, global: &GlobalOpts) -> KafkaResult<
         println!();
     }
 
-    let (mut stats, start_time) = RestoreStats::new();
+    let start_time = Instant::now();
     let mut last_ticker = Instant::now();
-    let rate = args.rate_limit.filter(|&r| r > 0.0);
-    let mut pipeline = DeliveryPipeline::new(RESTORE_MAX_IN_FLIGHT);
-    let mut submitted: u64 = 0;
-    let mut failed: u64 = 0;
-    // Non-empty lines consumed so far (including skipped ones); after the
-    // in-flight deliveries are drained this is the `--skip` that resumes.
-    let mut records_read: u64 = 0;
-    let mut interrupted = false;
-    let mut hit_limit = false;
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-
-    for line_result in reader.lines() {
-        if let Some(max) = args.max_messages {
-            if submitted >= max as u64 {
-                hit_limit = true;
-                break;
-            }
-        }
-        let stop = tokio::select! {
-            biased;
-            _ = &mut ctrl_c => true,
-            _ = std::future::ready(()) => false,
-        };
-        if stop {
-            interrupted = true;
-            break;
-        }
-
-        let line = match line_result {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("Error reading input file: {e}");
-                failed += 1;
-                break;
-            }
-        };
-
-        if line.trim().is_empty() {
-            continue;
-        }
-        records_read += 1;
-        if records_read <= args.skip {
-            continue;
-        }
-
-        let record: DumpRecord = match serde_json::from_str(&line) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("Skipping invalid line: {e}");
-                failed += 1;
-                continue;
-            }
-        };
-
-        let out_record = match build_restore_record(&record, &args) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("Skipping record at offset {}: {e}", record.offset);
-                failed += 1;
-                continue;
-            }
-        };
-
-        if let Some(r) = rate {
-            let due = start_time + Duration::from_secs_f64(submitted as f64 / r);
-            let stop = tokio::select! {
-                _ = tokio::time::sleep_until(due.into()) => false,
-                _ = &mut ctrl_c => true,
-            };
-            if stop {
-                // This record was not sent; a resume must start with it.
-                records_read -= 1;
-                interrupted = true;
-                break;
-            }
-        }
-
-        submitted += 1;
-        match pipeline.submit(&producer, &out_record).await {
-            Ok(Some(outcome)) => apply_restore_outcome(outcome, &mut stats, &mut failed),
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("Failed to restore message: {e}");
-                failed += 1;
-            }
-        }
-
-        if global.format != OutputFormat::Json
-            && last_ticker.elapsed() >= Duration::from_millis(500)
-        {
-            print_restore_progress(&stats, start_time);
-            last_ticker = Instant::now();
-        }
-    }
-
-    // Wait for every record already handed to the producer, also after Ctrl+C,
-    // so the counts and the resume position below are exact.
-    while let Some(outcome) = pipeline.next_outcome().await {
-        apply_restore_outcome(outcome, &mut stats, &mut failed);
-    }
-    let next_skip = records_read.max(args.skip);
-
-    let secs = start_time.elapsed().as_secs_f64();
-    stats.elapsed_secs = secs;
-    stats.average_eps = if secs > 0.0 {
-        stats.records_restored as f64 / secs
-    } else {
-        0.0
+    let options = crate::ops::backup::RestoreLoopOptions {
+        topic: &args.topic,
+        preserve_partitions: args.preserve_partitions,
+        preserve_timestamps: args.preserve_timestamps,
+        max_messages: args.max_messages,
+        rate_limit: args.rate_limit,
+        skip: args.skip,
     };
+    let result = crate::ops::backup::restore_loop(
+        &producer,
+        reader,
+        &options,
+        start_time,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+        |event| match event {
+            crate::ops::backup::RestoreEvent::Error(message) => eprintln!("{message}"),
+            crate::ops::backup::RestoreEvent::Progress(stats) => {
+                if global.format != OutputFormat::Json
+                    && last_ticker.elapsed() >= Duration::from_millis(500)
+                {
+                    print_restore_progress(stats, start_time);
+                    last_ticker = Instant::now();
+                }
+            }
+        },
+    )
+    .await;
+    let stats = result.stats;
+    let failed = result.failed;
+    let interrupted = result.interrupted;
+    let hit_limit = result.hit_limit;
+    let next_skip = result.next_skip;
 
     match global.format {
         OutputFormat::Json => {
@@ -707,53 +596,6 @@ fn incomplete_partitions(
         .collect();
     incomplete.sort_unstable();
     incomplete
-}
-
-/// Maximum number of unacknowledged records while restoring.
-const RESTORE_MAX_IN_FLIGHT: usize = 10_000;
-
-/// Converts a dump line back into a producer record, keeping null payloads (tombstones).
-fn build_restore_record(
-    record: &DumpRecord,
-    args: &RestoreArgs,
-) -> KafkaResult<OwnedProducerRecord> {
-    let mut out_record = OwnedProducerRecord::new(&args.topic);
-    if let Some(payload) = record.extract_payload_bytes()? {
-        out_record = out_record.with_payload(payload);
-    }
-    if let Some(key) = record.extract_key_bytes()? {
-        out_record = out_record.with_key(key);
-    }
-    if args.preserve_partitions {
-        out_record = out_record.with_partition(record.partition);
-    }
-    if args.preserve_timestamps {
-        if let Some(ts) = record.timestamp_ms {
-            out_record = out_record.with_timestamp(ts);
-        }
-    }
-    for (k, v) in record.extract_all_headers()? {
-        out_record = match v {
-            Some(v) => out_record.with_header(k, v),
-            None => out_record.with_null_header(k),
-        };
-    }
-    Ok(out_record)
-}
-
-fn apply_restore_outcome(outcome: DeliveryOutcome, stats: &mut RestoreStats, failed: &mut u64) {
-    match outcome.result {
-        Ok(_) => {
-            stats.records_restored += 1;
-            stats.bytes_restored += outcome.payload_bytes as u64;
-        }
-        Err(e) => {
-            *failed += 1;
-            if *failed <= 5 {
-                eprintln!("Failed to restore message: {e}");
-            }
-        }
-    }
 }
 
 fn print_restore_progress(stats: &RestoreStats, start_time: Instant) {

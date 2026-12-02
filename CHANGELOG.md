@@ -9,12 +9,44 @@ versions, and 0.2.0 made it crate-internal.
 
 ## Unreleased
 
+- `connect topics NAME` shows tracked topics; `--reset --execute` clears the tracking state under `connect.change`. MCP exposes the read as `connect_topics`.
+- `ksql queries` includes source and sink streams and Kafka topics when supplied by the server.
+- The operations crate exposes reusable dump, restore and DLQ redrive loops with progress and cancellation, as well as the DLQ reason classifier and health webhook sender.
+- `health --webhook`: a webhook that answers with an error is reported by its HTTP status only, and an invalid webhook URL is no longer echoed, since incoming-webhook URLs carry their secret and some servers echo the request path.
+
 ### Multi-topic consumption
 
-- `consume` and the MCP `peek_messages` tool can select up to 50 topics by
-  name, regular expression, or a group's committed offsets and assignments.
-  Internal topics are included only by explicit name. Export policy is
-  checked for each selected topic before records are read.
+- `consume` reads several topics at once: `consume TOPIC...`,
+  `--topics-regex REGEX`, or `--topics-of-group GROUP` (the topics the group
+  has committed offsets on or is assigned). The selection is made once at
+  the start, holds at most 50 topics, and leaves out internal topics unless
+  they are named. Text output prefixes each record with `[topic]`; JSON
+  records carry their topic. `--partition` and `--offset` need a single
+  topic, and a group whose offsets or assignments cannot be read is an error.
+- The export policy is checked for every selected topic before any record is
+  read; an audited export records one result line naming all of them.
+- The MCP `peek_messages` tool takes `topics`, `topics_regex` or
+  `topics_of_group` in place of `topic`, with the same rules; records then
+  carry their topic.
+
+### Apicurio Registry
+
+- `profile add --schema-registry-flavor apicurio` marks a profile's
+  registry as Apicurio Registry 2.x or 3.x, used through its Confluent
+  compatibility API (`/apis/ccompat/v7`, or `/apis/ccompat/v6` on 2.x) for
+  the `schema` commands and four-byte record ids.
+- `consume -D`, `transform`, and the MCP `peek_messages` and transform
+  preview tools then also decode records whose Apicurio global or content id
+  is in a Kafka header (`apicurio.value.globalId`, `apicurio.key.contentId`,
+  ...) or is an eight-byte id after the magic byte; these ids are looked up
+  through the native API (v3, or v2 on Apicurio 2.x) with the profile's
+  credentials, TLS settings and timeout. `--apicurio-wire-id global|content`
+  reads every payload id as an eight-byte id of that kind; without it, only
+  eight-byte ids below 2^32 are recognised. A missing id makes a poison
+  record; an unreachable registry does not.
+- Not supported yet: native schema references and Apicurio's own Protobuf
+  framing. Profiles without the setting stay Confluent.
+- New CI job: a smoke test against Apicurio Registry 3.0.8.
 
 ### Agent Skills for coding agents
 

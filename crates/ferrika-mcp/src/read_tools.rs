@@ -787,7 +787,9 @@ fn peek_decoder(
 ) {
     let mut decoder = ferrika_core::kafka::schema::PayloadDecoder::new(
         context.config.schema_registry_url.as_deref(),
-    );
+    )
+    .with_apicurio(context.config.schema_registry_flavor.as_deref() == Some("apicurio"))
+    .with_apicurio_wire_id(context.config.apicurio_wire_id.as_deref());
     let mut note = None;
     // Without topic rules nothing is decoded with local types, so files
     // (or include paths alone) are not loaded.
@@ -1012,11 +1014,18 @@ async fn peek_messages(
             if let Some(decoder) = decoder.as_mut() {
                 if let Some(payload) = m.payload.as_deref() {
                     value = decoder
-                        .decode_record(&m.topic, RecordPart::Value, payload)
+                        .decode_record_with_headers(
+                            &m.topic,
+                            RecordPart::Value,
+                            payload,
+                            &m.headers,
+                        )
                         .await;
                 }
                 if let Some(k) = m.key.as_deref() {
-                    key = decoder.decode_record(&m.topic, RecordPart::Key, k).await;
+                    key = decoder
+                        .decode_record_with_headers(&m.topic, RecordPart::Key, k, &m.headers)
+                        .await;
                 }
             }
             if filter.as_ref().is_none_or(|f| {

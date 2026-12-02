@@ -56,6 +56,16 @@ pub enum ConnectSubcommands {
         #[arg(long, requires = "change")]
         execute: bool,
     },
+    /// Show tracked topics, or preview/reset them with --reset [--execute]
+    Topics {
+        name: String,
+        /// Reset the connector's tracked topics
+        #[arg(long)]
+        reset: bool,
+        /// Perform the reset
+        #[arg(long, requires = "reset")]
+        execute: bool,
+    },
     /// Create a connector, or replace an existing connector's config, from a
     /// JSON file (the flat config, or {"name": ..., "config": {...}})
     Apply {
@@ -215,6 +225,57 @@ pub async fn run(args: ConnectArgs, global: &GlobalOpts) -> KafkaResult<()> {
                 None => show_offsets(&client, name, global).await,
                 Some(change) => change_offsets(&client, &url, name, change, *execute, global).await,
             };
+        }
+        ConnectSubcommands::Topics {
+            name,
+            reset,
+            execute,
+        } => {
+            let topics = client.connector_topics(name).await?;
+            if *reset && *execute {
+                let pending = record::start(
+                    global,
+                    record::connect_scope(global, &url),
+                    Change::irreversible(
+                        Reversibility::Irreversible,
+                        "tracked topics cannot be restored",
+                    ),
+                );
+                let result = client.reset_connector_topics(name).await;
+                record::finish(
+                    pending,
+                    &result,
+                    &format!("Reset tracked topics of connector {name}"),
+                );
+                result?;
+            }
+            if global.format == OutputFormat::Json {
+                return output::print_json(
+                    &serde_json::json!({"connector": name, "topics": topics, "reset": *reset && *execute, "preview": *reset && !*execute}),
+                );
+            }
+            if topics.is_empty() {
+                println!("Connector '{name}' has no tracked topics.");
+            }
+            for topic in &topics {
+                println!("{topic}");
+            }
+            if *reset {
+                if *execute {
+                    println!(
+                        "{} Reset the tracked topics of '{}'.",
+                        "✔".green().bold(),
+                        name.cyan()
+                    );
+                } else {
+                    println!(
+                        "
+{} Tracked topics were NOT reset. Re-run with '--execute' to reset them.",
+                        "[DRY-RUN MODE]".yellow().bold()
+                    );
+                }
+            }
+            return Ok(());
         }
         ConnectSubcommands::Plugins => {
             let plugins = client.plugins().await?;

@@ -373,7 +373,8 @@ with their type, state, class, tasks and the start of failure traces
 (optional `filter`, a name substring), and `connect_status` shows one
 connector (`name`): state, tasks with traces, config with secret values
 masked, and offsets (Kafka Connect 3.5+; `offsets_error` says why when the
-worker cannot show them). Changing connectors is left to the CLI.
+worker cannot show them), and `connect_topics` lists the topics one connector
+(`name`) has used (KIP-558). Changing connectors is left to the CLI.
 
 RabbitMQ (preview): `rabbit_queues`, `rabbit_exchanges` and
 `rabbit_bindings` list a virtual host through the management API, for the
@@ -578,6 +579,8 @@ ferrika connect offsets orders-jdbc-sink         # Connect 3.5+; -f json for the
 ferrika connect offsets orders-jdbc-sink --reset            # preview: current and new offsets
 ferrika connect offsets orders-jdbc-sink --reset --execute  # Connect 3.6+, connector stopped
 ferrika connect offsets orders-jdbc-sink --set offsets.json --execute
+ferrika connect topics orders-jdbc-sink          # topics it has used (KIP-558)
+ferrika connect topics orders-jdbc-sink --reset --execute
 ```
 
 `connect status` shows the config (secret values masked), the tasks and the
@@ -609,6 +612,14 @@ company policy and are recorded in the history: `ferrika undo` resumes a
 stopped connector and sets changed offsets back (the connector must still be
 stopped). Workers before 3.5 (stop, reading offsets) or 3.6 (reset, set)
 answer with an error naming the version needed.
+
+`connect topics` lists the topics a connector has used since it was
+created or its list was last reset (KIP-558, Connect 2.5+;
+`topic.tracking.enable`, on by default). `--reset` previews clearing the
+list and `--reset --execute` clears it (refused unless the worker sets
+`topic.tracking.allow.reset`, on by default). Resetting is `connect.change`
+for the company policy and is recorded in the history; it cannot be undone.
+The MCP read tool `connect_topics` returns the same list.
 
 ### RabbitMQ (`ferrika rabbit`, preview)
 
@@ -839,6 +850,7 @@ ferrika profile add prod -b kafka.prod:9092 --ksql-url https://ksql.prod:8088   
 
 ferrika ksql info                                  # version, Kafka cluster id, status
 ferrika ksql streams                               # also: tables, queries, topics
+ferrika ksql queries                               # with their sources, sinks and Kafka topics
 ferrika ksql describe orders --extended
 ferrika ksql query "SELECT * FROM order_totals WHERE id = 42;"            # pull query
 ferrika ksql query "SELECT * FROM orders EMIT CHANGES;" -n 20 --timeout 30 # push query
@@ -1108,6 +1120,10 @@ ferrika consume orders-v1 -b --header-filter env=prod --header-filter trace_id:a
 # Limit message count or idle timeout
 ferrika consume orders-v1 -n 100 -t 5000
 
+# Apicurio Registry: use /apis/ccompat/v7 for 3.x, /apis/ccompat/v6 for 2.x
+ferrika profile add apicurio -b localhost:9092 --schema-registry http://localhost:8080/apis/ccompat/v7 --schema-registry-flavor apicurio
+ferrika -p apicurio consume orders -D
+
 # Decode Confluent Schema Registry wire-format headers (0x00 + 4-byte Schema ID)
 ferrika consume orders-v1 -b -D
 
@@ -1163,6 +1179,21 @@ audit -b | head -3`), only records whose whole line reached stdout count:
 their offsets are committed (per partition, the last such record + 1), the
 command exits 0, and the next run with the group starts after them. Records
 read but not written yet are read again by that run.
+
+Apicurio profiles (`--schema-registry-flavor apicurio`) use the
+compatibility API for the `schema` commands and four-byte record ids.
+Global and content ids in Kafka key or value headers (`apicurio.value.globalId`,
+`apicurio.key.contentId`, eight-byte big-endian) and eight-byte global ids
+after the magic byte are looked up through the native API (v3 first, v2 for
+Apicurio 2.x) with the same credentials, TLS settings and timeout. Without
+`--apicurio-wire-id`, an eight-byte payload id is recognised only when its
+high four bytes are zero, since that cannot be a four-byte id. Payloads
+from Apicurio serializers that write eight-byte ids without headers need
+`--apicurio-wire-id global` or `--apicurio-wire-id content` on
+`profile add`; the profile then reads every payload id as eight bytes. When
+the id response does not name the artifact type, the type is read with an
+artifact search, so the registry user needs read access to it. Native schema
+references and Apicurio's own Protobuf framing are not resolved.
 
 Protobuf types without a Schema Registry can be kept in the profile, with
 rules that map topics (a name, a glob such as `orders.*` or a `/regex/`

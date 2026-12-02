@@ -493,7 +493,12 @@ pub(crate) async fn run(args: TransformArgs, global: &GlobalOpts) -> KafkaResult
                     .bright_black()
             );
         }
-        Some(PayloadDecoder::new(url.as_deref()).with_timeout(global.http_timeout()))
+        Some(
+            PayloadDecoder::new(url.as_deref())
+                .with_apicurio(src_cfg.schema_registry_flavor.as_deref() == Some("apicurio"))
+                .with_apicurio_wire_id(src_cfg.apicurio_wire_id.as_deref())
+                .with_timeout(global.http_timeout()),
+        )
     } else {
         None
     };

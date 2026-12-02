@@ -482,6 +482,7 @@ mod tests {
         Response {
             status,
             status_line: format!("HTTP/1.1 {status} X"),
+            headers: vec![],
             body: body.to_string(),
         }
     }

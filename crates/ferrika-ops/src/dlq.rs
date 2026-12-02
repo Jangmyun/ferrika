@@ -367,8 +367,9 @@ impl DlqAnalysis {
     }
 }
 
-/// Normalizes common stacktrace / error messages into concise categorized buckets
-pub(crate) fn classify_error_reason(msg: &str) -> String {
+/// Groups an error message or stack trace into a short reason bucket
+/// ("Deserialization error", "Timeout", ...), as [`DlqAnalysis`] counts them.
+pub fn classify_error_reason(msg: &str) -> String {
     let lower = msg.to_lowercase();
     if lower.contains("deserializ")
         || lower.contains("serde")
@@ -601,6 +602,155 @@ impl RedriveStart {
             .chain(self.partitions.iter().map(|(p, o)| format!("{p}:{o}")))
             .collect()
     }
+}
+
+/// Result of [`publish_redrive`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedriveOutcome {
+    /// Records delivered to their destination topic.
+    pub published: usize,
+    /// Records that failed to publish.
+    pub failed: usize,
+    /// The first publish error.
+    pub first_error: Option<String>,
+    /// DLQ `(partition, offset)` of every record that failed to publish
+    pub failed_positions: Vec<(i32, i64)>,
+    /// DLQ positions handled (sent or skipped) before the loop ended.
+    pub examined: usize,
+    /// The loop stopped because `cancel` returned true.
+    pub cancelled: bool,
+}
+
+impl RedriveOutcome {
+    /// A partly failed redrive is an error, so scripts notice it.
+    pub fn into_result(self) -> ferrika_core::error::KafkaResult<()> {
+        match self.first_error {
+            Some(reason) if self.failed > 0 => {
+                Err(ferrika_core::error::KafkaError::Check(format!(
+                    "{} of {} redrive messages failed to publish; first error: {reason}",
+                    self.failed,
+                    self.failed + self.published
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Records sent between two progress commits of `dlq redrive -g`.
+const COMMIT_EVERY: usize = 50;
+
+/// What a redrive with a group commits as it goes: per partition, the
+/// offset after the last record that is delivered (or needed no sending)
+/// with every record before it, never past a record that failed (the
+/// mirror's [`crate::mirror::CommitTracker`] rule).
+#[derive(Default)]
+struct RedriveProgress {
+    tracker: crate::mirror::CommitTracker,
+    /// Next offsets not committed yet.
+    uncommitted: std::collections::BTreeMap<i32, i64>,
+}
+
+impl RedriveProgress {
+    /// The record at `(partition, offset)` is finished: `sent` when it was
+    /// handed to the producer, `done` when it was delivered or needed no
+    /// sending.
+    fn finished(&mut self, (partition, offset): (i32, i64), sent: bool, done: bool) {
+        if sent {
+            self.tracker.sent(partition, offset);
+        }
+        if let Some(last) = self.tracker.finished(partition, offset, done) {
+            self.uncommitted.insert(partition, last + 1);
+        }
+    }
+}
+
+/// Publishes every planned message to its destination topic, in the order
+/// the DLQ records were read (`examined`, every DLQ position read; those
+/// without a plan item are skipped).
+///
+/// With `commit_enabled`, `commit` is called every 50 sends and once at the
+/// end with the next offset per DLQ partition: never past a record that
+/// failed, so a rerun from the committed offsets sends it again. A failed
+/// intermediate commit is logged and retried with the next one; a failed
+/// final commit is returned as the error.
+///
+/// `cancel` is checked before each DLQ position; when it returns true the
+/// loop stops, the positions finished so far are still committed, and the
+/// outcome says `cancelled`. `on_progress` runs after each send.
+pub async fn publish_redrive<F, C, P>(
+    producer: &ferrika_core::kafka::producer::KafkaProducerClient,
+    plan_items: Vec<RedrivePlanItem>,
+    examined: &[(i32, i64)],
+    commit_enabled: bool,
+    mut commit: F,
+    mut cancel: C,
+    mut on_progress: P,
+) -> ferrika_core::error::KafkaResult<RedriveOutcome>
+where
+    F: FnMut(&BTreeMap<i32, i64>) -> ferrika_core::error::KafkaResult<()>,
+    C: FnMut() -> bool,
+    P: FnMut(&RedriveOutcome),
+{
+    let mut outcome = RedriveOutcome::default();
+    let mut planned: std::collections::HashMap<(i32, i64), RedrivePlanItem> = plan_items
+        .into_iter()
+        .map(|item| ((item.source_partition, item.source_offset), item))
+        .collect();
+    let mut progress = RedriveProgress::default();
+    let mut since_commit = 0usize;
+
+    for &position in examined {
+        if cancel() {
+            outcome.cancelled = true;
+            break;
+        }
+        outcome.examined += 1;
+        // Skipped records (already redriven, no destination) need no
+        // sending; they are finished as they are.
+        let Some(item) = planned.remove(&position) else {
+            progress.finished(position, false, true);
+            continue;
+        };
+        let mut record =
+            ferrika_core::kafka::producer::OwnedProducerRecord::new(&item.target_topic);
+        record.key = item.key;
+        record.payload = item.payload;
+        for (hk, hv) in item.headers {
+            record = record.with_header(hk, hv);
+        }
+
+        let delivered = match producer
+            .send(&record, Some(std::time::Duration::from_secs(5)))
+            .await
+        {
+            Ok(_) => {
+                outcome.published += 1;
+                true
+            }
+            Err(e) => {
+                outcome.failed += 1;
+                outcome.first_error.get_or_insert_with(|| e.to_string());
+                outcome.failed_positions.push(position);
+                false
+            }
+        };
+        progress.finished(position, true, delivered);
+        since_commit += 1;
+        on_progress(&outcome);
+        if commit_enabled && since_commit >= COMMIT_EVERY {
+            // A failed commit is retried with the next one.
+            match commit(&progress.uncommitted) {
+                Ok(()) => progress.uncommitted.clear(),
+                Err(e) => tracing::warn!("{e}"),
+            }
+            since_commit = 0;
+        }
+    }
+    if commit_enabled {
+        commit(&progress.uncommitted)?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -1113,5 +1263,50 @@ mod tests {
             "unread partition keeps its start"
         );
         assert_eq!(next.to_args(), vec!["5", "0:7", "1:10", "3:40"]);
+    }
+
+    #[test]
+    fn redrive_progress_commits_only_delivered_records() {
+        let mut progress = RedriveProgress::default();
+        // 0 skipped, 1 delivered: next read starts at 2.
+        progress.finished((0, 0), false, true);
+        progress.finished((0, 1), true, true);
+        assert_eq!(progress.uncommitted.get(&0), Some(&2));
+        // 2 fails: nothing from 2 on is committed, even after 3 is delivered.
+        progress.finished((0, 2), true, false);
+        progress.finished((0, 3), true, true);
+        assert_eq!(progress.uncommitted.get(&0), Some(&2));
+        // Partitions are kept apart.
+        progress.finished((1, 5), true, true);
+        assert_eq!(progress.uncommitted.get(&1), Some(&6));
+    }
+    #[tokio::test]
+    async fn redrive_stops_before_unsent_positions_and_commits_completed() {
+        let producer = ferrika_core::kafka::producer::KafkaProducerClient::new(
+            &ferrika_core::kafka::config::KafkaClientConfig::new("127.0.0.1:1"),
+        )
+        .unwrap();
+        let mut calls = 0;
+        let mut committed = BTreeMap::new();
+        let result = publish_redrive(
+            &producer,
+            vec![],
+            &[(0, 0), (0, 1)],
+            true,
+            |offsets| {
+                committed = offsets.clone();
+                Ok(())
+            },
+            || {
+                calls += 1;
+                calls > 1
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(result.cancelled);
+        assert_eq!(result.examined, 1);
+        assert_eq!(committed.get(&0), Some(&1));
     }
 }

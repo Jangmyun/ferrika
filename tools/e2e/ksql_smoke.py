@@ -330,6 +330,8 @@ def scenarios():
     rc, out, err = ksql(["queries"])
     check("ksql queries lists it", rc == 0 and any(q["id"] == query_id for q in parse_json(out) or []),
           tail(out + err))
+    query_info = next((q for q in parse_json(out) or [] if q["id"] == query_id), {})
+    check("ksql queries includes source and sink fields", all(k in query_info for k in ("sources", "source_kafka_topics", "sinks", "sink_kafka_topics")) and TOTALS.upper() in query_info.get("sinks", []), tail(out + err))
     rc, out, err = ksql(["exec", f"TERMINATE {query_id}; DROP TABLE {TOTALS} DELETE TOPIC;", "--yes"])
     check("TERMINATE and DROP TABLE ... DELETE TOPIC", rc == 0 and TOTALS.upper() not in names("tables"),
           tail(out + err))

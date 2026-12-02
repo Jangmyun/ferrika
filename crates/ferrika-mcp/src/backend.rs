@@ -260,6 +260,8 @@ impl WriteBackend for KafkaBackend {
                 ferrika_core::kafka::schema::PayloadDecoder::new(
                     self.config.schema_registry_url.as_deref(),
                 )
+                .with_apicurio(self.config.schema_registry_flavor.as_deref() == Some("apicurio"))
+                .with_apicurio_wire_id(self.config.apicurio_wire_id.as_deref())
                 .with_timeout(self.config.request_timeout)
             });
             let mut transform =

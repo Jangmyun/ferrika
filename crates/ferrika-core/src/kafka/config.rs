@@ -300,6 +300,10 @@ pub struct KafkaClientConfig {
     pub read_only: bool,
     /// Confluent Schema Registry base URL, used to decode payloads.
     pub schema_registry_url: Option<String>,
+    /// Registry flavour; omitted means Confluent.
+    pub schema_registry_flavor: Option<String>,
+    /// Headerless Apicurio eight-byte ID kind, if explicitly configured.
+    pub apicurio_wire_id: Option<String>,
     /// Kafka Connect REST URL.
     pub connect_url: Option<String>,
     /// Maximum time message delivery can take before failing.
@@ -422,6 +426,8 @@ impl KafkaClientConfig {
             request_timeout: Duration::from_secs(30),
             read_only: false,
             schema_registry_url: None,
+            schema_registry_flavor: None,
+            apicurio_wire_id: None,
             connect_url: None,
             message_timeout: Duration::from_secs(30),
             socket_timeout: Duration::from_secs(60),

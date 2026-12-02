@@ -769,6 +769,7 @@ mod tests {
                 &crate::kafka::http::Response {
                     status: 200,
                     status_line: "HTTP/1.1 200 OK".into(),
+                    headers: vec![],
                     body: "{\"token_type\":\"Bearer\"}".into(),
                 },
                 1,
