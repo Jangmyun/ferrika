@@ -1309,6 +1309,8 @@ fn uuid_or_timestamp() -> u128 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn multi_topic_timestamp_stop_keeps_same_numbered_partitions_separate() {
         let mut stop = super::MultiTopicTimestampStop::new(
@@ -1325,7 +1327,6 @@ mod tests {
         assert!(live.admit("subscribed-topic", 0, Some(1)));
         assert!(!live.all_done());
     }
-    use super::*;
 
     #[test]
     fn limit_prefetch_keeps_a_configured_value() {

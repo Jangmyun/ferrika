@@ -31,12 +31,19 @@ impl TopicSelector {
         let metadata = admin.fetch_metadata(None, None)?;
         let mut names = Vec::new();
         let mut partitions = Vec::new();
+        let mut unreadable = Vec::new();
         for topic in &metadata.topics {
             if let Some(error) = &topic.error {
-                return Err(KafkaError::admin(format!(
-                    "Cannot read metadata for '{}': {error}",
-                    topic.name
-                )));
+                // A group's committed offsets are looked up per partition,
+                // so a topic without metadata could hide one: fail closed.
+                // A regex only fails when it selects such a topic.
+                if matches!(self, Self::ConsumedBy(_)) {
+                    return Err(KafkaError::admin(format!(
+                        "Cannot read metadata for '{}': {error}",
+                        topic.name
+                    )));
+                }
+                unreadable.push((topic.name.clone(), error.clone()));
             }
             names.push(topic.name.clone());
             if !is_internal_topic(&topic.name) {
@@ -84,8 +91,11 @@ impl TopicSelector {
             };
             group_topics.extend(assignments);
         }
-        self.resolve(&names, &group_topics)
+        let topics = self.resolve(&names, &group_topics)?;
+        refuse_unreadable(&topics, &unreadable)?;
+        Ok(topics)
     }
+
     /// Resolve against one metadata snapshot and, for a group selector, the
     /// union of its committed and assigned topics. Callers must propagate any
     /// errors fetching that union rather than passing a partial result.
@@ -94,6 +104,9 @@ impl TopicSelector {
         metadata: &[String],
         group_topics: &[String],
     ) -> KafkaResult<Vec<String>> {
+        if matches!(self, Self::Names(names) if names.is_empty()) {
+            return Err(KafkaError::Config("no topic given".into()));
+        }
         if matches!(self, Self::Names(names) if names.iter().any(|name| name.is_empty())) {
             return Err(KafkaError::Config("topic names cannot be empty".into()));
         }
@@ -128,9 +141,33 @@ impl TopicSelector {
     }
 }
 
+/// Fails when a selected topic's metadata could not be read.
+fn refuse_unreadable(topics: &[String], unreadable: &[(String, String)]) -> KafkaResult<()> {
+    match unreadable.iter().find(|(name, _)| topics.contains(name)) {
+        Some((name, error)) => Err(KafkaError::admin(format!(
+            "Cannot read metadata for '{name}': {error}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_metadata_fails_only_for_selected_topics() {
+        let unreadable = vec![("broken".to_string(), "LeaderNotAvailable".to_string())];
+        assert!(refuse_unreadable(&["orders".into()], &unreadable).is_ok());
+        let err = refuse_unreadable(&["orders".into(), "broken".into()], &unreadable).unwrap_err();
+        assert!(err.to_string().contains("broken"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_name_list_says_no_topic_was_given() {
+        let err = TopicSelector::Names(vec![]).resolve(&[], &[]).unwrap_err();
+        assert!(err.to_string().contains("no topic given"), "{err}");
+    }
 
     #[test]
     fn selectors_exclude_internal_topics_unless_named() {

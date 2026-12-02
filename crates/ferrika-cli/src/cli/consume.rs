@@ -146,10 +146,17 @@ pub struct ConsumeArgs {
 }
 
 impl ConsumeArgs {
+    /// Resolves the topics to read once, before the policy gates check each
+    /// of them: the names given, or the topics a regex or a group selects
+    /// (looked up on the cluster). Fails when nothing is selected, when more
+    /// than [`crate::kafka::topic_select::MAX_TOPICS`] are, or when
+    /// `--partition`/`--offset` is given for more than one topic.
     pub fn resolve_topics(&mut self, global: &GlobalOpts) -> anyhow::Result<()> {
         use crate::kafka::topic_select::TopicSelector;
         let selector = if let Some(pattern) = &self.topics_regex {
-            TopicSelector::Regex(regex::Regex::new(pattern)?)
+            TopicSelector::Regex(
+                regex::Regex::new(pattern).map_err(|e| anyhow::anyhow!("--topics-regex: {e}"))?,
+            )
         } else if let Some(group) = &self.topics_of_group {
             TopicSelector::ConsumedBy(group.clone())
         } else {
@@ -157,7 +164,10 @@ impl ConsumeArgs {
                 .chain(&self.additional_topics)
                 .filter(|name| !name.is_empty())
                 .cloned()
-                .collect();
+                .collect::<Vec<_>>();
+            if names.is_empty() {
+                anyhow::bail!("Give a topic, --topics-regex or --topics-of-group");
+            }
             TopicSelector::Names(names)
         };
         let topics = match &selector {
@@ -167,7 +177,10 @@ impl ConsumeArgs {
         if topics.len() > 1 && (self.partition.is_some() || self.offset.is_some()) {
             anyhow::bail!("--partition and --offset require a single topic");
         }
-        self.topic = topics[0].clone();
+        let Some(first) = topics.first() else {
+            anyhow::bail!("No topic selected");
+        };
+        self.topic = first.clone();
         self.resolved_topics = topics;
         Ok(())
     }
@@ -278,13 +291,19 @@ impl ProtoDecodeArgs {
 /// as with a `--to-timestamp` already past), so the result does not depend
 /// on how long the scan takes; `None` (the clock, per record) for a live
 /// read, where `timestamp > now() - 5m` is a sliding window.
-#[cfg(test)]
-fn where_now(ends: &std::collections::HashMap<i32, i64>, start_ms: i64) -> Option<i64> {
+fn where_now<K>(ends: &std::collections::HashMap<K, i64>, start_ms: i64) -> Option<i64> {
     (!ends.is_empty()).then_some(start_ms)
 }
 
 /// Executes the consumer CLI command.
 pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<()> {
+    // Normally resolved by `resolve_topics` before the policy gates.
+    if args.resolved_topics.is_empty() {
+        if args.topic.is_empty() || args.topics_regex.is_some() || args.topics_of_group.is_some() {
+            anyhow::bail!("No topic selected");
+        }
+        args.resolved_topics = vec![args.topic.clone()];
+    }
     let mut kafka_config = global.to_kafka_config();
     let policy = crate::governance::policy::current();
     let mask = args.mask_pii || policy.masking_enforced();
@@ -459,6 +478,10 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
     let mut topic_partitions = Vec::new();
     let mut starts = Vec::<(String, i32, StartOffset)>::new();
     let mut initially_done = Vec::new();
+    let window_closed = args
+        .to_timestamp
+        .is_some_and(|to| to < jiff::Timestamp::now().as_millisecond());
+    let mut committed = None;
     if args.partition.is_some() || args.offset.is_some() || timestamps || !use_group {
         for topic in topics {
             let existing = consumer.topic_partitions(topic, None)?;
@@ -483,26 +506,29 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                     partitions.iter().map(|&p| (p, start)).collect()
                 }
             };
-            if args
-                .to_timestamp
-                .is_some_and(|to| to < jiff::Timestamp::now().as_millisecond())
-            {
+            // With a --to-timestamp already past, each partition's current
+            // end: the command finishes a partition there even when no later
+            // record arrives (it used to wait for one forever).
+            if window_closed {
                 let keys: Vec<_> = partitions.iter().map(|&p| (topic.as_str(), p)).collect();
-                let committed = match (
-                    &kafka_config.group_id,
-                    topic_starts
+                // A group starting at its committed offsets: where those are
+                // (read once for all topics).
+                if committed.is_none()
+                    && topic_starts
                         .iter()
-                        .any(|(_, s)| *s == StartOffset::Committed),
-                ) {
-                    (Some(group), true) => crate::kafka::wire::fetch_group_offsets(
-                        &kafka_config,
-                        std::slice::from_ref(group),
-                    )
-                    .ok()
-                    .and_then(|mut all| all.remove(group))
-                    .unwrap_or_default(),
-                    _ => Default::default(),
-                };
+                        .any(|(_, s)| *s == StartOffset::Committed)
+                {
+                    committed = Some(match &kafka_config.group_id {
+                        Some(group) => crate::kafka::wire::fetch_group_offsets(
+                            &kafka_config,
+                            std::slice::from_ref(group),
+                        )
+                        .ok()
+                        .and_then(|mut all| all.remove(group))
+                        .unwrap_or_default(),
+                        None => Default::default(),
+                    });
+                }
                 for ((_, p), (low, high)) in
                     consumer.fetch_watermarks_batch_async(&keys, None).await?
                 {
@@ -510,8 +536,12 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                         sp == p
                             && match start {
                                 StartOffset::Committed => {
-                                    match committed.get(&(topic.clone(), p)) {
+                                    match committed
+                                        .as_ref()
+                                        .and_then(|c| c.get(&(topic.clone(), p)))
+                                    {
                                         Some(&c) => c >= high,
+                                        // No commit: the reset policy picks the start.
                                         None => match kafka_config.auto_offset_reset {
                                             crate::kafka::config::AutoOffsetReset::Latest => true,
                                             _ => low >= high,
@@ -526,10 +556,30 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                     }
                     ends.insert((topic.clone(), p), high);
                 }
+                // Nothing at or after --from-timestamp, and --to-timestamp
+                // has passed: the window is empty.
                 for &(p, start) in &topic_starts {
                     if start == StartOffset::End {
                         initially_done.push((topic.clone(), p));
                     }
+                }
+                let unbounded: Vec<String> = partitions
+                    .iter()
+                    .filter(|&&p| !ends.contains_key(&(topic.clone(), p)))
+                    .map(|p| {
+                        if topics.len() > 1 {
+                            format!("{topic}/{p}")
+                        } else {
+                            p.to_string()
+                        }
+                    })
+                    .collect();
+                if !unbounded.is_empty() {
+                    eprintln!(
+                        "{} Could not read the end of partition(s) {}; they finish only at a record past --to-timestamp.",
+                        "!".yellow(),
+                        unbounded.join(", ")
+                    );
                 }
             }
             starts.extend(
@@ -624,7 +674,7 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
 
     // `now()` in --where: fixed at the start for a bounded read, per record
     // for a live one.
-    let where_now = (!ends.is_empty()).then(crate::model::expr::now_ms);
+    let where_now = where_now(&ends, crate::model::expr::now_ms());
     let mut stats = FilterStats::default();
     // Offsets of processed records that could not be stored (`--group`).
     let mut store_failures = 0usize;
@@ -793,7 +843,12 @@ pub async fn run(mut args: ConsumeArgs, global: &GlobalOpts) -> anyhow::Result<(
                                 args.hex,
                                 decoded.as_ref(),
                             );
-                            if topics.len() > 1 { format!("[{}] {}", msg.topic, formatted) } else { formatted }
+                            // Several topics: each record says which it came from.
+                            if topics.len() > 1 {
+                                format!("[{}] {formatted}", msg.topic)
+                            } else {
+                                formatted
+                            }
                         };
                         // The line and its newline.
                         ledger.add((msg.topic.clone(), msg.partition), msg.offset, line.len() as u64 + 1);
@@ -1449,6 +1504,8 @@ fn format_message_display(msg: &ConsumedMessage, pretty_json: bool, show_headers
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn delivered_offsets_keep_topics_separate() {
         let mut ledger = super::OutputLedger::default();
@@ -1458,11 +1515,10 @@ mod tests {
         assert_eq!(done.get(&("orders".to_string(), 0)), Some(&7));
         assert_eq!(done.get(&("payments".to_string(), 0)), Some(&2));
     }
-    use super::*;
 
     #[test]
     fn where_now_is_fixed_only_for_bounded_reads() {
-        let live = std::collections::HashMap::new();
+        let live = std::collections::HashMap::<i32, i64>::new();
         assert_eq!(where_now(&live, 42), None);
         let bounded = std::collections::HashMap::from([(0, 10), (1, 0)]);
         assert_eq!(where_now(&bounded, 42), Some(42));

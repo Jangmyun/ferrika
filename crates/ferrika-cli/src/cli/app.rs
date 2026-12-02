@@ -359,26 +359,27 @@ pub fn run(mut cli: Cli) {
                 cli::exit_with_error(&reason)
             }
         };
-        let targets = export_targets(cli.command.as_ref(), &gate);
         let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
-        for target in targets {
-            let request = governance::policy::ExportRequest {
-                source: "cli",
-                channel: gate.channel,
-                label: gate.label,
-                target,
-                records: None,
-                profile: &profile,
-                bootstrap: &bootstrap,
-                actor: None,
-            };
-            if let Err(reason) = cli::authorize_record_export(&request, terminal) {
+        let request = |target| governance::policy::ExportRequest {
+            source: "cli",
+            channel: gate.channel,
+            label: gate.label,
+            target,
+            records: None,
+            profile: &profile,
+            bootstrap: &bootstrap,
+            actor: None,
+        };
+        // Each selected topic passes the gate before any record is read.
+        for target in export_targets(cli.command.as_ref(), &gate) {
+            if let Err(reason) = cli::authorize_record_export(&request(target), terminal) {
                 cli::exit_with_error(&reason);
             }
-            if gate.channel != governance::policy::ExportChannel::Stdout || !terminal {
-                cli::note_export(policy, &bootstrap);
-                cli::remember_export(&request);
-            }
+        }
+        if gate.channel != governance::policy::ExportChannel::Stdout || !terminal {
+            cli::note_export(policy, &bootstrap);
+            // One result line for the whole read, naming every topic.
+            cli::remember_export(&request(&gate.target));
         }
     }
     if policy.masking_enforced() {
@@ -968,10 +969,22 @@ struct ExportGate {
     target: String,
 }
 
+/// The topics a `consume` reads, for the audit log: every selected one.
+fn consume_target(args: &cli::consume::ConsumeArgs) -> String {
+    if args.resolved_topics.len() > 1 {
+        args.resolved_topics.join(", ")
+    } else {
+        args.topic.clone()
+    }
+}
+
 /// Every selected topic must pass the export gate before the read starts.
 fn export_targets<'a>(command: Option<&'a Commands>, gate: &'a ExportGate) -> Vec<&'a str> {
     match command {
-        Some(Commands::Consume(args)) => args.resolved_topics.iter().map(String::as_str).collect(),
+        // Never empty: an unresolved read is checked under its one name.
+        Some(Commands::Consume(args)) if !args.resolved_topics.is_empty() => {
+            args.resolved_topics.iter().map(String::as_str).collect()
+        }
         _ => vec![gate.target.as_str()],
     }
 }
@@ -994,8 +1007,10 @@ fn export_gate(command: &Commands) -> Option<ExportGate> {
     };
     match command {
         Commands::Dump(a) => gate(File, "dump", &a.topic),
-        Commands::Consume(a) if a.save.is_some() => gate(File, "consume --save", &a.topic),
-        Commands::Consume(a) => gate(Stdout, "consume", &a.topic),
+        Commands::Consume(a) if a.save.is_some() => {
+            gate(File, "consume --save", &consume_target(a))
+        }
+        Commands::Consume(a) => gate(Stdout, "consume", &consume_target(a)),
         Commands::Dlq(args) => match &args.command {
             cli::dlq::DlqSubcommands::Export(a) => gate(File, "dlq export", &a.topic),
             cli::dlq::DlqSubcommands::Inspect(a) => gate(Stdout, "dlq inspect", &a.topic),
@@ -1158,6 +1173,9 @@ fn write_target(command: &Commands) -> String {
         },
         Commands::Produce(a) => a.topic.clone(),
         Commands::Consume(a) => match &a.group {
+            Some(group) if a.resolved_topics.len() > 1 => {
+                format!("{group} on {}", a.resolved_topics.join(", "))
+            }
             Some(group) => format!("{group} on {}", a.topic),
             None => String::new(),
         },
@@ -2046,6 +2064,17 @@ mod tests {
                 });
         assert_eq!(result, Err("refused"));
         assert_eq!(checked, ["public", "restricted"]);
+        // The audit lines name every topic read.
+        assert_eq!(gate.target, "public, restricted");
+        let mut grouped = command(&["consume", "public", "restricted", "--group", "g"]);
+        if let Commands::Consume(args) = &mut grouped {
+            args.resolved_topics = vec!["public".into(), "restricted".into()];
+        }
+        assert_eq!(write_target(&grouped), "g on public, restricted");
+        // Before resolution the one name given is still checked.
+        let single = command(&["consume", "orders"]);
+        let gate = export_gate(&single).unwrap();
+        assert_eq!(export_targets(Some(&single), &gate), ["orders"]);
     }
 
     /// `lint` mixes config changes, replication changes and group deletes in
