@@ -23,10 +23,36 @@ pub enum TopicSelector {
     ConsumedBy(String),
 }
 
+/// Sorted topic matches and the capped subset usable for one read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicMatches {
+    /// All unique matched topics in alphabetical order.
+    pub all: Vec<String>,
+    /// The first at most [`MAX_TOPICS`] matches.
+    pub selected: Vec<String>,
+    /// Whether `selected` omits any matches.
+    pub truncated: bool,
+}
+
 impl TopicSelector {
     /// Resolve once from broker metadata, including group offsets and assignments.
     /// Errors obtaining any part of the group state are returned to the caller.
     pub fn resolve_cluster(&self, config: &KafkaClientConfig) -> KafkaResult<Vec<String>> {
+        let matches = self.resolve_cluster_inner(config, true)?;
+        enforce_cap(matches)
+    }
+
+    /// Resolve all matches from the cluster, retaining the capped subset too.
+    /// Metadata errors on any matched topic are returned, including beyond the cap.
+    pub fn resolve_cluster_all(&self, config: &KafkaClientConfig) -> KafkaResult<TopicMatches> {
+        self.resolve_cluster_inner(config, false)
+    }
+
+    fn resolve_cluster_inner(
+        &self,
+        config: &KafkaClientConfig,
+        strict: bool,
+    ) -> KafkaResult<TopicMatches> {
         let admin = KafkaAdminClient::new(config)?;
         let metadata = admin.fetch_metadata(None, None)?;
         let mut names = Vec::new();
@@ -91,9 +117,15 @@ impl TopicSelector {
             };
             group_topics.extend(assignments);
         }
-        let topics = self.resolve(&names, &group_topics)?;
-        refuse_unreadable(&topics, &unreadable)?;
-        Ok(topics)
+        let matches = self.resolve_all(&names, &group_topics)?;
+        if strict && matches.truncated {
+            return Err(KafkaError::Config(format!(
+                "topic selector matched {} topics; the maximum is {MAX_TOPICS}",
+                matches.all.len()
+            )));
+        }
+        refuse_unreadable(&matches.all, &unreadable)?;
+        Ok(matches)
     }
 
     /// Resolve against one metadata snapshot and, for a group selector, the
@@ -104,6 +136,15 @@ impl TopicSelector {
         metadata: &[String],
         group_topics: &[String],
     ) -> KafkaResult<Vec<String>> {
+        enforce_cap(self.resolve_all(metadata, group_topics)?)
+    }
+
+    /// Resolve all matches against a metadata snapshot and group topic union.
+    pub fn resolve_all(
+        &self,
+        metadata: &[String],
+        group_topics: &[String],
+    ) -> KafkaResult<TopicMatches> {
         if matches!(self, Self::Names(names) if names.is_empty()) {
             return Err(KafkaError::Config("no topic given".into()));
         }
@@ -126,19 +167,30 @@ impl TopicSelector {
                     .collect()
             }
         };
-        if topics.len() > MAX_TOPICS {
-            return Err(KafkaError::Config(format!(
-                "topic selector matched {} topics; the maximum is {MAX_TOPICS}",
-                topics.len()
-            )));
-        }
         if topics.is_empty() {
             return Err(KafkaError::Config(
                 "topic selector matched no topics".into(),
             ));
         }
-        Ok(topics.into_iter().collect())
+        let all: Vec<_> = topics.into_iter().collect();
+        let selected = all.iter().take(MAX_TOPICS).cloned().collect();
+        let truncated = all.len() > MAX_TOPICS;
+        Ok(TopicMatches {
+            all,
+            selected,
+            truncated,
+        })
     }
+}
+
+fn enforce_cap(matches: TopicMatches) -> KafkaResult<Vec<String>> {
+    if matches.truncated {
+        return Err(KafkaError::Config(format!(
+            "topic selector matched {} topics; the maximum is {MAX_TOPICS}",
+            matches.all.len()
+        )));
+    }
+    Ok(matches.selected)
 }
 
 /// Fails when a selected topic's metadata could not be read.
@@ -154,6 +206,51 @@ fn refuse_unreadable(topics: &[String], unreadable: &[(String, String)]) -> Kafk
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_matches_are_sorted_deduplicated_and_capped() {
+        let mut names: Vec<_> = (0..51).rev().map(|n| format!("topic-{n:02}")).collect();
+        names.push(names[0].clone());
+        let matches = TopicSelector::Names(names).resolve_all(&[], &[]).unwrap();
+        assert_eq!(matches.all.len(), 51);
+        assert_eq!(matches.selected, matches.all[..50]);
+        assert_eq!(matches.all[0], "topic-00");
+        assert!(matches.truncated);
+        assert!(enforce_cap(matches).is_err());
+    }
+
+    #[test]
+    fn regex_and_group_matches_keep_everything_beyond_the_cap() {
+        let metadata: Vec<String> = (0..60).map(|n| format!("t-{n:02}")).collect();
+        let regex = TopicSelector::Regex(Regex::new("^t-").unwrap());
+        let group = TopicSelector::ConsumedBy("g".into());
+        for (selector, group_topics) in [(regex, Vec::new()), (group, metadata.clone())] {
+            let matches = selector.resolve_all(&metadata, &group_topics).unwrap();
+            assert_eq!(matches.all, metadata);
+            assert_eq!(matches.selected, metadata[..MAX_TOPICS]);
+            assert!(matches.truncated);
+            // The strict variant still refuses the same selection.
+            assert!(selector
+                .resolve(&metadata, &group_topics)
+                .unwrap_err()
+                .to_string()
+                .contains("maximum is 50"));
+        }
+    }
+
+    #[test]
+    fn matches_at_the_cap_are_not_truncated() {
+        let metadata: Vec<String> = (0..MAX_TOPICS).rev().map(|n| format!("t-{n:02}")).collect();
+        let matches = TopicSelector::Regex(Regex::new(".").unwrap())
+            .resolve_all(&metadata, &[])
+            .unwrap();
+        assert!(!matches.truncated);
+        assert_eq!(matches.selected, matches.all);
+        assert_eq!(matches.all[0], "t-00");
+        assert!(TopicSelector::Regex(Regex::new("^none$").unwrap())
+            .resolve_all(&metadata, &[])
+            .is_err());
+    }
 
     #[test]
     fn unreadable_metadata_fails_only_for_selected_topics() {

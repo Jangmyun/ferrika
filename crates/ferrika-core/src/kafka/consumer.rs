@@ -81,6 +81,257 @@ pub struct ConsumedMessage {
     pub null_headers: Vec<(usize, String)>,
 }
 
+/// Per-topic counts for a bounded multi-topic scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanCounts {
+    /// Records examined within the captured bounds.
+    pub scanned: u64,
+    /// Records delivered to the callback.
+    pub matched: u64,
+}
+
+/// Result of a bounded multi-topic scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    /// Counts for every requested topic, including empty topics.
+    pub topics: std::collections::BTreeMap<String, ScanCounts>,
+    /// True only if all captured partition ranges were exhausted.
+    pub complete: bool,
+}
+
+/// A matched record and its optional decoded key and value.
+#[derive(Debug, Clone)]
+pub struct ScanRecord {
+    /// The record, including its topic. Masked when requested.
+    pub message: ConsumedMessage,
+    /// Decoded value, if decoding was requested and recognized it.
+    pub decoded: Option<crate::codec::schema::DecodedPayload>,
+    /// Decoded key, if decoding was requested and recognized it.
+    pub decoded_key: Option<crate::codec::schema::DecodedPayload>,
+}
+
+/// Options for a scan from each partition's low to captured high watermark.
+pub struct ScanOptions<'a> {
+    /// Filter applied before decoding.
+    pub filter: &'a crate::kafka::filter::MessageFilter,
+    /// Optional filter evaluated against decoded key and value text.
+    pub text_filter: Option<&'a crate::kafka::filter::MessageFilter>,
+    /// Optional expression evaluated after decoding.
+    pub expression: Option<&'a crate::model::expr::Expr>,
+    /// Optional decoder for keys and values.
+    pub decoder: Option<&'a mut crate::kafka::schema::PayloadDecoder>,
+    /// Mask records and decoded text before delivery.
+    pub mask: bool,
+    /// Also mask before filtering, as required by an enforced masking policy.
+    /// When true, delivery is masked even if `mask` is false.
+    pub mask_before_filter: bool,
+    /// Maximum number of matching records across all topics.
+    pub max_matches: Option<usize>,
+    /// Maximum time to wait without receiving a record.
+    pub idle_timeout: Duration,
+}
+
+/// Scan the captured bounds of all partitions using one consumer.
+///
+/// Cancellation, an idle timeout, or the shared match limit leaves the summary
+/// incomplete. Metadata and watermark errors are returned to the caller.
+/// Records appended after watermark capture are excluded.
+pub async fn scan_topics<F>(
+    config: &KafkaClientConfig,
+    topics: &[String],
+    mut options: ScanOptions<'_>,
+    cancel: &AtomicBool,
+    mut on_record: F,
+) -> KafkaResult<ScanSummary>
+where
+    F: FnMut(ScanRecord),
+{
+    let mut summary = ScanSummary::default();
+    let mut cfg = config.clone();
+    cfg.extra_properties
+        .insert("enable.partition.eof".into(), "true".into());
+    let client = KafkaConsumerClient::scanner(&cfg)?;
+    let mut keys = Vec::new();
+    for topic in topics {
+        if summary
+            .topics
+            .insert(topic.clone(), ScanCounts::default())
+            .is_some()
+        {
+            continue;
+        }
+        for partition in client.topic_partitions(topic, None)? {
+            keys.push((topic.clone(), partition));
+        }
+    }
+    let refs: Vec<_> = keys.iter().map(|(t, p)| (t.as_str(), *p)).collect();
+    let marks = client.fetch_watermarks_batch_async(&refs, None).await?;
+    let mut ends = HashMap::new();
+    let mut assignments = Vec::new();
+    for (topic, partition) in &keys {
+        let &(low, high) = marks.get(&(topic.clone(), *partition)).ok_or_else(|| {
+            KafkaError::Consumer(format!("Watermark unavailable for {topic}/{partition}"))
+        })?;
+        if low < high {
+            ends.insert((topic.clone(), *partition), high);
+            assignments.push((topic.as_str(), *partition, StartOffset::At(low)));
+        }
+    }
+    if !assignments.is_empty() {
+        client.assign_with_offsets(&assignments)?;
+    }
+    let mut matched = 0usize;
+    let mut deadline = tokio::time::Instant::now() + options.idle_timeout;
+    let now = crate::model::expr::now_ms();
+    while scan_should_continue(!ends.is_empty(), cancel, matched, options.max_matches) {
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if wait.is_zero() {
+            break;
+        }
+        let event =
+            tokio::time::timeout(wait.min(Duration::from_millis(100)), client.consumer.recv())
+                .await;
+        match event {
+            Err(_) => continue,
+            Ok(Err(rdkafka::error::KafkaError::PartitionEOF(_))) => {
+                // Position is tracked per topic as EOF itself carries only a partition number.
+                let positions = client.consumer.position()?;
+                ends.retain(|(topic, partition), end| {
+                    !positions
+                        .find_partition(topic, *partition)
+                        .is_some_and(|p| matches!(p.offset(), Offset::Offset(n) if n >= *end))
+                });
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Ok(Ok(message)) => {
+                let msg = owned_message(&message);
+                let key = (msg.topic.clone(), msg.partition);
+                let Some(&end) = ends.get(&key) else {
+                    continue;
+                };
+                if msg.offset >= end {
+                    ends.remove(&key);
+                    continue;
+                }
+                if msg.offset + 1 >= end {
+                    ends.remove(&key);
+                }
+                deadline = tokio::time::Instant::now() + options.idle_timeout;
+                let Some(counts) = summary.topics.get_mut(&msg.topic) else {
+                    continue;
+                };
+                counts.scanned += 1;
+                let visible = if options.mask || options.mask_before_filter {
+                    msg.masked()
+                } else {
+                    msg.clone()
+                };
+                let filtered = if options.mask_before_filter {
+                    &visible
+                } else {
+                    &msg
+                };
+                if !options.filter.matches(filtered) {
+                    continue;
+                }
+                use crate::codec::proto_local::RecordPart;
+                let (mut decoded, mut decoded_key) =
+                    if let Some(decoder) = options.decoder.as_deref_mut() {
+                        let value = match msg.payload.as_deref() {
+                            Some(bytes) => {
+                                decoder
+                                    .decode_record_with_headers(
+                                        &msg.topic,
+                                        RecordPart::Value,
+                                        bytes,
+                                        &msg.headers,
+                                    )
+                                    .await
+                            }
+                            None => None,
+                        };
+                        let key = match msg.key.as_deref() {
+                            Some(bytes) => {
+                                decoder
+                                    .decode_record_with_headers(
+                                        &msg.topic,
+                                        RecordPart::Key,
+                                        bytes,
+                                        &msg.headers,
+                                    )
+                                    .await
+                            }
+                            None => None,
+                        };
+                        (value, key)
+                    } else {
+                        (None, None)
+                    };
+                if options.mask_before_filter {
+                    mask_scan_decoded(&mut decoded, &mut decoded_key);
+                }
+                if let Some(filter) = options.text_filter {
+                    let mut view = filtered.clone();
+                    if let Some(value) = &decoded {
+                        view.payload = Some(value.text.as_bytes().to_vec());
+                    }
+                    if let Some(key) = &decoded_key {
+                        view.key = Some(crate::codec::schema::key_text(&key.text).into_bytes());
+                    }
+                    if !filter.matches(&view) {
+                        continue;
+                    }
+                }
+                if options.expression.is_some_and(|expr| {
+                    !crate::kafka::filter::expression_matches_at(
+                        expr,
+                        filtered,
+                        decoded.as_ref(),
+                        decoded_key.as_ref(),
+                        Some(now),
+                    )
+                }) {
+                    continue;
+                }
+                if options.mask && !options.mask_before_filter {
+                    mask_scan_decoded(&mut decoded, &mut decoded_key);
+                }
+                counts.matched += 1;
+                matched += 1;
+                on_record(ScanRecord {
+                    message: visible,
+                    decoded,
+                    decoded_key,
+                });
+            }
+        }
+    }
+    summary.complete = ends.is_empty();
+    Ok(summary)
+}
+
+fn mask_scan_decoded(
+    decoded: &mut Option<crate::codec::schema::DecodedPayload>,
+    decoded_key: &mut Option<crate::codec::schema::DecodedPayload>,
+) {
+    for d in [decoded, decoded_key].into_iter().flatten() {
+        d.text = if d.hex_failure() {
+            "<masked>".into()
+        } else {
+            crate::codec::pii::mask_payload(&d.text, crate::codec::pii::MaskStrategy::Partial)
+        };
+    }
+}
+
+fn scan_should_continue(
+    pending: bool,
+    cancel: &AtomicBool,
+    matched: usize,
+    limit: Option<usize>,
+) -> bool {
+    pending && !cancel.load(Ordering::Relaxed) && !limit.is_some_and(|max| matched >= max)
+}
+
 /// Merges `headers` and the null-valued `null_headers` (positions in the full
 /// list, ascending, and keys) into one list in wire order. A position past
 /// the end puts that header last.
@@ -1310,6 +1561,40 @@ fn uuid_or_timestamp() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_masks_decoded_values_and_hides_failed_hex() {
+        use crate::codec::schema::{DecodeError, DecodedPayload};
+        let mut value = Some(DecodedPayload {
+            text: r#"{"email":"person@example.com"}"#.into(),
+            label: "format:json".into(),
+            schema_ref: None,
+            error: None,
+        });
+        let mut key = Some(DecodedPayload {
+            text: "hex:1234".into(),
+            label: "format:json".into(),
+            schema_ref: None,
+            error: Some(DecodeError {
+                message: "bad data".into(),
+                poison: true,
+            }),
+        });
+        super::mask_scan_decoded(&mut value, &mut key);
+        assert!(!value.unwrap().text.contains("person@example.com"));
+        assert_eq!(key.unwrap().text, "<masked>");
+    }
+
+    #[test]
+    fn scan_stops_on_cancellation_limit_or_exhaustion() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = AtomicBool::new(false);
+        assert!(super::scan_should_continue(true, &cancel, 0, Some(1)));
+        assert!(!super::scan_should_continue(true, &cancel, 1, Some(1)));
+        assert!(!super::scan_should_continue(false, &cancel, 0, None));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!super::scan_should_continue(true, &cancel, 0, None));
+    }
 
     #[test]
     fn multi_topic_timestamp_stop_keeps_same_numbered_partitions_separate() {
