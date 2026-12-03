@@ -1162,6 +1162,122 @@ impl ClusterProfile {
     }
 }
 
+/// What replacing `existing` with `new` (same name) keeps and drops.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// `existing` was read-only, so `new` stays read-only.
+    pub kept_read_only: bool,
+    /// Settings `existing` had and `new` does not.
+    pub dropped: Vec<&'static str>,
+}
+
+/// Keeps what an update must not lose silently: the read-only mark (only
+/// `profile read-only --off` lifts it) and the passwords of key and store
+/// files that stay the same when no new one is given. Lists the other
+/// settings the new profile leaves out, which `add` and `import` replace.
+pub fn carry_over(existing: &ClusterProfile, new: &mut ClusterProfile) -> Replaced {
+    let mut replaced = Replaced::default();
+    if existing.read_only && !new.read_only {
+        new.read_only = true;
+        replaced.kept_read_only = true;
+    }
+    let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+
+    if new.schema_registry_flavor.is_none()
+        && same(&new.schema_registry_url, &existing.schema_registry_url)
+    {
+        new.schema_registry_flavor = existing.schema_registry_flavor.clone();
+    }
+
+    if new.apicurio_wire_id.is_none()
+        && same(&new.schema_registry_url, &existing.schema_registry_url)
+    {
+        new.apicurio_wire_id = existing.apicurio_wire_id.clone();
+    }
+
+    // No `add` option sets it.
+    if new.protobuf.is_none() {
+        new.protobuf = existing.protobuf.clone();
+    }
+    if new.ssl_key_password.is_none()
+        && (same(&new.ssl_key_location, &existing.ssl_key_location)
+            || same(&new.ssl_keystore_location, &existing.ssl_keystore_location))
+    {
+        new.ssl_key_password = existing.ssl_key_password.clone();
+    }
+    if new.ssl_truststore_password.is_none()
+        && same(
+            &new.ssl_truststore_location,
+            &existing.ssl_truststore_location,
+        )
+    {
+        new.ssl_truststore_password = existing.ssl_truststore_password.clone();
+    }
+    if new.ssl_keystore_password.is_none()
+        && same(&new.ssl_keystore_location, &existing.ssl_keystore_location)
+    {
+        new.ssl_keystore_password = existing.ssl_keystore_password.clone();
+    }
+    let settings: [(&'static str, bool, bool); 10] = [
+        (
+            "SASL password",
+            existing.sasl_password.is_some(),
+            new.sasl_password.is_some(),
+        ),
+        (
+            "OAuth client secret",
+            existing.oauth_client_secret.is_some(),
+            new.oauth_client_secret.is_some(),
+        ),
+        (
+            "SSL key password",
+            existing.ssl_key_password.is_some(),
+            new.ssl_key_password.is_some(),
+        ),
+        (
+            "SSL truststore password",
+            existing.ssl_truststore_password.is_some(),
+            new.ssl_truststore_password.is_some(),
+        ),
+        (
+            "SSL keystore password",
+            existing.ssl_keystore_password.is_some(),
+            new.ssl_keystore_password.is_some(),
+        ),
+        (
+            "Schema Registry URL",
+            existing.schema_registry_url.is_some(),
+            new.schema_registry_url.is_some(),
+        ),
+        (
+            "Connect URL",
+            existing.connect_url.is_some(),
+            new.connect_url.is_some(),
+        ),
+        (
+            "ksqlDB URL",
+            existing.ksql_url.is_some(),
+            new.ksql_url.is_some(),
+        ),
+        (
+            "description",
+            existing.description.is_some(),
+            new.description.is_some(),
+        ),
+        (
+            "partitioner",
+            existing.partitioner.is_some(),
+            new.partitioner.is_some(),
+        ),
+    ];
+    replaced.dropped = settings
+        .into_iter()
+        .filter(|(_, had, has)| *had && !*has)
+        .map(|(what, _, _)| what)
+        .collect();
+    replaced
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1695,5 +1811,24 @@ ssl.truststore.location=/etc/truststore.jks
         assert!(text.contains(r#""wire_header":"confluent""#), "{text}");
         assert_eq!(serde_json::from_str::<ClusterProfile>(&text).unwrap(), p);
         assert!(format!("{p:?}").contains("shop.v1.Order"));
+    }
+}
+
+#[cfg(test)]
+mod replacement_api_tests {
+    use super::*;
+    #[test]
+    fn preserves_and_reports_settings() {
+        let mut old = ClusterProfile::new("p", "a");
+        old.read_only = true;
+        old.sasl_password = Some("secret".into());
+        old.ssl_key_location = Some("key".into());
+        old.ssl_key_password = Some("password".into());
+        let mut new = ClusterProfile::new("p", "b");
+        new.ssl_key_location = old.ssl_key_location.clone();
+        let result = carry_over(&old, &mut new);
+        assert!(new.read_only && result.kept_read_only);
+        assert_eq!(new.ssl_key_password, old.ssl_key_password);
+        assert_eq!(result.dropped, ["SASL password"]);
     }
 }

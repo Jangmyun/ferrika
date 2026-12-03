@@ -9,12 +9,14 @@ use colored::Colorize;
 use comfy_table::{Cell, Color};
 use serde_json::json;
 
-use crate::cli::profile::{carry_over, change_json, report_replaced};
+use crate::cli::profile::{change_json, report_replaced};
 use crate::cli::{output, GlobalOpts, OutputFormat};
+use crate::kafka::profile::carry_over;
 use crate::kafka::profile::ProfileStore;
 use crate::kafka::profile_import::{
     self, ImportOptions, ImportReport, ImportSource, ProfileCandidate,
 };
+use crate::kafka::profile_import::{active_choice, select};
 
 /// Arguments of `ferrika profile import`.
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -261,7 +263,7 @@ fn import_from(
         let text = read_source(path)?;
         report.merge(profile_import::parse(source, &text, path, &options)?);
     }
-    select(&mut report, &args.only, args.prefix.as_deref())?;
+    select(&mut report, &args.only, args.prefix.as_deref()).map_err(anyhow::Error::msg)?;
 
     let statuses: Vec<Status> = report
         .candidates
@@ -372,58 +374,6 @@ fn import_from(
 /// unchanged.
 fn is_builtin_default(profile: &crate::kafka::profile::ClusterProfile) -> bool {
     ProfileStore::default().profiles.get(&profile.name) == Some(profile)
-}
-
-/// Keeps the `--only` connections and puts `--prefix` in front of the
-/// names. `--only` matches the name in the source or the profile name.
-fn select(report: &mut ImportReport, only: &[String], prefix: Option<&str>) -> anyhow::Result<()> {
-    if !only.is_empty() {
-        let wanted =
-            |c: &ProfileCandidate| only.iter().any(|o| o == &c.source_name || o == &c.name);
-        let unknown: Vec<&String> = only
-            .iter()
-            .filter(|o| {
-                !report
-                    .candidates
-                    .iter()
-                    .any(|c| &&c.source_name == o || &&c.name == o)
-            })
-            .collect();
-        report.candidates.retain(wanted);
-        if report.candidates.is_empty() {
-            anyhow::bail!(
-                "None of the --only names are in the source ({})",
-                only.join(", ")
-            );
-        }
-        for name in unknown {
-            report
-                .warnings
-                .push(format!("--only {name}: no such connection in the source"));
-        }
-    }
-    if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
-        for candidate in &mut report.candidates {
-            candidate.name = format!("{prefix}{}", candidate.name);
-            candidate.profile.name = candidate.name.clone();
-        }
-        profile_import::dedupe_names(&mut report.candidates);
-    }
-    Ok(())
-}
-
-/// The profile `--use` activates: the source's current connection when it
-/// was imported, else the only one imported.
-fn active_choice(candidates: &[ProfileCandidate], importing: &[usize]) -> Option<String> {
-    importing
-        .iter()
-        .map(|&i| &candidates[i])
-        .find(|c| c.active_in_source)
-        .or_else(|| match importing {
-            [only] => Some(&candidates[*only]),
-            _ => None,
-        })
-        .map(|c| c.name.clone())
 }
 
 /// `(set)` when the profile carries secrets, plus what is missing; never
