@@ -10,11 +10,13 @@ versions, and 0.2.0 made it crate-internal.
 ## Unreleased
 
 - Library API: `TopicSelector::resolve_cluster_all` and `resolve_all` return every sorted match, the first 50 and a truncation flag (`resolve_cluster` still errors over 50); `kafka::consumer::scan_topics` reads several topics from low to captured high watermark in one consumer with filter, decoding and masking, a cancellation flag, a shared match limit and per-topic counts.
+- Library API: `kafka::profile::{carry_over, Replaced}`, `kafka::profile_import::{select, active_choice}`, and `ops::schema_infer::{enums_allowed, encoded_hint, check_subject, SubjectVerdict}` are public; `SchemaRegistryClient::check_compatibility_verbose` returns the registry's incompatibility messages.
 - Consume and MCP peek can project record expressions into named columns and sort bounded results.
 - Opt-in automatic record format detection and MessagePack and XML decoding for consume and MCP reads.
 - `connect topics NAME` shows tracked topics; `--reset --execute` clears the tracking state under `connect.change`. MCP exposes the read as `connect_topics`.
 - `ksql queries` includes source and sink streams and Kafka topics when supplied by the server.
 - The operations crate exposes reusable dump, restore and DLQ redrive loops with progress and cancellation, as well as the DLQ reason classifier and health webhook sender.
+- `ferrika_ops::health::post_webhook_json` posts any JSON value with the health webhook's URL rules, timeout and secret-free errors (`post_webhook` uses it). `ValueExpr::try_eval` and `Columns::try_evaluate` tell a missing value (`Ok(None)`) from an evaluation error (`Err(EvalError)`: type error, bad function argument, division by zero, overflow); `eval` and `evaluate` are unchanged.
 - `health --webhook`: a webhook that answers with an error is reported by its HTTP status only, and an invalid webhook URL is no longer echoed, since incoming-webhook URLs carry their secret and some servers echo the request path.
 
 ### Multi-topic consumption
